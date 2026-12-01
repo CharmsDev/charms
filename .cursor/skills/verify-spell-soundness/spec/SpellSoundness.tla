@@ -155,9 +155,22 @@ InputVersionChanged(srcVs, curVer) ==
     /\ curVer /= "none"
     /\ VerNum(srcVs.verMode) /= VerNum(curVer)
 
-(* `AppRunner::verify_app_binary` (charms-app-runner/src/lib.rs):
- * Succeeds only with a valid binary (matching `SHA256(wasm) == vk` for simple
- * apps, or BIP-340 signature + `__app_version() == va.version` for versioned). *)
+(* Specification-level ground truth for whether the prover-supplied binary
+ * witness (`appInputMode`) is cryptographically valid for `curVer`:
+ *   - simple app (`curVer = "none"`): binary hash equals `vk` (`some_signed`)
+ *   - versioned app: binary has a valid BIP-340 signature for `curVer`
+ *     (`some_signed` AND `curVer \in ValidSignedVerModes`).
+ * Kept strictly independent from `CanRunValidBinary` (which models
+ * `AppRunner::verify_app_binary`) so a broken signature or hash check in the
+ * implementation cannot falsely label an unsigned run as signature-valid. *)
+WitnessBinaryValid(curVer, appInputMode) ==
+    /\ appInputMode = "some_signed"
+    /\ (curVer = "none" \/ curVer \in ValidSignedVerModes)
+
+(* Models `AppRunner::verify_app_binary` (charms-app-runner/src/lib.rs):
+ * Accepts only a valid binary (matching `SHA256(wasm) == vk` for simple
+ * apps, or BIP-340 signature + `__app_version() == va.version` for versioned).
+ * Used ONLY for verifier acceptance and execution; never for `sigValid`. *)
 CanRunValidBinary(curVer, appInputMode) ==
     /\ appInputMode = "some_signed"
     /\ (curVer = "none" \/ curVer \in ValidSignedVerModes)
@@ -165,24 +178,26 @@ CanRunValidBinary(curVer, appInputMode) ==
 (* `authorize_version_changes` + `match app_input` in `is_correct`
  * (charms-client/src/lib.rs:513-545) + `AppRunner::run_all`
  * (charms-app-runner/src/lib.rs:550-594) + `is_simple_transfer`
- * (charms-data/src/lib.rs:622-641). *)
+ * (charms-data/src/lib.rs:622-641).
+ * Returns only verifier acceptance (`ok`) and execution (`ran`); witness
+ * validity is derived independently via `WitnessBinaryValid`. *)
 AppExecutionOutcome(appListed, appX, inAmount, outAmount, curVer, versionChanged, appInputMode) ==
     LET isSimple == (inAmount = outAmount)
     IN IF ~appListed THEN
-           [ ok |-> ~versionChanged, ran |-> FALSE, sigValid |-> FALSE ]
+           [ ok |-> ~versionChanged, ran |-> FALSE ]
        ELSE IF versionChanged /\ appInputMode = "none" THEN
-           [ ok |-> FALSE, ran |-> FALSE, sigValid |-> FALSE ]
+           [ ok |-> FALSE, ran |-> FALSE ]
        ELSE IF appInputMode = "none" THEN
            (* charms-client/src/lib.rs:516-531: checks ONLY is_simple_transfer;
             * does NOT check appX = "empty". *)
-           [ ok |-> isSimple, ran |-> FALSE, sigValid |-> FALSE ]
+           [ ok |-> isSimple, ran |-> FALSE ]
        ELSE IF ~versionChanged /\ appX = "empty" /\ isSimple THEN
            (* charms-app-runner/src/lib.rs:571-576: simple-transfer fast path. *)
-           [ ok |-> TRUE, ran |-> FALSE, sigValid |-> FALSE ]
+           [ ok |-> TRUE, ran |-> FALSE ]
        ELSE
            (* charms-app-runner/src/lib.rs:579-591: execute binary & verify sig. *)
-           LET valid == CanRunValidBinary(curVer, appInputMode)
-           IN [ ok |-> valid, ran |-> valid, sigValid |-> valid ]
+           LET accepted == CanRunValidBinary(curVer, appInputMode)
+           IN [ ok |-> accepted, ran |-> accepted ]
 
 (* Independent continuity specification for `VersionContinuityPreserved`. *)
 IndependentContinuityCheck(srcVs, curVer, appRan, ranSigValid) ==
@@ -207,7 +222,13 @@ HostScrollsOk(hasScroll, scrollKey, hostTagMode) ==
 (* Genesis ledger transactions (pre-existing confirmed UTXOs, output index 0) *)
 (* -------------------------------------------------------------------------- *)
 
-GenesisTxCount == 7
+GenesisTxCount == 8
+
+(* Candidate beaming destination UTXOs for `BeamOutSpell`:
+ *   - 2: unenchanted Litecoin placeholder
+ *   - 3: enchanted legacy Bitcoin v8 Taproot-witness UTXO
+ *   - 4: enchanted Bitcoin v16 OP_RETURN UTXO *)
+BeamDestTargets == {2, 3, 4}
 
 GenesisTxs ==
     [ id \in 1..GenesisTxCount |->
@@ -239,6 +260,10 @@ GenesisTxs ==
             (* Finalized Bitcoin v16 beamed-out token targeting placeholder tx 2 *)
             [ chain |-> "btc", enc |-> "op_return", final |-> TRUE,
               amount |-> 1, verMode |-> "v1_h1", beamedTo |-> 2, pinAuth |-> TRUE ]
+          [] id = 8 ->
+            (* Finalized Bitcoin v16 beamed-out token targeting enchanted witness tx 3 *)
+            [ chain |-> "btc", enc |-> "op_return", final |-> TRUE,
+              amount |-> 1, verMode |-> "v1_h1", beamedTo |-> 3, pinAuth |-> TRUE ]
     ]
 
 CleanAudit ==
@@ -246,7 +271,7 @@ CleanAudit ==
       appListed |-> FALSE,
       appX |-> "empty",
       appRan |-> FALSE,
-      ranSigValid |-> FALSE,
+      sigValid |-> FALSE,
       verMode |-> "none",
       pinAuth |-> TRUE,
       spentRealCharm |-> FALSE,
@@ -297,119 +322,119 @@ DirectSpendSpell ==
           outAmount \in {0, 1},
           curVer \in VerModes,
           appInputMode \in AppInputModes :
-        (* Drop redundant "some_signed" when curVer is an unsigned bad hash *)
-        /\ (appInputMode = "some_signed" => (curVer = "none" \/ curVer \in ValidSignedVerModes))
-        /\ LET inTx     == txs[inId]
-               inVs     == VirtualSpell(inTx, inTagMode)
-               wfOk     == /\ inVs.beamedTo = 0
-                           /\ (outAmount > 0 => appListed)
-               noOrphan == (curVer /= "none" => appListed)
-               inRefOk  == (inVs.amount > 0 => appListed)
-               contOk   == InputVersionContinuity(inVs, curVer, appListed)
-               verChg   == InputVersionChanged(inVs, curVer)
-               exec     == AppExecutionOutcome(appListed, appX, inVs.amount, outAmount,
-                                               curVer, verChg, appInputMode)
-               pinAuth  == \/ curVer = "none"
-                           \/ (exec.ran /\ exec.sigValid)
-                           \/ (inVs.amount > 0 /\ inVs.verMode = curVer /\ inTx.pinAuth)
-               specCont == IndependentContinuityCheck(inVs, curVer, exec.ran, exec.sigValid)
-               specBeam == (inTx.beamedTo = 0)
-               newId    == txCount + 1
-               newTx    == [ chain |-> inTx.chain,
-                             enc |-> "op_return",
-                             final |-> TRUE,
-                             amount |-> outAmount,
-                             verMode |-> curVer,
-                             beamedTo |-> 0,
-                             pinAuth |-> pinAuth ]
-               newAudit == [ active |-> TRUE,
-                             appListed |-> appListed,
-                             appX |-> appX,
-                             appRan |-> exec.ran,
-                             ranSigValid |-> exec.sigValid,
-                             verMode |-> curVer,
-                             pinAuth |-> pinAuth,
-                             spentRealCharm |-> (inTx.amount > 0),
-                             spentSeenCharm |-> (inVs.amount > 0),
-                             inAmountSeen |-> inVs.amount,
-                             outAmount |-> outAmount,
-                             hostChainReal |-> inTx.chain,
-                             hasScroll |-> FALSE,
-                             scrollsUsedKey |-> "none",
-                             prevTxHostTag |-> FirstTag(inTagMode),
-                             prevTxSpellTag |-> LastTag(inTagMode),
-                             continuityOk |-> specCont,
-                             beamingOk |-> specBeam ]
-           IN
-           /\ wfOk
-           /\ noOrphan
-           /\ inRefOk
-           /\ contOk
-           /\ exec.ok
-           /\ txs' = [ id \in 1..newId |-> IF id = newId THEN newTx ELSE txs[id] ]
-           /\ txCount' = newId
-           /\ spent' = spent \cup {inId}
-           /\ beamClaimed' = beamClaimed
-           /\ audit' = newAudit
-           /\ step' = step + 1
+        LET inTx            == txs[inId]
+            inVs            == VirtualSpell(inTx, inTagMode)
+            wfOk            == /\ inVs.beamedTo = 0
+                               /\ (outAmount > 0 => appListed)
+            noOrphan        == (curVer /= "none" => appListed)
+            inRefOk         == (inVs.amount > 0 => appListed)
+            contOk          == InputVersionContinuity(inVs, curVer, appListed)
+            verChg          == InputVersionChanged(inVs, curVer)
+            exec            == AppExecutionOutcome(appListed, appX, inVs.amount, outAmount,
+                                                   curVer, verChg, appInputMode)
+            witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
+            pinAuth         == \/ curVer = "none"
+                               \/ (exec.ran /\ witnessSigValid)
+                               \/ (inVs.amount > 0 /\ inVs.verMode = curVer /\ inTx.pinAuth)
+            specCont        == IndependentContinuityCheck(inVs, curVer, exec.ran, witnessSigValid)
+            specBeam        == (inTx.beamedTo = 0)
+            newId           == txCount + 1
+            newTx           == [ chain |-> inTx.chain,
+                                 enc |-> "op_return",
+                                 final |-> TRUE,
+                                 amount |-> outAmount,
+                                 verMode |-> curVer,
+                                 beamedTo |-> 0,
+                                 pinAuth |-> pinAuth ]
+            newAudit        == [ active |-> TRUE,
+                                 appListed |-> appListed,
+                                 appX |-> appX,
+                                 appRan |-> exec.ran,
+                                 sigValid |-> witnessSigValid,
+                                 verMode |-> curVer,
+                                 pinAuth |-> pinAuth,
+                                 spentRealCharm |-> (inTx.amount > 0),
+                                 spentSeenCharm |-> (inVs.amount > 0),
+                                 inAmountSeen |-> inVs.amount,
+                                 outAmount |-> outAmount,
+                                 hostChainReal |-> inTx.chain,
+                                 hasScroll |-> FALSE,
+                                 scrollsUsedKey |-> "none",
+                                 prevTxHostTag |-> FirstTag(inTagMode),
+                                 prevTxSpellTag |-> LastTag(inTagMode),
+                                 continuityOk |-> specCont,
+                                 beamingOk |-> specBeam ]
+        IN
+        /\ wfOk
+        /\ noOrphan
+        /\ inRefOk
+        /\ contOk
+        /\ exec.ok
+        /\ txs' = [ id \in 1..newId |-> IF id = newId THEN newTx ELSE txs[id] ]
+        /\ txCount' = newId
+        /\ spent' = spent \cup {inId}
+        /\ beamClaimed' = beamClaimed
+        /\ audit' = newAudit
+        /\ step' = step + 1
 
 (* Action 2: Direct single-input v16 spell that marks output 0 in `beamed_outs`
- * targeting unspent placeholder UTXO `tx 2` on Litecoin. *)
+ * targeting an unspent UTXO in `BeamDestTargets` (unenchanted placeholder 2,
+ * enchanted witness UTXO 3, or enchanted OP_RETURN UTXO 4). *)
 BeamOutSpell ==
     /\ step < MaxSteps
-    /\ ~(2 \in spent)
-    /\ \E inId \in ((1..txCount) \ spent) \ {2},
+    /\ \E destTarget \in BeamDestTargets \ spent :
+       \E inId \in ((1..txCount) \ spent) \ {destTarget},
           curVer \in VerModes,
           appInputMode \in AppInputModes :
-        /\ (appInputMode = "some_signed" => (curVer = "none" \/ curVer \in ValidSignedVerModes))
-        /\ LET inTx     == txs[inId]
-               inVs     == VirtualSpell(inTx, inTx.chain)
-               wfOk     == (inVs.beamedTo = 0)
-               contOk   == InputVersionContinuity(inVs, curVer, TRUE)
-               verChg   == InputVersionChanged(inVs, curVer)
-               exec     == AppExecutionOutcome(TRUE, "empty", inVs.amount, 1,
-                                               curVer, verChg, appInputMode)
-               pinAuth  == \/ curVer = "none"
-                           \/ (exec.ran /\ exec.sigValid)
-                           \/ (inVs.amount > 0 /\ inVs.verMode = curVer /\ inTx.pinAuth)
-               specCont == IndependentContinuityCheck(inVs, curVer, exec.ran, exec.sigValid)
-               specBeam == (inTx.beamedTo = 0)
-               newId    == txCount + 1
-               newTx    == [ chain |-> inTx.chain,
-                             enc |-> "op_return",
-                             final |-> TRUE,
-                             amount |-> 1,
-                             verMode |-> curVer,
-                             beamedTo |-> 2,
-                             pinAuth |-> pinAuth ]
-               newAudit == [ active |-> TRUE,
-                             appListed |-> TRUE,
-                             appX |-> "empty",
-                             appRan |-> exec.ran,
-                             ranSigValid |-> exec.sigValid,
-                             verMode |-> curVer,
-                             pinAuth |-> pinAuth,
-                             spentRealCharm |-> (inTx.amount > 0),
-                             spentSeenCharm |-> (inVs.amount > 0),
-                             inAmountSeen |-> inVs.amount,
-                             outAmount |-> 1,
-                             hostChainReal |-> inTx.chain,
-                             hasScroll |-> FALSE,
-                             scrollsUsedKey |-> "none",
-                             prevTxHostTag |-> inTx.chain,
-                             prevTxSpellTag |-> inTx.chain,
-                             continuityOk |-> specCont,
-                             beamingOk |-> specBeam ]
-           IN
-           /\ wfOk
-           /\ contOk
-           /\ exec.ok
-           /\ txs' = [ id \in 1..newId |-> IF id = newId THEN newTx ELSE txs[id] ]
-           /\ txCount' = newId
-           /\ spent' = spent \cup {inId}
-           /\ beamClaimed' = beamClaimed
-           /\ audit' = newAudit
-           /\ step' = step + 1
+        LET inTx            == txs[inId]
+            inVs            == VirtualSpell(inTx, inTx.chain)
+            wfOk            == (inVs.beamedTo = 0)
+            contOk          == InputVersionContinuity(inVs, curVer, TRUE)
+            verChg          == InputVersionChanged(inVs, curVer)
+            exec            == AppExecutionOutcome(TRUE, "empty", inVs.amount, 1,
+                                                   curVer, verChg, appInputMode)
+            witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
+            pinAuth         == \/ curVer = "none"
+                               \/ (exec.ran /\ witnessSigValid)
+                               \/ (inVs.amount > 0 /\ inVs.verMode = curVer /\ inTx.pinAuth)
+            specCont        == IndependentContinuityCheck(inVs, curVer, exec.ran, witnessSigValid)
+            specBeam        == (inTx.beamedTo = 0)
+            newId           == txCount + 1
+            newTx           == [ chain |-> inTx.chain,
+                                 enc |-> "op_return",
+                                 final |-> TRUE,
+                                 amount |-> 1,
+                                 verMode |-> curVer,
+                                 beamedTo |-> destTarget,
+                                 pinAuth |-> pinAuth ]
+            newAudit        == [ active |-> TRUE,
+                                 appListed |-> TRUE,
+                                 appX |-> "empty",
+                                 appRan |-> exec.ran,
+                                 sigValid |-> witnessSigValid,
+                                 verMode |-> curVer,
+                                 pinAuth |-> pinAuth,
+                                 spentRealCharm |-> (inTx.amount > 0),
+                                 spentSeenCharm |-> (inVs.amount > 0),
+                                 inAmountSeen |-> inVs.amount,
+                                 outAmount |-> 1,
+                                 hostChainReal |-> inTx.chain,
+                                 hasScroll |-> FALSE,
+                                 scrollsUsedKey |-> "none",
+                                 prevTxHostTag |-> inTx.chain,
+                                 prevTxSpellTag |-> inTx.chain,
+                                 continuityOk |-> specCont,
+                                 beamingOk |-> specBeam ]
+        IN
+        /\ wfOk
+        /\ contOk
+        /\ exec.ok
+        /\ txs' = [ id \in 1..newId |-> IF id = newId THEN newTx ELSE txs[id] ]
+        /\ txCount' = newId
+        /\ spent' = spent \cup {inId}
+        /\ beamClaimed' = beamClaimed
+        /\ audit' = newAudit
+        /\ step' = step + 1
 
 (* Action 3: Direct single-input v16 spell with `tx.scrolls` non-empty,
  * checking `host_scrolls` key selection against `prev_txs` tags. *)
@@ -418,40 +443,41 @@ ScrollsSpendSpell ==
     /\ \E inId \in {1, 2, 3} \ spent,
           inTagMode \in PrevTxTags,
           scrollKey \in Chains :
-        LET inTx     == txs[inId]
-            inVs     == VirtualSpell(inTx, inTagMode)
-            appList  == (inVs.amount > 0)
-            outAmt   == inVs.amount
-            wfOk     == (inVs.beamedTo = 0)
-            scrollOk == HostScrollsOk(TRUE, scrollKey, inTagMode)
-            exec     == AppExecutionOutcome(appList, "empty", inVs.amount, outAmt,
-                                            inVs.verMode, FALSE, "none")
-            newId    == txCount + 1
-            newTx    == [ chain |-> inTx.chain,
-                          enc |-> "op_return",
-                          final |-> TRUE,
-                          amount |-> outAmt,
-                          verMode |-> inVs.verMode,
-                          beamedTo |-> 0,
-                          pinAuth |-> inTx.pinAuth ]
-            newAudit == [ active |-> TRUE,
-                          appListed |-> appList,
-                          appX |-> "empty",
-                          appRan |-> exec.ran,
-                          ranSigValid |-> exec.sigValid,
-                          verMode |-> inVs.verMode,
-                          pinAuth |-> inTx.pinAuth,
-                          spentRealCharm |-> (inTx.amount > 0),
-                          spentSeenCharm |-> (inVs.amount > 0),
-                          inAmountSeen |-> inVs.amount,
-                          outAmount |-> outAmt,
-                          hostChainReal |-> inTx.chain,
-                          hasScroll |-> TRUE,
-                          scrollsUsedKey |-> scrollKey,
-                          prevTxHostTag |-> FirstTag(inTagMode),
-                          prevTxSpellTag |-> LastTag(inTagMode),
-                          continuityOk |-> TRUE,
-                          beamingOk |-> (inTx.beamedTo = 0) ]
+        LET inTx            == txs[inId]
+            inVs            == VirtualSpell(inTx, inTagMode)
+            appList         == (inVs.amount > 0)
+            outAmt          == inVs.amount
+            wfOk            == (inVs.beamedTo = 0)
+            scrollOk        == HostScrollsOk(TRUE, scrollKey, inTagMode)
+            exec            == AppExecutionOutcome(appList, "empty", inVs.amount, outAmt,
+                                                   inVs.verMode, FALSE, "none")
+            witnessSigValid == WitnessBinaryValid(inVs.verMode, "none")
+            newId           == txCount + 1
+            newTx           == [ chain |-> inTx.chain,
+                                 enc |-> "op_return",
+                                 final |-> TRUE,
+                                 amount |-> outAmt,
+                                 verMode |-> inVs.verMode,
+                                 beamedTo |-> 0,
+                                 pinAuth |-> inTx.pinAuth ]
+            newAudit        == [ active |-> TRUE,
+                                 appListed |-> appList,
+                                 appX |-> "empty",
+                                 appRan |-> exec.ran,
+                                 sigValid |-> witnessSigValid,
+                                 verMode |-> inVs.verMode,
+                                 pinAuth |-> inTx.pinAuth,
+                                 spentRealCharm |-> (inTx.amount > 0),
+                                 spentSeenCharm |-> (inVs.amount > 0),
+                                 inAmountSeen |-> inVs.amount,
+                                 outAmount |-> outAmt,
+                                 hostChainReal |-> inTx.chain,
+                                 hasScroll |-> TRUE,
+                                 scrollsUsedKey |-> scrollKey,
+                                 prevTxHostTag |-> FirstTag(inTagMode),
+                                 prevTxSpellTag |-> LastTag(inTagMode),
+                                 continuityOk |-> TRUE,
+                                 beamingOk |-> (inTx.beamedTo = 0) ]
         IN
         /\ wfOk
         /\ scrollOk
@@ -464,7 +490,7 @@ ScrollsSpendSpell ==
         /\ step' = step + 1
 
 (* Action 4: Cross-chain beaming claim spell checked by `charms_client::is_correct`.
- * Spends placeholder UTXO `destId` and claims beamed charms from `beamSrcId`. *)
+ * Spends destination UTXO `destId` and claims beamed charms from `beamSrcId`. *)
 BeamClaimSpell ==
     /\ step < MaxSteps
     /\ \E destId \in (1..txCount) \ spent,
@@ -477,59 +503,59 @@ BeamClaimSpell ==
           appInputMode \in AppInputModes :
         /\ destId /= beamSrcId
         /\ txs[beamSrcId].beamedTo /= 0
-        /\ (appInputMode = "some_signed" => (curVer = "none" \/ curVer \in ValidSignedVerModes))
-        /\ LET destTx   == txs[destId]
-               srcTx    == txs[beamSrcId]
-               destVs   == VirtualSpell(destTx, destTagMode)
-               srcVs    == VirtualSpell(srcTx, srcTagMode)
-               finalOk  == ProvenFinal(srcTx, srcTagMode)
-               wfOk     == /\ destVs.beamedTo = 0
-                           /\ destVs.amount = 0
-                           /\ srcVs.beamedTo = destId
-                           /\ (outAmount > 0 => appListed)
-               noOrphan == (curVer /= "none" => appListed)
-               inRefOk  == (srcVs.amount > 0 => appListed)
-               prevCons == PrevVersionsConsistent(destVs, srcVs)
-               contOk   == InputVersionContinuity(srcVs, curVer, appListed)
-               verChg   == InputVersionChanged(srcVs, curVer)
-               exec     == AppExecutionOutcome(appListed, "empty", srcVs.amount, outAmount,
-                                               curVer, verChg, appInputMode)
-               pinAuth  == \/ curVer = "none"
-                           \/ (exec.ran /\ exec.sigValid)
-                           \/ (srcVs.amount > 0 /\ srcVs.verMode = curVer /\ srcTx.pinAuth)
-               specCont == IndependentContinuityCheck(srcVs, curVer, exec.ran, exec.sigValid)
-               specBeam == /\ srcTx.final
-                           /\ LastTag(srcTagMode) = srcTx.chain
-                           /\ srcTx.beamedTo = destId
-                           /\ destTx.beamedTo = 0
-                           /\ destTx.amount = 0
-                           /\ ~(beamSrcId \in beamClaimed)
-               newId    == txCount + 1
-               newTx    == [ chain |-> destTx.chain,
-                             enc |-> "op_return",
-                             final |-> TRUE,
-                             amount |-> outAmount,
-                             verMode |-> curVer,
-                             beamedTo |-> 0,
-                             pinAuth |-> pinAuth ]
-               newAudit == [ active |-> TRUE,
-                             appListed |-> appListed,
-                             appX |-> "empty",
-                             appRan |-> exec.ran,
-                             ranSigValid |-> exec.sigValid,
-                             verMode |-> curVer,
-                             pinAuth |-> pinAuth,
-                             spentRealCharm |-> (srcTx.amount > 0 \/ destTx.amount > 0),
-                             spentSeenCharm |-> (srcVs.amount > 0),
-                             inAmountSeen |-> srcVs.amount,
-                             outAmount |-> outAmount,
-                             hostChainReal |-> destTx.chain,
-                             hasScroll |-> FALSE,
-                             scrollsUsedKey |-> "none",
-                             prevTxHostTag |-> FirstTag(destTagMode),
-                             prevTxSpellTag |-> LastTag(destTagMode),
-                             continuityOk |-> specCont,
-                             beamingOk |-> specBeam ]
+        /\ LET destTx          == txs[destId]
+               srcTx           == txs[beamSrcId]
+               destVs          == VirtualSpell(destTx, destTagMode)
+               srcVs           == VirtualSpell(srcTx, srcTagMode)
+               finalOk         == ProvenFinal(srcTx, srcTagMode)
+               wfOk            == /\ destVs.beamedTo = 0
+                                  /\ destVs.amount = 0
+                                  /\ srcVs.beamedTo = destId
+                                  /\ (outAmount > 0 => appListed)
+               noOrphan        == (curVer /= "none" => appListed)
+               inRefOk         == (srcVs.amount > 0 => appListed)
+               prevCons        == PrevVersionsConsistent(destVs, srcVs)
+               contOk          == InputVersionContinuity(srcVs, curVer, appListed)
+               verChg          == InputVersionChanged(srcVs, curVer)
+               exec            == AppExecutionOutcome(appListed, "empty", srcVs.amount, outAmount,
+                                                      curVer, verChg, appInputMode)
+               witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
+               pinAuth         == \/ curVer = "none"
+                                  \/ (exec.ran /\ witnessSigValid)
+                                  \/ (srcVs.amount > 0 /\ srcVs.verMode = curVer /\ srcTx.pinAuth)
+               specCont        == IndependentContinuityCheck(srcVs, curVer, exec.ran, witnessSigValid)
+               specBeam        == /\ srcTx.final
+                                  /\ LastTag(srcTagMode) = srcTx.chain
+                                  /\ srcTx.beamedTo = destId
+                                  /\ destTx.beamedTo = 0
+                                  /\ destTx.amount = 0
+                                  /\ ~(beamSrcId \in beamClaimed)
+               newId           == txCount + 1
+               newTx           == [ chain |-> destTx.chain,
+                                    enc |-> "op_return",
+                                    final |-> TRUE,
+                                    amount |-> outAmount,
+                                    verMode |-> curVer,
+                                    beamedTo |-> 0,
+                                    pinAuth |-> pinAuth ]
+               newAudit        == [ active |-> TRUE,
+                                    appListed |-> appListed,
+                                    appX |-> "empty",
+                                    appRan |-> exec.ran,
+                                    sigValid |-> witnessSigValid,
+                                    verMode |-> curVer,
+                                    pinAuth |-> pinAuth,
+                                    spentRealCharm |-> (srcTx.amount > 0 \/ destTx.amount > 0),
+                                    spentSeenCharm |-> (srcVs.amount > 0),
+                                    inAmountSeen |-> srcVs.amount,
+                                    outAmount |-> outAmount,
+                                    hostChainReal |-> destTx.chain,
+                                    hasScroll |-> FALSE,
+                                    scrollsUsedKey |-> "none",
+                                    prevTxHostTag |-> FirstTag(destTagMode),
+                                    prevTxSpellTag |-> LastTag(destTagMode),
+                                    continuityOk |-> specCont,
+                                    beamingOk |-> specBeam ]
            IN
            /\ finalOk
            /\ wfOk
@@ -559,57 +585,57 @@ DualInputSpendSpell ==
           appInputMode \in AppInputModes :
         /\ in1 < in2
         /\ txs[in1].chain = txs[in2].chain
-        /\ (appInputMode = "some_signed" => (curVer = "none" \/ curVer \in ValidSignedVerModes))
-        /\ LET tx1      == txs[in1]
-               tx2      == txs[in2]
-               vs1      == VirtualSpell(tx1, tx1.chain)
-               vs2      == VirtualSpell(tx2, tx2.chain)
-               inTotal  == vs1.amount + vs2.amount
-               wfOk     == /\ vs1.beamedTo = 0
-                           /\ vs2.beamedTo = 0
-                           /\ (outAmount > 0 => appListed)
-               noOrphan == (curVer /= "none" => appListed)
-               inRefOk  == ((vs1.amount > 0 \/ vs2.amount > 0) => appListed)
-               prevCons == PrevVersionsConsistent(vs1, vs2)
-               contOk   == /\ InputVersionContinuity(vs1, curVer, appListed)
-                           /\ InputVersionContinuity(vs2, curVer, appListed)
-               verChg   == \/ InputVersionChanged(vs1, curVer)
-                           \/ InputVersionChanged(vs2, curVer)
-               exec     == AppExecutionOutcome(appListed, "empty", inTotal, outAmount,
-                                               curVer, verChg, appInputMode)
-               pinAuth  == \/ curVer = "none"
-                           \/ (exec.ran /\ exec.sigValid)
-                           \/ (vs1.amount > 0 /\ vs1.verMode = curVer /\ tx1.pinAuth)
-                           \/ (vs2.amount > 0 /\ vs2.verMode = curVer /\ tx2.pinAuth)
-               specCont == /\ IndependentContinuityCheck(vs1, curVer, exec.ran, exec.sigValid)
-                           /\ IndependentContinuityCheck(vs2, curVer, exec.ran, exec.sigValid)
-               specBeam == (tx1.beamedTo = 0 /\ tx2.beamedTo = 0)
-               newId    == txCount + 1
-               newTx    == [ chain |-> tx1.chain,
-                             enc |-> "op_return",
-                             final |-> TRUE,
-                             amount |-> outAmount,
-                             verMode |-> curVer,
-                             beamedTo |-> 0,
-                             pinAuth |-> pinAuth ]
-               newAudit == [ active |-> TRUE,
-                             appListed |-> appListed,
-                             appX |-> "empty",
-                             appRan |-> exec.ran,
-                             ranSigValid |-> exec.sigValid,
-                             verMode |-> curVer,
-                             pinAuth |-> pinAuth,
-                             spentRealCharm |-> (tx1.amount > 0 \/ tx2.amount > 0),
-                             spentSeenCharm |-> (vs1.amount > 0 \/ vs2.amount > 0),
-                             inAmountSeen |-> inTotal,
-                             outAmount |-> outAmount,
-                             hostChainReal |-> tx1.chain,
-                             hasScroll |-> FALSE,
-                             scrollsUsedKey |-> "none",
-                             prevTxHostTag |-> tx1.chain,
-                             prevTxSpellTag |-> tx1.chain,
-                             continuityOk |-> specCont,
-                             beamingOk |-> specBeam ]
+        /\ LET tx1             == txs[in1]
+               tx2             == txs[in2]
+               vs1             == VirtualSpell(tx1, tx1.chain)
+               vs2             == VirtualSpell(tx2, tx2.chain)
+               inTotal         == vs1.amount + vs2.amount
+               wfOk            == /\ vs1.beamedTo = 0
+                                  /\ vs2.beamedTo = 0
+                                  /\ (outAmount > 0 => appListed)
+               noOrphan        == (curVer /= "none" => appListed)
+               inRefOk         == ((vs1.amount > 0 \/ vs2.amount > 0) => appListed)
+               prevCons        == PrevVersionsConsistent(vs1, vs2)
+               contOk          == /\ InputVersionContinuity(vs1, curVer, appListed)
+                                  /\ InputVersionContinuity(vs2, curVer, appListed)
+               verChg          == \/ InputVersionChanged(vs1, curVer)
+                                  \/ InputVersionChanged(vs2, curVer)
+               exec            == AppExecutionOutcome(appListed, "empty", inTotal, outAmount,
+                                                      curVer, verChg, appInputMode)
+               witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
+               pinAuth         == \/ curVer = "none"
+                                  \/ (exec.ran /\ witnessSigValid)
+                                  \/ (vs1.amount > 0 /\ vs1.verMode = curVer /\ tx1.pinAuth)
+                                  \/ (vs2.amount > 0 /\ vs2.verMode = curVer /\ tx2.pinAuth)
+               specCont        == /\ IndependentContinuityCheck(vs1, curVer, exec.ran, witnessSigValid)
+                                  /\ IndependentContinuityCheck(vs2, curVer, exec.ran, witnessSigValid)
+               specBeam        == (tx1.beamedTo = 0 /\ tx2.beamedTo = 0)
+               newId           == txCount + 1
+               newTx           == [ chain |-> tx1.chain,
+                                    enc |-> "op_return",
+                                    final |-> TRUE,
+                                    amount |-> outAmount,
+                                    verMode |-> curVer,
+                                    beamedTo |-> 0,
+                                    pinAuth |-> pinAuth ]
+               newAudit        == [ active |-> TRUE,
+                                    appListed |-> appListed,
+                                    appX |-> "empty",
+                                    appRan |-> exec.ran,
+                                    sigValid |-> witnessSigValid,
+                                    verMode |-> curVer,
+                                    pinAuth |-> pinAuth,
+                                    spentRealCharm |-> (tx1.amount > 0 \/ tx2.amount > 0),
+                                    spentSeenCharm |-> (vs1.amount > 0 \/ vs2.amount > 0),
+                                    inAmountSeen |-> inTotal,
+                                    outAmount |-> outAmount,
+                                    hostChainReal |-> tx1.chain,
+                                    hasScroll |-> FALSE,
+                                    scrollsUsedKey |-> "none",
+                                    prevTxHostTag |-> tx1.chain,
+                                    prevTxSpellTag |-> tx1.chain,
+                                    continuityOk |-> specCont,
+                                    beamingOk |-> specBeam ]
            IN
            /\ wfOk
            /\ noOrphan
@@ -688,7 +714,7 @@ SpentCharmAuthorized ==
     audit.active =>
         /\ (audit.spentSeenCharm => audit.appListed)
         /\ (audit.inAmountSeen /= audit.outAmount => audit.appRan)
-        /\ (audit.appRan => audit.ranSigValid)
+        /\ (audit.appRan => audit.sigValid)
 
 (* 7. Across every direct spend, beaming claim, and dual-input spend, version
  *    continuity holds (simple stays simple, versioned stays versioned, v0 stays

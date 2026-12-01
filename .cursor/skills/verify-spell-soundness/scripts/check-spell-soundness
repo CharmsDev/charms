@@ -228,7 +228,7 @@ while [[ ${#REMAINING[@]} -gt 0 ]]; do
         break
     fi
 
-    broken="$(sed -n 's/^Error: Invariant \([^ ]*\) is violated\..*/\1/p' "$run_out" | head -n 1 || true)"
+    broken="$(sed -nE 's/^Error: Invariant ([^ ]+) is violated(\.| by the initial state:).*/\1/p' "$run_out" | head -n 1 || true)"
     if [[ -z "$broken" ]]; then
         echo "error: TLC exited ${tlc_rc} without naming a violated invariant:" >&2
         cat "$run_out" >&2
@@ -274,6 +274,7 @@ if [[ ${#FAILED_INVARIANTS[@]} -gt 0 ]]; then
             sed -n '/^Error: Invariant/,/^Finished in /p' "$out_file"
         else
             awk '
+                /^Error: Invariant .* is violated by the initial state:/ { in_state = 1; print; next }
                 /^Error: Invariant / { print; next }
                 /^State [0-9]+:/ { in_state = 1; print; next }
                 in_state && /^\/\\ (step|txCount|spent|beamClaimed) =/ { print; next }
