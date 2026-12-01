@@ -5,15 +5,17 @@ use bitcoin::{
 use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction, SpellProverInput,
     bitcoin_tx::BitcoinTx,
+    is_correct,
     tx::{EnchantedTx, Tx},
 };
 use charms_data::{App, AppInput, AppSignature, B32, Data, TOKEN, UtxoId, VersionedApp, util};
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use wasmi::{Caller, Config, Engine, Error, Extern, Linker, Memory, Module, Store};
@@ -58,12 +60,74 @@ const MINIMAL_VERSIONED_APP: &[u8] = &[
     0x0a, 0x09, 0x02, 0x02, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x01, 0x0b, // bodies
 ];
 
-fn wasm_guest_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CHARMS_SPELL_CHECKER_WASM") {
+const OPT_WASM_REL_PATH: &str = "wasm32-wasip1/release/charms-spell-checker-wasm.opt.wasm";
+
+fn resolve_relative_target_dir(rel: &Path, current_exe: Option<&Path>) -> PathBuf {
+    // Cargo resolves relative `CARGO_TARGET_DIR` against the caller's cwd, then runs test
+    // binaries with cwd set to `CARGO_MANIFEST_DIR`. Recover the resolved target directory
+    // from the test executable path (`<target_dir>/<profile>/deps/<bin>` or
+    // `<target_dir>/<triple>/<profile>/deps/<bin>`).
+    if let Some(exe) = current_exe
+        && let Some(deps) = exe
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "deps"))
+        && let Some(profile_dir) = deps.parent()
+    {
+        let normalized_rel: PathBuf = rel
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        if !normalized_rel.as_os_str().is_empty() {
+            for candidate in [
+                profile_dir.parent(),
+                profile_dir.parent().and_then(Path::parent),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if candidate.ends_with(&normalized_rel) {
+                    return candidate.to_path_buf();
+                }
+            }
+        }
+        if let Some(target_dir) = profile_dir.parent() {
+            return target_dir.to_path_buf();
+        }
+    }
+    rel.to_path_buf()
+}
+
+fn wasm_guest_path_with(
+    explicit: Option<OsString>,
+    cargo_target_dir: Option<OsString>,
+    current_exe: Option<&Path>,
+    manifest_dir: &Path,
+) -> PathBuf {
+    if let Some(path) = explicit.filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
     }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/wasm32-wasip1/release/charms-spell-checker-wasm.opt.wasm")
+    let target_dir = match cargo_target_dir.filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                path
+            } else {
+                resolve_relative_target_dir(&path, current_exe)
+            }
+        }
+        None => manifest_dir.join("target"),
+    };
+    target_dir.join(OPT_WASM_REL_PATH)
+}
+
+fn wasm_guest_path() -> PathBuf {
+    let current_exe = std::env::current_exe().ok();
+    wasm_guest_path_with(
+        std::env::var_os("CHARMS_SPELL_CHECKER_WASM"),
+        std::env::var_os("CARGO_TARGET_DIR"),
+        current_exe.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
 }
 
 fn load_wasm_guest() -> Vec<u8> {
@@ -642,18 +706,102 @@ fn invalid_spells_trap_without_emitting_stdout() {
     assert!(!missing_outcome.succeeded, "missing prev_txs must fail");
     assert!(missing_outcome.stdout.is_empty());
 
-    // 3. Wrong protocol version (is_correct returns Ok(false), exercising assert!).
+    // 3. Wrong protocol version (`well_formed` fails inside `is_correct`, returning `Err`).
     let mut wrong_version = build_immutable_spell_input(MINIMAL_OK_APP);
     wrong_version.spell.version = CURRENT_VERSION - 1;
     let version_outcome = run_wasi_guest(&wasm_bytes, util::write(&wrong_version).unwrap());
-    assert!(
-        !version_outcome.succeeded,
-        "stale spell version must fail assertion"
-    );
+    assert!(!version_outcome.succeeded, "stale spell version must fail");
     assert!(version_outcome.stdout.is_empty());
 
-    // 4. Malformed CBOR input.
+    // 4. Valid spell declaring a Scrolls output without signed `scroll_outputs`:
+    //    `is_correct()` returns `Ok(false)` (not `Err`), exercising the guest's `assert!`.
+    let mut unbound_scrolls = build_immutable_spell_input(MINIMAL_OK_APP);
+    unbound_scrolls.spell.tx.scrolls = Some(BTreeSet::from([0]));
+    assert!(
+        !is_correct(
+            &unbound_scrolls.spell,
+            &unbound_scrolls.prev_txs,
+            unbound_scrolls.app_input.clone(),
+            &unbound_scrolls.self_spell_vk,
+            &unbound_scrolls.tx_ins_beamed_source_utxos,
+            unbound_scrolls.scroll_outputs.as_ref(),
+        )
+        .expect("unbound Scrolls outputs must return Ok(false), not Err"),
+        "expected is_correct() to return Ok(false)"
+    );
+    let unbound_scrolls_outcome =
+        run_wasi_guest(&wasm_bytes, util::write(&unbound_scrolls).unwrap());
+    assert!(
+        !unbound_scrolls_outcome.succeeded,
+        "guest must trap when is_correct returns Ok(false)"
+    );
+    assert!(unbound_scrolls_outcome.stdout.is_empty());
+
+    // 5. Malformed CBOR input.
     let bad_cbor_outcome = run_wasi_guest(&wasm_bytes, vec![0xff, 0xfe, 0xfd]);
     assert!(!bad_cbor_outcome.succeeded, "malformed CBOR must fail");
     assert!(bad_cbor_outcome.stdout.is_empty());
+}
+
+#[test]
+fn wasm_guest_path_honors_override_then_cargo_target_dir_then_manifest_target() {
+    let manifest_dir = Path::new("/repo/charms-spell-checker-wasm");
+    let exe_default = Path::new("/repo/custom-target/debug/deps/wasm_guest-1234");
+    let exe_triple =
+        Path::new("/repo/custom-target/x86_64-unknown-linux-gnu/debug/deps/wasm_guest-1234");
+
+    assert_eq!(
+        wasm_guest_path_with(
+            Some(OsString::from("/explicit/guest.wasm")),
+            Some(OsString::from("/other-target")),
+            Some(exe_default),
+            manifest_dir,
+        ),
+        PathBuf::from("/explicit/guest.wasm")
+    );
+
+    assert_eq!(
+        wasm_guest_path_with(
+            None,
+            Some(OsString::from("/abs/target")),
+            Some(exe_default),
+            manifest_dir,
+        ),
+        PathBuf::from("/abs/target").join(OPT_WASM_REL_PATH)
+    );
+
+    assert_eq!(
+        wasm_guest_path_with(
+            Some(OsString::from("")),
+            Some(OsString::from("custom-target")),
+            Some(exe_default),
+            manifest_dir,
+        ),
+        PathBuf::from("/repo/custom-target").join(OPT_WASM_REL_PATH)
+    );
+
+    assert_eq!(
+        wasm_guest_path_with(
+            None,
+            Some(OsString::from("custom-target")),
+            Some(exe_triple),
+            manifest_dir,
+        ),
+        PathBuf::from("/repo/custom-target").join(OPT_WASM_REL_PATH)
+    );
+
+    assert_eq!(
+        wasm_guest_path_with(
+            None,
+            Some(OsString::from("./custom-target")),
+            Some(exe_triple),
+            manifest_dir,
+        ),
+        PathBuf::from("/repo/custom-target").join(OPT_WASM_REL_PATH)
+    );
+
+    assert_eq!(
+        wasm_guest_path_with(None, Some(OsString::from("")), None, manifest_dir),
+        manifest_dir.join("target").join(OPT_WASM_REL_PATH)
+    );
 }

@@ -3,6 +3,7 @@ name: Spell checker Wasm guest PoC
 on:
   pull_request:
     paths:
+      - 'Cargo.toml'
       - 'charms-spell-checker-wasm/**'
       - 'charms-client/**'
       - 'charms-data/**'
@@ -12,6 +13,7 @@ on:
   push:
     branches: ['main']
     paths:
+      - 'Cargo.toml'
       - 'charms-spell-checker-wasm/**'
       - 'charms-client/**'
       - 'charms-data/**'
