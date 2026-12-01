@@ -1,0 +1,32 @@
+[package]
+name = "charms-spell-checker-wasm"
+description = "WASI (wasm32-wasip1) spell-checking guest PoC without direct SP1 dependencies"
+version = "16.0.0"
+edition = "2024"
+authors = ["Ivan Mikushin <ivan@charms.dev>"]
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Guest build leaves wasmi validation off, matching charms-spell-checker. A panic traps the run.
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false }
+charms-data = { path = "../charms-data", version = "16.0.0" }
+# Uses libsecp256k1's smaller precomputed ecmult tables (~1 MiB smaller binary, identical verification).
+secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }
+tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"] }
+
+[dev-dependencies]
+bitcoin = "0.32"
+secp256k1 = { version = "0.29", features = ["std"] }
+sha2 = "0.10.9"
+wasmi = { version = "2.0.0", default-features = false, features = ["stable", "std", "validate", "prefer-btree-collections"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true
