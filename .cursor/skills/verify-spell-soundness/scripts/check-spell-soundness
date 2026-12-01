@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TLA_VERSION="v1.7.4"
+TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SPEC_FILE="${SKILL_DIR}/spec/SpellSoundness.tla"
+CFG_FILE="${SKILL_DIR}/spec/SpellSoundness.cfg"
+
+ONLY_INV=""
+SHOW_FULL_TRACE=0
+
+usage() {
+    cat <<'EOF'
+Usage: check-spell-soundness [--only <InvariantName>] [--full-trace]
+
+Checks spec/SpellSoundness.tla against spec/SpellSoundness.cfg using pinned
+TLC (tlaplus v1.7.4). By default checks every invariant in the config and
+reports all failing invariants (so pre-existing findings never mask new breaks).
+
+Options:
+  --only <InvariantName>  Check only one named invariant from SpellSoundness.cfg
+  --full-trace            Print the full raw TLC counterexample trace for failures
+  -h, --help              Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --only)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --only requires an invariant name" >&2
+                exit 2
+            fi
+            ONLY_INV="$2"
+            shift 2
+            ;;
+        --full-trace)
+            SHOW_FULL_TRACE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ! command -v java >/dev/null 2>&1; then
+    echo "error: java is required to run TLC (${TLA_VERSION}); install JDK 11+ and retry." >&2
+    exit 2
+fi
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        echo "error: neither sha256sum nor shasum is installed" >&2
+        exit 2
+    fi
+}
+
+ensure_tla_jar() {
+    local jar_path
+    if [[ -n "${TLA2TOOLS_JAR:-}" ]]; then
+        jar_path="${TLA2TOOLS_JAR}"
+        if [[ ! -f "$jar_path" ]]; then
+            echo "error: TLA2TOOLS_JAR does not exist: $jar_path" >&2
+            exit 2
+        fi
+    else
+        local default_cache_root="${XDG_CACHE_HOME:-}"
+        if [[ -z "$default_cache_root" ]]; then
+            if [[ -n "${HOME:-}" ]]; then
+                default_cache_root="${HOME}/.cache"
+            else
+                default_cache_root="${TMPDIR:-/tmp}"
+            fi
+        fi
+        local cache_dir="${CHARMS_TLA_CACHE_DIR:-${default_cache_root}/charms-formal}"
+        jar_path="${cache_dir}/tla2tools-${TLA_VERSION}.jar"
+        if [[ ! -f "$jar_path" ]]; then
+            if ! command -v curl >/dev/null 2>&1; then
+                echo "error: curl is required to download tla2tools ${TLA_VERSION}" >&2
+                exit 2
+            fi
+            mkdir -p "$cache_dir"
+            local tmp_jar
+            tmp_jar="$(mktemp "${cache_dir}/.tla2tools-${TLA_VERSION}.XXXXXX")"
+            if ! curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp_jar" "$TLA_URL"; then
+                rm -f "$tmp_jar"
+                echo "error: failed to download ${TLA_URL}" >&2
+                exit 2
+            fi
+            local got_sha
+            got_sha="$(sha256_file "$tmp_jar")"
+            if [[ "$got_sha" != "$TLA_SHA256" ]]; then
+                rm -f "$tmp_jar"
+                echo "error: SHA-256 mismatch for downloaded tla2tools.jar (expected ${TLA_SHA256}, got ${got_sha})" >&2
+                exit 2
+            fi
+            mv "$tmp_jar" "$jar_path"
+        fi
+    fi
+
+    local abs_dir abs_jar
+    abs_dir="$(cd "$(dirname "$jar_path")" && pwd)"
+    abs_jar="${abs_dir}/$(basename "$jar_path")"
+
+    local actual_sha
+    actual_sha="$(sha256_file "$abs_jar")"
+    if [[ "$actual_sha" != "$TLA_SHA256" ]]; then
+        echo "error: SHA-256 mismatch for ${abs_jar} (expected ${TLA_SHA256}, got ${actual_sha})" >&2
+        exit 2
+    fi
+    printf '%s\n' "$abs_jar"
+}
+
+if [[ ! -f "$SPEC_FILE" || ! -f "$CFG_FILE" ]]; then
+    echo "error: missing spec or config under ${SKILL_DIR}/spec/" >&2
+    exit 2
+fi
+
+JAR_PATH="$(ensure_tla_jar)"
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/charms-spell-soundness.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT
+cp "$SPEC_FILE" "${WORK_DIR}/SpellSoundness.tla"
+
+# Parse non-INVARIANT sections and the invariant list from SpellSoundness.cfg.
+BASE_CFG="${WORK_DIR}/base.cfg"
+ALL_INVARIANTS=()
+in_invariants=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+    trimmed="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$trimmed" in
+        INVARIANTS|INVARIANT)
+            in_invariants=1
+            continue
+            ;;
+        INVARIANTS[[:space:]]*|INVARIANT[[:space:]]*)
+            in_invariants=1
+            inline_inv="$(printf '%s' "$trimmed" | sed -E 's/^INVARIANTS?[[:space:]]+//')"
+            if [[ -n "$inline_inv" && "$inline_inv" != '\*'* ]]; then
+                ALL_INVARIANTS+=("$inline_inv")
+            fi
+            continue
+            ;;
+        SPECIFICATION|SPECIFICATION[[:space:]]*|INIT|INIT[[:space:]]*|NEXT|NEXT[[:space:]]*|CONSTANT|CONSTANT[[:space:]]*|CONSTANTS|CONSTANTS[[:space:]]*|PROPERTY|PROPERTY[[:space:]]*|PROPERTIES|PROPERTIES[[:space:]]*|CONSTRAINT|CONSTRAINT[[:space:]]*|CONSTRAINTS|CONSTRAINTS[[:space:]]*|ACTION_CONSTRAINT|ACTION_CONSTRAINT[[:space:]]*|ACTION_CONSTRAINTS|ACTION_CONSTRAINTS[[:space:]]*|SYMMETRY|SYMMETRY[[:space:]]*|VIEW|VIEW[[:space:]]*|CHECK_DEADLOCK|CHECK_DEADLOCK[[:space:]]*|ALIAS|ALIAS[[:space:]]*|POSTCONDITION|POSTCONDITION[[:space:]]*)
+            in_invariants=0
+            ;;
+    esac
+    if [[ $in_invariants -eq 0 ]]; then
+        printf '%s\n' "$line" >> "$BASE_CFG"
+    else
+        if [[ -z "$trimmed" || "$trimmed" == '\*'* ]]; then
+            continue
+        fi
+        ALL_INVARIANTS+=("$trimmed")
+    fi
+done < "$CFG_FILE"
+
+if [[ ${#ALL_INVARIANTS[@]} -eq 0 ]]; then
+    echo "error: no INVARIANTS found in ${CFG_FILE}" >&2
+    exit 2
+fi
+
+REMAINING=()
+if [[ -n "$ONLY_INV" ]]; then
+    found=0
+    for inv in "${ALL_INVARIANTS[@]}"; do
+        if [[ "$inv" == "$ONLY_INV" ]]; then
+            found=1
+            break
+        fi
+    done
+    if [[ $found -eq 0 ]]; then
+        echo "error: invariant '${ONLY_INV}' not found in ${CFG_FILE}" >&2
+        exit 2
+    fi
+    REMAINING=("$ONLY_INV")
+else
+    REMAINING=("${ALL_INVARIANTS[@]}")
+fi
+
+FAILED_INVARIANTS=()
+PASSED_INVARIANTS=()
+TRACE_FILES=()
+SUMMARY_STATS=""
+run_idx=0
+
+while [[ ${#REMAINING[@]} -gt 0 ]]; do
+    run_idx=$((run_idx + 1))
+    run_cfg="${WORK_DIR}/run_${run_idx}.cfg"
+    run_out="${WORK_DIR}/tlc_${run_idx}.out"
+
+    cp "$BASE_CFG" "$run_cfg"
+    printf '\nINVARIANTS\n' >> "$run_cfg"
+    for inv in "${REMAINING[@]}"; do
+        printf '    %s\n' "$inv" >> "$run_cfg"
+    done
+
+    set +e
+    (
+        cd "$WORK_DIR"
+        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
+            -workers 1 \
+            -metadir "states_${run_idx}" \
+            -config "run_${run_idx}.cfg" \
+            "SpellSoundness.tla"
+    ) >"$run_out" 2>&1
+    tlc_rc=$?
+    set -e
+
+    if [[ $tlc_rc -eq 0 ]]; then
+        PASSED_INVARIANTS=("${REMAINING[@]}")
+        SUMMARY_STATS="$(grep -E '^[0-9]+ states generated,' "$run_out" | tail -n 1 || true)"
+        break
+    fi
+
+    broken="$(sed -nE 's/^Error: Invariant ([^ ]+) is violated(\.| by the initial state:).*/\1/p' "$run_out" | head -n 1 || true)"
+    if [[ -z "$broken" ]]; then
+        echo "error: TLC exited ${tlc_rc} without naming a violated invariant:" >&2
+        cat "$run_out" >&2
+        exit 2
+    fi
+
+    FAILED_INVARIANTS+=("$broken")
+    TRACE_FILES+=("$run_out")
+
+    next_remaining=()
+    for inv in "${REMAINING[@]}"; do
+        if [[ "$inv" != "$broken" ]]; then
+            next_remaining+=("$inv")
+        fi
+    done
+    REMAINING=("${next_remaining[@]}")
+done
+
+echo "Charms SpellSoundness formal verification (TLC ${TLA_VERSION})"
+echo "Spec:   ${SPEC_FILE}"
+echo "Config: ${CFG_FILE}"
+if [[ -n "$SUMMARY_STATS" ]]; then
+    echo "Scope:  ${SUMMARY_STATS}"
+fi
+echo ""
+
+for inv in "${PASSED_INVARIANTS[@]}"; do
+    printf '  PASS  %s\n' "$inv"
+done
+for inv in "${FAILED_INVARIANTS[@]}"; do
+    printf '  FAIL  %s\n' "$inv"
+done
+
+if [[ ${#FAILED_INVARIANTS[@]} -gt 0 ]]; then
+    echo ""
+    echo "Counterexamples:"
+    for idx in "${!FAILED_INVARIANTS[@]}"; do
+        inv="${FAILED_INVARIANTS[$idx]}"
+        out_file="${TRACE_FILES[$idx]}"
+        echo ""
+        echo "--- ${inv} ---"
+        if [[ $SHOW_FULL_TRACE -eq 1 ]]; then
+            sed -n '/^Error: Invariant/,/^Finished in /p' "$out_file"
+        else
+            awk '
+                /^Error: Invariant .* is violated by the initial state:/ { in_state = 1; print; next }
+                /^Error: Invariant / { print; next }
+                /^State [0-9]+:/ { in_state = 1; print; next }
+                in_state && /^\/\\ (step|txCount|spent|beamClaimed) =/ { print; next }
+                in_state && /^\/\\ audit =/ { in_audit = 1; print; next }
+                in_audit {
+                    print
+                    if (/\]$/) { in_audit = 0 }
+                    next
+                }
+                /^[0-9]+ states generated,/ { print; next }
+            ' "$out_file"
+        fi
+    done
+    exit 1
+fi
+
+exit 0
