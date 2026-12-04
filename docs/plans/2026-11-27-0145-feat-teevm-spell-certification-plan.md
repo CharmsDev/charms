@@ -11,10 +11,10 @@ execution: code
 
 ## Goal Capsule
 
-- **Objective:** A version-16 spell is accepted when the pinned teeVM module signed its statement with BIP-340, and a spell from version 15 or earlier still verifies under the SP1 key it verifies under today. A version-16 Bitcoin or Litecoin spell does not ask Scrolls to derive an address or sign a spend. A version-16 Cardano spell is not certified by a proof check inside `scrolls_cardano`.
+- **Objective:** A version-16 spell is accepted when the pinned teeVM module signed its statement with BIP-340, and a spell from version 15 or earlier still verifies under the SP1 key it verifies under today. A version-16 Bitcoin or Litecoin spell does not ask Scrolls to derive an address or sign a spend. A version-16 Cardano spell is certified by the Charms contract checking that signature. It does not ask `scrolls_cardano` to co-sign.
 - **Means:** One WASI program runs on teeVM. The version-16 proof is one BIP-340 signature over that program's raw stdout. (KTD1, KTD2, KTD3, KTD7)
 - **Authority:** The assignment's version gate, then the teeVM canister API as implemented in `teevm/teevm`, then this plan. `teevm/teevm.run` has no API.
-- **Stop conditions:** Stop the guest work if a representative spell does not fit teeVM's current instruction, memory, stdout, and ingress caps. The proposed answer to question 4 does not ask for a larger teeVM build. Stop the mainnet pin and the Ethereum upgrade until Ivan accepts or replaces the proposed answers to questions 4 through 13. Those answers are not decisions yet. Version 16 stays version 16.
+- **Stop conditions:** Stop the guest work if a representative spell does not fit teeVM's current instruction, memory, stdout, and ingress caps. The proposed answer to question 4 does not ask for a larger teeVM build. Stop the mainnet pin and the Ethereum upgrade until Ivan accepts or replaces the proposed answers that are still open: questions 4, 5, 7, 8, 10, and 13. Questions 6, 9, 11, and 12 are closed. Version 16 stays version 16.
 - **Execution:** Code follows in later pull requests. This pull request is the plan. Ivan's assistant deploys the guest module, upgrades Scrolls canisters, and upgrades the Ethereum implementation. Those deploys are not part of implementation pull requests.
 - **Who ships:** An implementer lands the code against the defaults here. Ivan's assistant runs the runbook and fills in the production key.
 
@@ -22,7 +22,7 @@ execution: code
 
 ### Summary
 
-Version 16 spell proving moves from SP1 Groth16 to one WASI program that teeVM runs and signs. The version-16 proof is one Schnorr BIP-340 signature over that program's raw stdout. Versions 0 through 15 keep today's Groth16 verification, and they keep today's Scrolls paths. A version-16 Bitcoin or Litecoin spell does not ask Scrolls for an address or a spend signature. A version-16 Cardano spell is certified by that teeVM signature in the inline datum. `scrolls_cardano` does not verify that proof. Bitcoin, Litecoin, Cardano, and Ethereum keep their current containers for the spell and the proof.
+Version 16 spell proving moves from SP1 Groth16 to one WASI program that teeVM runs and signs. The version-16 proof is one Schnorr BIP-340 signature over that program's raw stdout. The user supplies the ICP principal that calls teeVM, and teeVM charges that principal. There is no Charms fee and no standalone proving API. Versions 0 through 15 keep today's Groth16 verification, and they keep today's Scrolls paths. A version-16 Bitcoin or Litecoin spell does not ask Scrolls for an address or a spend signature. A version-16 Cardano spell is certified by the Charms contract checking that signature. It does not ask `scrolls_cardano` to co-sign, and it has no fee output. Bitcoin, Litecoin, Cardano, and Ethereum keep their current containers for the spell and the proof.
 
 ### Problem Frame
 
@@ -35,7 +35,8 @@ Version 16 is the current protocol version (`CURRENT_VERSION` in `charms-client/
 - One `run` returns the version-16 signature. Governs R4. `schemes` is `[Schnorr_Secp256k1]`, and `signatures` has that one BIP-340 signature over the raw stdout. `public_keys` returns the stored key for the scheme named. An empty scheme list is rejected and is not charged. The guest still reads the Schnorr key from stdin. The principal that seals the private input is the principal that calls `run`. teeVM does not meter Wasmi fuel. A run is limited by the 40 billion instruction message, 64 MiB of memory, and 1 MiB of stdout. Requesting `Ecdsa_Secp256k1` for this stdout fails the run: ECDSA requires exactly 32 bytes, and the statement is longer.
 - Version 16 is the teeVM spell version. Governs R3. Versions 0 through 15 keep one frozen SP1 key each, as `docs/solutions/architecture-patterns/one-spell-version-one-verification-key.md` requires. Ivan answered the release question: version 16 has not been released, and no published verification key for it exists. The teeVM check replaces `SPELL_VK` `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9` in place. `CURRENT_VERSION` stays 16. This is not a new spell version, and version 16 does not also accept that SP1 key.
 - Version 16 drops Bitcoin and Litecoin Scrolls address generation and spend-signing. Governs R8. The teeVM certificate on the spell is the authorization those canisters used to enforce before they would sign. Older versions keep `addresses` and `sign_and_submit`.
-- Version 16 does not verify a spell proof inside `scrolls_cardano`. Governs R9. The teeVM certificate in the inline datum is the certification. The canister's Ed25519 co-sign stays, because it also satisfies the withdraw script and carries the input permutation. It is not removed. Mithril finality stays. There is no Cardano address-generation method to remove.
+- Version 16 does not ask `scrolls_cardano` to co-sign. Governs R9. Ivan dropped the required signer. The Charms Cardano contract checks the BIP-340 signature. The withdraw-0 goes with that signer. Mithril finality stays a proposed answer under question 13. There is no Cardano address-generation method to remove, and there is no version-16 fee output.
+- The user pays teeVM. Governs R6. There is no Charms fee and no hosted proving API. The library and the CLI call `run` with the principal the user supplies, statically or through Internet Identity.
 
 ### Requirements
 
@@ -44,23 +45,23 @@ Version 16 is the current protocol version (`CURRENT_VERSION` in `charms-client/
 - R3. A version-16 spell verifies under the pinned teeVM Schnorr key, over the rebuilt stdout. A spell of version 0 through 15 verifies under today's SP1 Groth16 check and frozen key.
 - R4. Bitcoin, Litecoin, Cardano, and Ethereum keep their current spell containers. For version 16, the proof is the 64-byte BIP-340 signature.
 - R5. Each verifier pins the module's Schnorr public key. That key is not compiled into the guest. The version-16 statement commits it as 32 bytes, then the spell. The module's BLAKE3 is the deploy identity of the wasm. It is not an input to the signature.
-- R6. The prover, client, CLI, Scrolls canisters, Ethereum contracts, tests, and docs change as the units below say. teeVM canister deploys, Scrolls canister upgrades, and the Ethereum mainnet upgrade are a runbook for Ivan's assistant.
+- R6. The client library, the CLI, the Cardano contract, Scrolls canisters, Ethereum contracts, tests, and docs change as the units below say. The library runs in a Rust crate, the CLI, or a Wasm module or component in a web page, Node, or Bun. It is not a standalone proving API. teeVM canister deploys, Scrolls canister upgrades, the Cardano script, and the Ethereum mainnet upgrade are a runbook for Ivan's assistant.
 - R7. The design uses only behavior present in `teevm/teevm` and `teevm/teevm.run`. `teevm.run` contributes no API.
 - R8. A version-16 Bitcoin or Litecoin spell does not call `addresses` and does not ask `sign_and_submit` to sign a spend of an output that spell created. Versions 0 through 15 keep that Scrolls path.
-- R9. For a version-16 Cardano transaction, `scrolls_cardano` does not call `extract_and_verify_spell`. The client and the guest check the teeVM certificate in the inline datum. Versions 0 through 15 still verify the Groth16 proof inside `sign` and `certify_final`.
+- R9. A version-16 Cardano transaction does not list the Scrolls vkey, does not build the withdraw-0, does not call `sign`, and does not add a fee output. `CHARMS_APP_PROXY_SCRIPT` checks the BIP-340 signature. The client and the guest check the same signature. Versions 0 through 15 still use the required signer, the withdraw-0, `sign`, and the fee output.
 
 ### Actors
 
-- A1. A prover operator, who calls teeVM `prepare` and `run`.
+- A1. The Charms user, who supplies an ICP principal and calls teeVM `prepare` and `run` through the library or the CLI.
 - A2. A verifier: `charms-client`, a Scrolls canister, or `CharmsApply` on Ethereum.
 - A3. Ivan's assistant, who deploys the module, upgrades canisters, and upgrades the Ethereum implementation.
 
 ### Key Flows
 
 - F1. Prove a version-16 spell.
-  - **Trigger:** `spell prove` or `POST /spells/prove` for a version-16 spell.
+  - **Trigger:** `spell prove`, or the same call from the Rust crate or the Wasm library, for a version-16 spell.
   - **Actors:** A1
-  - **Steps:** Build `SpellProverInput`. Do not call `addresses` when the spell version is 16 and the chain is Bitcoin or Litecoin. Call teeVM `prepare` once, then `run` once with `schemes` `[Schnorr_Secp256k1]`. Embed that one signature as the proof.
+  - **Steps:** The caller supplies an ICP principal, set statically or from Internet Identity. Build `SpellProverInput`. Do not add a Charms fee output. Do not call `addresses` when the chain is Bitcoin or Litecoin. Call teeVM `prepare` once, then `run` once with `schemes` `[Schnorr_Secp256k1]`, sealed for that same principal. Embed that one signature as the proof. There is no `POST /spells/prove`.
   - **Covered by:** R1, R2, R4, R8
 - F2. Verify a spell pulled from a transaction.
   - **Trigger:** `extract_and_verify_spell`, a later spell's `is_correct`, or `CharmsApply.applySpell`.
@@ -95,10 +96,10 @@ Version 16 is the current protocol version (`CURRENT_VERSION` in `charms-client/
   - **Given:** a version-16 spell on Bitcoin or Litecoin, including one that lists `tx.scrolls`.
   - **When:** `spell prove` runs.
   - **Then:** it does not call `addresses`. A non-empty `tx.scrolls`, or a SCROLL-tagged output, fails the spell check. A version-15 spell on the same chain still calls `addresses` and still verifies `SignedScrollOutputs` under that chain's Scrolls Schnorr key.
-- AE6. A version-16 Cardano spell is certified without a canister proof check. Covers R4, R9.
-  - **Given:** a Cardano transaction whose inline datum is CBOR of a version-16 spell and the 64-byte teeVM certificate, and whose body still lists the Scrolls vkey and the withdraw-0 permutation.
-  - **When:** the client extracts it, and when `scrolls_cardano.sign` is asked to co-sign it.
-  - **Then:** the client accepts the BIP-340 signature over that stdout. `sign` adds the Ed25519 witness and does not call `extract_and_verify_spell`. A version-15 transaction on the same canister still fails `sign` when its Groth16 proof is bad.
+- AE6. A version-16 Cardano spell is certified by the Charms contract. Covers R4, R9.
+  - **Given:** a Cardano transaction whose inline datum is CBOR of a version-16 spell and the 64-byte teeVM certificate, whose Charms-script redeemer carries the input permutation, and which lists neither the Scrolls vkey nor a fee output.
+  - **When:** the client extracts it, and when the Charms contract evaluates it.
+  - **Then:** both accept the BIP-340 signature over the rebuilt stdout. The builder did not call `sign`. A version-15 transaction still requires the Scrolls vkey, the withdraw-0, and `sign`, and still fails `sign` when its Groth16 proof is bad.
 
 ### Success Criteria
 
@@ -108,20 +109,20 @@ Version 16 is the current protocol version (`CURRENT_VERSION` in `charms-client/
 
 ### Scope Boundaries
 
-In scope: the guest, the version gate, the one Schnorr signature, skipping Bitcoin and Litecoin Scrolls address generation and spend-signing for version 16, skipping the Cardano canister's spell-proof check for version 16, the prover and CLI, the Ethereum verifier source, tests, and the doc updates in the units below.
+In scope: the guest, the version gate, the one Schnorr signature, skipping Bitcoin and Litecoin Scrolls address generation and spend-signing for version 16, the Charms Cardano contract checking that signature, dropping the version-16 required signer, withdraw-0, `sign` call, and fee output, the client library and CLI, the Ethereum verifier source, tests, and the doc updates in the units below.
 
-Out of scope: a second teeVM canister, ECDSA, Ed25519, and Falcon-1024 as the version-16 certificate, a new Plutus proof checker, a Bitcoin or Litecoin consensus script that checks the spell, changing versions 0 through 15, deleting Scrolls canisters, removing Cardano `sign`, `certify_final`, the withdraw-0 permutation, or `fee_address`, changing `scrolls_ethereum` or `charms_metadata`, and anything in `teevm/teevm.run` beyond recording that the repository has no API. Canister upgrades and the Ethereum mainnet upgrade stay in the runbook.
+Out of scope: a second teeVM canister, ECDSA, Ed25519, and Falcon-1024 as the version-16 certificate, a Bitcoin or Litecoin consensus script that checks the spell, a Charms fee, a hosted proving API, changing versions 0 through 15, deleting Scrolls canisters, removing `certify_final` (question 13 is still proposed), changing `scrolls_ethereum` or `charms_metadata` beyond the version gate, and anything in `teevm/teevm.run` beyond recording that the repository has no API. Canister upgrades, the Cardano script, and the Ethereum mainnet upgrade stay in the runbook.
 
 #### Deferred to Follow-Up Work
 
-- Running the runbook: `deploy` of the guest wasm, writing the returned Schnorr key into the client and the new `CharmsApply`, upgrading `scrolls_cardano` so a version-16 `sign` does not verify the proof, and `upgradeToAndCall` on the Ethereum proxy.
+- Running the runbook: `deploy` of the guest wasm, writing the returned Schnorr key into the client, the Charms Cardano contract, and the new `CharmsApply`, and `upgradeToAndCall` on the Ethereum proxy. A new version-16 Cardano transaction does not call `sign`.
 - A teeVM build that raises the instruction limit, stdout, or ingress. The proposed answer to question 4 does not ask for one. U1 stops if the guest does not fit.
 
 ### Assumptions
 
-- The prover calls the teeVM canister `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. The ledger beside it is `thdmq-qqaaa-aaaay-aae4a-cai`. The methods below are `teevm/teevm` main `d5ae5df965c8b8f4ac97f7529a889b414b1388fd`. [teevm/teevm#30](https://github.com/teevm/teevm/pull/30) is `ccd0a7545614b401b90ca435fad60b51b278b8b4` and is no longer the tip. [#31](https://github.com/teevm/teevm/pull/31) (`5501f64ac58c57b509b41c51ba1d418f060c03c7`) is ECDSA verification wording. [#32](https://github.com/teevm/teevm/pull/32) (`a35dc47ac1982fbc65d3696fc38ea43245200d28`) switches the input seal to ML-KEM-1024 with P-384. [#33](https://github.com/teevm/teevm/pull/33) is the tip and is a test fix. Open [#34](https://github.com/teevm/teevm/pull/34) is a vetKD hedge and is not on main. Caps, prices, canister ids, and the BIP-340 signature over raw stdout are unchanged. `teevm/teevm.run` main is still the one-line README at `3f27733fbc20d61b182fe4b139bd2bef463a5988`. The runbook stops teeVM, upgrades the ledger, then upgrades teeVM, and keeps stable memory. This plan does not treat that upgrade as already done. A canister already installed keeps the previous charge until that upgrade.
+- The user's principal calls the teeVM canister `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. The ledger beside it is `thdmq-qqaaa-aaaay-aae4a-cai`. The methods below are `teevm/teevm` main `d5ae5df965c8b8f4ac97f7529a889b414b1388fd`. [teevm/teevm#30](https://github.com/teevm/teevm/pull/30) is `ccd0a7545614b401b90ca435fad60b51b278b8b4` and is no longer the tip. [#31](https://github.com/teevm/teevm/pull/31) (`5501f64ac58c57b509b41c51ba1d418f060c03c7`) is ECDSA verification wording. [#32](https://github.com/teevm/teevm/pull/32) (`a35dc47ac1982fbc65d3696fc38ea43245200d28`) switches the input seal to ML-KEM-1024 with P-384. [#33](https://github.com/teevm/teevm/pull/33) is the tip and is a test fix. Open [#34](https://github.com/teevm/teevm/pull/34) is a vetKD hedge and is not on main. Caps, prices, canister ids, and the BIP-340 signature over raw stdout are unchanged. `teevm/teevm.run` main is still the one-line README at `3f27733fbc20d61b182fe4b139bd2bef463a5988`. The runbook stops teeVM, upgrades the ledger, then upgrades teeVM, and keeps stable memory. This plan does not treat that upgrade as already done. A canister already installed keeps the previous charge until that upgrade.
 - `run` has no `public_input`. argv is `guest` only. The signature is over the raw stdout. teeVM does not compare stdout with a caller-supplied digest.
-- This repo has no Plutus script that checks a spell proof. The builder lists the Scrolls vkey as a required signer, and `sign` adds the matching witness only after `verify_tx`. Version 16 stops that proof check. It does not add a Plutus checker.
+- `CHARMS_APP_PROXY_SCRIPT` does not check a spell proof today. The builder lists the Scrolls vkey as a required signer, and `sign` adds the matching witness only after `verify_tx`, which also requires a fee output. Version 16 extends that contract to check BIP-340, and the builder drops the signer, the withdraw-0, `sign`, and the fee output. Versions 0 through 15 keep the current path.
 - Mock mode does not call teeVM. A mock proof must not verify under the pinned Schnorr key when mock mode is off.
 - The production Schnorr key is unknown until `deploy` returns it. Tests use a key generated the way `teevm` `signing.rs` derives a test key. They do not embed a guessed mainnet key.
 - A version-16 proof is 64 bytes: one BIP-340 signature over the raw stdout. One `run` with `[Schnorr_Secp256k1]` returns it. ECDSA, Ed25519, and Falcon-1024 are not in that call.
@@ -132,7 +133,7 @@ Question 1 is closed. `run` takes `schemes` and returns `signatures` in that ord
 
 Question 2 is closed. Ivan said version 16 has not been released, so no published verification key for it exists. The teeVM check replaces that unpublished SP1 key in place. It is not a new spell version.
 
-Question 3 is closed. Ivan chose one BIP-340 signature as the version-16 proof, because that signature can be checked on Bitcoin, Litecoin, Cardano, and Ethereum. Main signs raw stdout with `Schnorr_Secp256k1` (`verify_raw`, any length, and the BIP-340 test vectors match). ECDSA signs only a 32-byte stdout, and a spell statement is longer, so naming `Ecdsa_Secp256k1` fails the run with `InvalidOutput` before any key is unsealed. `ecrecover` checks an ECDSA prehash. It does not check BIP-340. `CharmsApply` checks the 64-byte signature over the rebuilt stdout. teeVM does not ship a Bitcoin script, a Cardano validator, or that Solidity contract. Its Bitcoin notes are for a guest that prints a 32-byte sighash. This certificate's stdout is the spell statement, not a sighash. [teevm/teevm#31](https://github.com/teevm/teevm/pull/31) merged as `5501f64ac58c57b509b41c51ba1d418f060c03c7` and is ECDSA verification wording. It does not change this certificate. The questions below keep their numbers. Each one now has a proposed answer. Those answers are pending Ivan's review. They are not decisions.
+Question 3 is closed. Ivan chose one BIP-340 signature as the version-16 proof, because that signature can be checked on Bitcoin, Litecoin, Cardano, and Ethereum. Main signs raw stdout with `Schnorr_Secp256k1` (`verify_raw`, any length, and the BIP-340 test vectors match). ECDSA signs only a 32-byte stdout, and a spell statement is longer, so naming `Ecdsa_Secp256k1` fails the run with `InvalidOutput` before any key is unsealed. `ecrecover` checks an ECDSA prehash. It does not check BIP-340. `CharmsApply` checks the 64-byte signature over the rebuilt stdout. teeVM does not ship a Bitcoin script, a Cardano validator, or that Solidity contract. Its Bitcoin notes are for a guest that prints a 32-byte sighash. This certificate's stdout is the spell statement, not a sighash. [teevm/teevm#31](https://github.com/teevm/teevm/pull/31) merged as `5501f64ac58c57b509b41c51ba1d418f060c03c7` and is ECDSA verification wording. It does not change this certificate. The questions below keep their numbers. Questions 6, 9, 11, and 12 are closed by Ivan. Questions 4, 5, 7, 8, 10, and 13 still have proposed answers. Those proposals are pending his review. They are not decisions.
 
 4. teeVM no longer meters Wasmi fuel (`consume_fuel(false)`). One run is bounded by the ICP message, 40 billion instructions counted by `performance_counter(0)` after the charge reply, including compilation. Memory stays 64 MiB and stdout stays 1 MiB. A `run` request is `vk`, `schemes`, `nonce`, and `encrypted_input`, and it must fit in a 2 MiB ingress message. There is no `public_input`. The certificate is that one Schnorr signature. If the WASI guest cannot re-check an older Groth16 proof and run app contracts inside those caps, only a new teeVM build can raise them. Is a new teeVM build available, or must the guest fit the current caps?
 
@@ -152,11 +153,9 @@ What would change it. A commit on `teevm/teevm.run` that defines a deploy or cer
 
 6. One `run` produces the certificate. Before the guest, teeVM charges the reservation, $10.10: the $0.10 base plus `ceil(instructions × 25,000 / 1,000,000)` microcents at 40 billion instructions. When the guest returns, the unused part is credited back. A trap or the instruction limit keeps the whole reservation. The ledger refuses the reservation when it would leave the balance below zero, and then the module is not loaded. `prepare` and `public_keys` are $0.01 each, and `public_keys` charges that once for the whole list. Anonymous callers are refused. The principal that seals the private input must be the principal that calls `run`. Which principal pays for Charms proving, and where do its credits come from?
 
-Proposed answer, pending Ivan's review. The hosted prover's ICP principal pays. Credits are that principal's USD balance on ledger `thdmq-qqaaa-aaaay-aae4a-cai`. End-user wallets are not teeVM callers.
+Question 6 is closed. Ivan said there is no Charms fee. teeVM charges whichever principal calls it, and the Charms user supplies that principal, the same way `NETWORK_PRIVATE_KEY` used to be supplied for the SP1 network. Charms does not run a standalone proving API. The product is a client library and the CLI. The library is a Wasm module or component in a web page, Node, or Bun, and a Rust crate. In each of those, and in `charms spell prove`, the principal is set statically or obtained with Internet Identity.
 
-Rationale. teeVM charges the immediate caller. `charms spell prove` forwards to the hosted prover, the same operator who today holds `NETWORK_PRIVATE_KEY` for the SP1 network. That operator's principal seals `SpellProverInput` and calls `run`. A shared wallet or proxy canister would be the caller for every user behind it, and those users could submit each other's ciphertexts (`DESIGN.md`). Credits are bought with USDC or USDT through `deposit_address` and `claim_deposits` (a claim must total at least $10), or a ledger controller grants them. Anonymous calls are refused. Users reimburse the operator through the existing prove-time Charms fee: `CHARMS_FEE_SETTINGS`, `get_charms_fee` (`fee_base` plus `fee_rate` sats per megacycle), and `ensure_hosted_funding` in `src/spell/validate.rs`, on Bitcoin and Litecoin. That fee is not the ledger debit. Cardano validation is still a TODO in that file, and Ethereum does not check it. A local prover built with the prover feature uses its own principal and its own credits. The seal is ML-KEM-1024 with P-384 (`prepare` returns 1665 bytes). The info string is unchanged: `"teevm/v0/private-input" || VK || nonce || u32be(len) || principal`.
-
-What would change it. A decision that each user calls teeVM. Each user would then need an ICP principal, credits, and a seal bound to that principal. A shared canister caller is not that design.
+That principal is the immediate caller of `prepare` and `run`, and it seals the private input. teeVM's `DESIGN.md` says a shared proxy or wallet canister is the caller for every user behind it, and those users can submit each other's ciphertexts, so a Charms backend is not the caller. `src/cli/server.rs` `POST /spells/prove` is not the version-16 path. Credits are that principal's USD balance on ledger `thdmq-qqaaa-aaaay-aae4a-cai`, bought with USDC or USDT or granted by a ledger controller. Anonymous calls are refused. Nothing in the transaction reimburses a Charms operator.
 
 7. teeVM controllers can upgrade the canister, and a signature attests that canister's code. Who may control `tacke-5iaaa-aaaay-aae4q-cai` for Charms, and is that trust accepted for version 16?
 
@@ -176,11 +175,9 @@ What would change it. A requirement that a version-16 output stay locked to a ca
 
 9. `sign_and_submit` rejects a spend whose fee output is below the canister's `check_fee`. A version-16 transaction never reaches that check. The prove builder can still add a fee output, and a hand-built transaction can leave it out. Where is the version-16 Charms fee enforced?
 
-Proposed answer, pending Ivan's review. Two fees stay where the code already enforces them. The prove-time Charms fee stays in the hosted prover. The Scrolls spend fee stays in `sign_and_submit` and does not apply to a version-16 output. Version 16 does not add a third check in the guest.
+Question 9 is closed. Ivan said there is no Charms fee, and there is no Scrolls fee either, because Scrolls covenants are replaced by teeVM.
 
-Rationale. `get_charms_fee` is `fee_base` plus `fee_rate` sats per megacycle from `CHARMS_FEE_SETTINGS`. `ensure_hosted_funding` requires a Bitcoin or Litecoin spell to fund that amount before the hosted prover will prove. If the settings are absent, the fee is zero. Spell verification, the spell checker, and `CharmsApply` do not read it. The amount depends on app cycles and on the prover's settings, which are not in the signed statement. `check_fee` in `scrolls_bitcoin` and `scrolls_litecoin` is a different formula, `fixed_cost + fee_per_input * inputs + fee_basis_points / 10000 * input sats`, paid to the canister's `fee_address`, and it runs only because the canister is about to sign the spend. A version-16 output is not locked to that key, so that check has nothing to gate. A hand-built spell can already omit the prove-time fee today, whenever it does not go through the hosted prover. The hosted prover's miner-fee estimate still pads the proof as 128 bytes in `validate.rs`. That pad is stale for a 64-byte certificate. The fee's enforcement point does not depend on the pad, and the implementation updates the pad to 64.
-
-What would change it. A requirement that a hand-built version-16 spell be invalid without a fee output. The address and the formula would then have to be pinned in the guest and in every verifier. That formula is not a consensus rule in this repo.
+A version-16 transaction does not add the output `get_charms_fee` computes from `CHARMS_FEE_SETTINGS`, and it does not add the `check_fee` output (`fixed_cost + fee_per_input * inputs + fee_basis_points / 10000 * input sats`). `ensure_hosted_funding` in `src/spell/validate.rs` is not on this path. Its 128-byte proof pad goes away with it. The guest, the client, and `CharmsApply` do not check a fee. The Cardano builder does not append a fee output. Question 12 records that. A pre-v16 spend that still calls the deployed `sign_and_submit` still hits that canister's `check_fee`. Question 10 is the proposal about that path. Question 9 does not keep the fee by moving it into the guest.
 
 10. A version-16 spell that spends a pre-v16 Scrolls UTXO still needs the old canister to sign that input, including Bitcoin's `v14_sign_inputs` delegation to `lmbwh-3qaaa-aaaak-qunha-cai`. Does that path stay?
 
@@ -192,29 +189,25 @@ What would change it. A migration that spends every pre-v16 Scrolls output into 
 
 11. `scrolls_cardano` has no `addresses` method. `sign` on `tty7k-waaaa-aaaak-qvngq-cai` still co-signs, because `from_spell` lists `SCROLLS_VKEY_HASH` and a withdraw-0 whose script only checks that key, and because `extract_input_permutation` reads the input order from that redeemer. This plan removes the proof check inside `sign` and leaves the co-sign. Should version 16 also drop the required signer, the withdraw-0, and the call to `sign`? If yes, where does the input permutation go?
 
-Proposed answer, pending Ivan's review. No. Version 16 keeps the required signer, the withdraw-0, and the call to `sign`. It drops only the spell-proof check inside `verify_tx`.
+Question 11 is closed. Ivan said the required signer is dropped. The Charms Cardano contract checks the BIP-340 signature, so version 16 does not ask `scrolls_cardano` to co-sign.
 
-Rationale. `src/tx/cardano_tx/mod.rs` `from_spell` adds `SCROLLS_VKEY_HASH` and a withdraw-0 from `SCROLLS_WITHDRAW_SCRIPT_HASH`. The comment there says the validator only checks that the vkey is a required signer. The redeemer is `compute_input_permutation`. `charms-client/src/cardano_tx.rs` `extract_input_permutation` reads that redeemer and restores input order before the certificate check. There is no other permutation field. Dropping `sign` removes the witness the script requires and the only bytes the client uses to recover inputs. The CIP-68 reference-NFT mint bypass never checks a spell and stays.
-
-What would change it. A new field for the permutation and a script that no longer requires the Scrolls vkey. That is a new transaction shape, not this plan.
+`CHARMS_APP_PROXY_SCRIPT` in `charms-client/src/cardano_tx.rs` is that contract today. It is parameterized with an app verification key and does not check a spell proof. Version 16 extends it to check the 64-byte signature over the rebuilt stdout. `from_spell` does not add `SCROLLS_VKEY_HASH` and does not call `sign`. The withdraw-0 goes with the signer. The comment on it says the validator only checks that the vkey is a required signer, and the redeemer is `compute_input_permutation`, which is the only input-order field `extract_input_permutation` reads. That permutation moves into the Charms contract redeemer, beside the version label `raw_redeemer_bytes` already carries. The client and the contract both apply it before the signature check. Versions 0 through 15 keep the signer, the withdraw-0, and `sign`. The CIP-68 reference-NFT mint bypass stays.
 
 12. `verify_tx` also requires a fee output at `spell.tx.outs.len()` paid to `config.fee_address`. That check is not the spell proof. If version 16 still calls `sign`, the fee check stays. If Q11 drops `sign`, where is the Cardano fee enforced?
 
-Proposed answer, pending Ivan's review. It stays in `verify_tx`, because question 11 keeps `sign`. There is no second enforcement point.
+Question 12 is closed. Ivan said the Charms fee is dropped, so a version-16 Cardano transaction has no fee output.
 
-Rationale. `scrolls/src/scrolls_cardano/src/lib.rs` `verify_tx` requires output `spell.tx.outs.len()` to pay `config.fee_address` for `mainnet`. The check is that address, not an amount. `sign` calls `verify_tx` before it adds the Ed25519 witness. Version 16 skips `extract_and_verify_spell` on that path and still runs the fee-address check. The CIP-68 mint bypass returns before both checks. The client and the guest do not repeat this fee check.
-
-What would change it. Question 11 dropping `sign`. The fee would then have to move into the guest and the client, and an amount would have to be specified, because today's check has none.
+`verify_tx` requires output `spell.tx.outs.len()` to pay `config.fee_address`, and that check has no amount. Version 16 does not call `sign`, so it never reaches that check, and the Charms contract does not grow a replacement. `fee_addr_bytes` in `src/tx/cardano_tx/mod.rs` is not used for a version-16 spell. Versions 0 through 15 keep the fee output inside `sign`. The CIP-68 mint bypass stays.
 
 13. `certify_final` verifies the spell, then checks Mithril, then signs the tx-body hash under the `FINALITY` path. The client checks that signature in `proven_final` and does not call the canister. This plan skips only the spell check for version 16 and keeps the Mithril signature. Is that the finality path you want?
 
 Proposed answer, pending Ivan's review. Yes. Version 16 skips only the spell check in front of Mithril. The Mithril check and the `FINALITY` signature stay.
 
-Rationale. `certify_final` calls `verify_tx`, then `verify_transaction_finality` against the Mithril aggregator, then `sign_tx_hash` on the `FINALITY` path. The client stores that as `CardanoTx::WithFinalityProof` and checks it with `FINALITY_VKEY` in `proven_final`. It does not call the canister. The CLI in this repo does not call `certify_final`. `vkey` and `finality_vkey` stay, because older transactions and that verifier read them. The teeVM certificate says the guest accepted the spell. It does not say the transaction is on chain.
+Rationale. `certify_final` calls `verify_tx`, then `verify_transaction_finality` against the Mithril aggregator, then `sign_tx_hash` on the `FINALITY` path. The client stores that as `CardanoTx::WithFinalityProof` and checks it with `FINALITY_VKEY` in `proven_final`. It does not call the canister. The CLI in this repo does not call `certify_final`. `vkey` and `finality_vkey` stay, because older transactions and that verifier read them. The teeVM certificate says the guest accepted the spell. It does not say the transaction is on chain. Questions 11 and 12 are closed, so a version-16 transaction has no Scrolls witness and no fee output. `verify_tx` still requires that fee output and still checks the spell. This proposal stays only if `certify_final` skips both for version 16. Otherwise that transaction cannot get the Mithril signature.
 
 What would change it. A version-16 finality that is not Mithril plus that signature. The certificate is not a substitute for the Mithril check.
 
-The proposed answers above are pending Ivan's review. Questions 1 through 3 stay closed. Until he accepts or replaces a proposal, implementation follows it: the guest must fit the current caps, `teevm.run` is unused, the hosted prover's principal pays teeVM, the deploy identity controls the canister and that trust is accepted, a new version-16 output is spent by the user's key, a pre-v16 Scrolls output still calls `sign_and_submit` after those canisters check the version-16 certificate, the prove-time Charms fee stays in the hosted prover, and Cardano keeps `sign`, the `verify_tx` fee-address check, and Mithril finality. The mainnet pin, the canister upgrades, and the Ethereum upgrade still wait for the runbook.
+Questions 6, 9, 11, and 12 are closed. The proposed answers that remain are pending Ivan's review. Until he accepts or replaces one, implementation follows it: the guest must fit the current caps, `teevm.run` is unused, the deploy identity controls the canister and that trust is accepted, a new version-16 output is spent by the user's key, a pre-v16 Scrolls output still calls `sign_and_submit` after those canisters check the version-16 certificate, and Cardano finality stays the Mithril signature. The closed answers are already in force: the user's principal pays teeVM, a version-16 transaction has no Charms fee and no Scrolls fee, and the Charms Cardano contract checks BIP-340 without `sign` and without a fee output. The mainnet pin, the canister upgrades, and the Ethereum upgrade still wait for the runbook.
 
 ### Sources
 
@@ -239,20 +232,21 @@ The proposed answers above are pending Ivan's review. Questions 1 through 3 stay
 - KTD5. What is pinned, in the client and in `CharmsApply`, is the Schnorr public key from `deploy`. That key is not a byte of the guest module. `deploy` also returns the module VK, BLAKE3 of the wasm, and the other schemes' public keys. The runbook records the module VK so operators know which wasm the Schnorr key belongs to. Verifiers do not put it in the signature check. `public_keys` returns the stored blob for `Schnorr_Secp256k1`. `RunResponse` is `signatures` and `committed`. Verifiers recompute `committed` with the pinned Schnorr key and check that one signature. Governs R5.
 - KTD6. The Ethereum proxy address stays `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`. `PROGRAM_VKEY` and `VERIFIER` are immutable on `CharmsApply`, so the BIP-340 check is a new implementation and `upgradeToAndCall` on that proxy. A new proxy would change `ETHEREUM_FINALITY.charms` and force another guest build (`one-spell-version-one-verification-key.md`). Native and placeholder spells keep an empty proof. Governs R4, R6.
 - KTD7. Version 16 on Bitcoin and Litecoin does not create or spend a Scrolls address. The teeVM certificate replaces that trust. It is not a P2WPKH witness. Governs R8. The concrete paths are below.
-- KTD8. Version 16 on Cardano does not verify the spell proof inside `scrolls_cardano`. The same certificate, in the existing inline datum, is what the client and the guest check. The co-sign stays. Governs R9. The concrete paths are below.
+- KTD8. Version 16 on Cardano does not call `scrolls_cardano.sign`. Ivan dropped the required signer. `CHARMS_APP_PROXY_SCRIPT` checks the BIP-340 signature over the rebuilt stdout. The withdraw-0 and the fee output are not in the transaction. The input permutation moves from the withdraw redeemer to the Charms contract redeemer. Versions 0 through 15 keep `sign`. Governs R9. The concrete paths are below.
+- KTD9. The user's ICP principal pays teeVM. There is no Charms fee and no hosted proving API. The principal is static or from Internet Identity, and it is the immediate caller of `run`. Governs R6.
 
 ### High-Level Technical Design
 
 ```mermaid
 sequenceDiagram
-    participant Prover
+    participant User
     participant teeVM
     participant Chain
     participant Verifier
-    Prover->>teeVM: prepare once
-    Prover->>teeVM: run scheme Schnorr_Secp256k1
-    teeVM-->>Prover: one signature, committed = stdout
-    Prover->>Chain: same container as today, proof = that signature
+    User->>teeVM: prepare once, caller's principal
+    User->>teeVM: run scheme Schnorr_Secp256k1
+    teeVM-->>User: one signature, committed = stdout
+    User->>Chain: same container as today, proof = that signature
     Verifier->>Chain: read spell version and proof
     alt version 16
         Verifier->>Verifier: BIP-340 over rebuilt stdout
@@ -287,33 +281,26 @@ Spend-signing, used when a Scrolls-controlled output is spent:
 - Bitcoin also delegates `v14_sign_inputs` to `lmbwh-3qaaa-aaaak-qunha-cai`.
 - The charms CLI has no `sign_and_submit` command. The HTTP path is `scrolls/src/scrolls-api` `sign`, which calls `sign_and_submit` on the Bitcoin canister. That handler also calls a canister method `address`. The current `scrolls_bitcoin.did` exposes `addresses`, not `address`.
 
-Version 16 does not call `addresses` or `sign_and_submit` for an output that spell created. The user's own key spends that output. The next spell accepts it when the creating transaction's teeVM certificate verifies. That signature is over the spell statement. It is not a Bitcoin or Litecoin witness. Q8 and Q10 cover spends of outputs an older spell already locked to a canister key. Those spends still call `sign_and_submit`, and that call verifies the version-16 spending spell, so the runbook upgrades the two canisters before such a spend. Q9 covers the fee check that `sign_and_submit` performs today.
+Version 16 does not call `addresses` or `sign_and_submit` for an output that spell created. The user's own key spends that output. The next spell accepts it when the creating transaction's teeVM certificate verifies. That signature is over the spell statement. It is not a Bitcoin or Litecoin witness. Question 9 is closed: the transaction has no Charms fee and no Scrolls fee. Questions 8 and 10 are still proposals about spends of outputs an older spell already locked to a canister key. Those spends still call `sign_and_submit` under the proposal, and that call verifies the version-16 spending spell, so the runbook upgrades the two canisters before such a spend. The deployed `check_fee` still runs on that old path.
 
 `scrolls_ethereum` and `charms_metadata` are not this path. They stay.
 
 ### Cardano Scrolls at v16
 
-`scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) does not generate addresses. Its service is `sign`, `certify_final`, `vkey`, `finality_vkey`, `config`, and the cycle helpers. `config.fee_address` is a configured address. This plan does not remove it.
+`scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) does not generate addresses. Its service is `sign`, `certify_final`, `vkey`, `finality_vkey`, `config`, and the cycle helpers. `config.fee_address` stays for versions 0 through 15. A version-16 transaction does not pay it.
 
-Proof verification that goes away for version 16:
+What version 16 stops calling:
 
-- `sign` and `certify_final` both call `verify_tx`.
-- `verify_tx` calls `extract_and_verify_spell` (`scrolls/src/scrolls_cardano/src/lib.rs`), unless the transaction is the CIP-68 reference-NFT mint bypass. That bypass never checks a spell. It stays.
-- For a version-16 transaction the canister parses what it needs and does not verify the proof. A version-15 or earlier transaction still takes the current Groth16 check.
+- `from_spell` does not add `SCROLLS_VKEY_HASH` and does not add the withdraw-0 from `SCROLLS_WITHDRAW_SCRIPT_HASH`.
+- `make_transactions` does not call `sign`. The canister does not add an Ed25519 witness.
+- The builder does not append the fee output `fee_addr_bytes` reads from `CharmsFee`.
+- Versions 0 through 15 keep the signer, the withdrawal, `sign`, and the fee output. `verify_tx` still checks their Groth16 proof and their fee address. The CIP-68 reference-NFT mint bypass stays.
 
-What the transaction uses instead:
+What checks the certificate:
 
-- The same Plutus inline datum: CBOR of `(NormalizedSpell, Proof)`.
-- `Proof` is the 64-byte teeVM certificate.
-- `CardanoTx::extract_and_verify_spell` in `charms-client` checks that certificate after it restores inputs from the withdraw-0 permutation. The guest does the same for a previous Cardano spell. Neither asks the canister whether the proof was valid.
-- This repo has no Plutus script that checks a spell proof. No new one is added.
-
-Co-signing that does not go away:
-
-- `src/tx/cardano_tx/mod.rs` `from_spell` adds `SCROLLS_VKEY_HASH` as a required signer and a withdraw-0 from `SCROLLS_WITHDRAW_SCRIPT_HASH`. The comment on that withdrawal says the validator only checks that the vkey is in the required signers. The redeemer bytes are the input permutation.
-- `make_transactions` calls `sign`. `sign` signs the tx-body hash with the canister's Ed25519 key and appends the witness.
-- That witness is how the current script accepts the transaction. The permutation is how the client recovers input order before it can check the teeVM certificate. Neither exists only as the proof check, so version 16 still calls `sign` and still builds the withdrawal. Q11 is the question of dropping them anyway.
-- `verify_tx` also checks the fee output. That check stays while `sign` stays. Q12 applies only if Q11 drops `sign`.
+- The inline datum stays CBOR of `(NormalizedSpell, Proof)`. `Proof` is the 64-byte teeVM certificate.
+- `CHARMS_APP_PROXY_SCRIPT` is extended to rebuild the stdout and check BIP-340. The current script bytes do not do that. They are parameterized with an app verification key.
+- The input permutation moves from the withdraw redeemer to that contract's redeemer, next to the version label from `raw_redeemer_bytes`. `extract_input_permutation` reads it there for version 16. The client and the guest apply it before they check the same signature. Neither asks the canister whether the proof was valid.
 
 Finality that stays:
 
@@ -322,7 +309,7 @@ Finality that stays:
 - Version 16 skips the spell check in front of the Mithril check. The finality signature stays. Q13 asks to confirm that split.
 - `vkey` and `finality_vkey` stay. Older transactions and the finality verifier read them.
 
-The current canister rejects a teeVM proof inside `extract_and_verify_spell`. A version-16 `sign` or `certify_final` works only after the runbook upgrades `scrolls_cardano` so those methods skip the proof check for version 16. The implementation pull request changes the canister source. It does not upgrade the deployed canister.
+A new version-16 transaction does not call `sign`, so it does not need `scrolls_cardano` to accept a teeVM certificate. `certify_final` still calls `verify_tx`, which rejects a transaction with no fee output and still checks the spell. The proposed answer to question 13 keeps Mithril only if that method skips both. The implementation pull request changes the Charms contract source. It does not deploy it.
 
 teeVM's WASI host provides stdin, stdout, arguments, clocks frozen at 0, and `random_get`. It accepts only `wasi_snapshot_preview1` imports, plus exports `_start` and `memory`. The guest must not import anything else. Ethereum raw-transaction decode stays in `src/ethereum_raw.rs` (`ethereum-host-spell-stays-out-of-the-guest.md`). The app runner keeps its own shim for app contracts and does not forward `clock_time_get` to teeVM.
 
@@ -331,8 +318,8 @@ teeVM's WASI host provides stdin, stdout, arguments, clocks frozen at 0, and `ra
 - The guest links `charms-client`, which links Bitcoin, Cardano, the Groth16 verifier, and `charms-app-runner`. teeVM rejects a module with a non-WASI import. `getrandom` and similar crates have to resolve to WASI or to pure Rust. This is the main porting risk for U1.
 - The 40 billion instruction message, 64 MiB of memory, 1 MiB of stdout, and the 2 MiB ingress cap are constants of the current teeVM build (`guest/mod.rs`, `DESIGN.md`). The statement has to fit in stdout. The encrypted private input has to fit in the ingress message. U1 measures a representative spell, including one that verifies an older Groth16 previous transaction, and stops if it does not fit.
 - A signature attests the canister code. Controllers who can upgrade teeVM can change what a signature means. Q7 records that trust. It is not a mathematical proof, which `DESIGN.md` states.
-- `scrolls_bitcoin`, `scrolls_litecoin`, `scrolls_cardano`, and `charms_metadata` call `extract_and_verify_spell`. Until the runbook upgrades them, a canister still running the old wasm rejects a version-16 certificate. Version 16 Bitcoin and Litecoin proving does not need `addresses` or `sign_and_submit` for a new output. A version-16 spell that spends a pre-v16 Scrolls output does call `sign_and_submit`, and that method verifies `tx_to_sign`, so the Bitcoin and Litecoin upgrades have to land before that spend. Version 16 Cardano proving still calls `sign` for the witness, so that upgrade has to land before a version-16 Cardano spell can be co-signed. `scrolls_ethereum` certifies beacon finality. It does not verify spell proofs.
-- Dropping `sign_and_submit` on Bitcoin and Litecoin drops that canister's `check_fee` for a version-16 output. The proposed answer to question 9 leaves the prove-time Charms fee in the hosted prover and does not add a guest check. The Cardano fee check stays with `sign`. The proposed answer to question 11 does not drop `sign`.
+- `scrolls_bitcoin`, `scrolls_litecoin`, and `charms_metadata` call `extract_and_verify_spell`. Until the runbook upgrades them, a canister still running the old wasm rejects a version-16 certificate. Version 16 Bitcoin and Litecoin proving does not need `addresses` or `sign_and_submit` for a new output. A version-16 spell that spends a pre-v16 Scrolls output still calls `sign_and_submit` under the proposed answer to question 10, and that method verifies `tx_to_sign`, so those upgrades have to land before that spend. A new version-16 Cardano transaction does not call `sign`. `scrolls_ethereum` certifies beacon finality. It does not verify spell proofs.
+- Question 9 removes the Charms fee and the Scrolls fee from a version-16 transaction. The deployed `sign_and_submit` still runs `check_fee` if question 10's path calls it. The Cardano contract does not check a fee. `CHARMS_APP_PROXY_SCRIPT` does not check BIP-340 until the new script bytes land. A version-16 Cardano transaction is not valid on chain before that.
 - `CharmsApply` on the named proxy still calls `ISP1Verifier.verifyProof` until the runbook upgrades the implementation. Off-chain verifiers and the contract disagree during that window.
 
 ### Alternatives considered
@@ -340,7 +327,7 @@ teeVM's WASI host provides stdin, stdout, arguments, clocks frozen at 0, and `ra
 - Keep the wrapper as a second teeVM module that signs the checker's signature. teeVM binds keys per module and signs that module's stdout only. Two modules would be two signatures and two pins, and the outer module would not be verifying an SP1 proof. KTD1 drops the wrapper.
 - Put Groth16 and the teeVM certificate both on version 16, or move teeVM to a new spell version. The version-16 key note says one version verifies under one statement key. Ivan confirmed there is no published version-16 key, so KTD2 replaces `0x00764be8…fa4e9` in place and does not also accept it.
 - Keep the earlier two-signature certificate. Ivan first required ECDSA and Schnorr. Main now signs raw stdout, and ECDSA refuses any stdout that is not 32 bytes, so that pair cannot sign the spell statement. Ivan then chose BIP-340 alone. KTD3 follows that. `ecrecover` is not the Ethereum check.
-- Drop Cardano `sign` and the withdraw-0 because the script only checks the Scrolls vkey. The vkey requirement is the chain's stand-in for the canister proof check, but the same redeemer carries the input permutation the client needs before it can check the teeVM certificate. KTD8 leaves the co-sign in place. Q11 is the override.
+- Keep the Cardano co-sign so the withdraw redeemer can carry the input permutation. Ivan closed question 11 the other way. The Charms contract checks BIP-340, the signer and the withdraw-0 leave the version-16 transaction, and the permutation moves to that contract's redeemer. KTD8 follows that.
 
 Bake-off was skipped. The algorithm, the signed bytes, and the single module are specified by `signing.rs`, `to_serialized_pv`, and the teeVM `run` method. Comparing them needed that evidence, not a prototype.
 
@@ -375,10 +362,10 @@ Bake-off was skipped. The algorithm, the signed bytes, and the single module are
 - **Dependencies:** U1
 - **Files:** `charms-client/src/tx.rs`, `charms-client/src/bitcoin_tx.rs`, `charms-client/src/litecoin_tx.rs`, `charms-client/src/cardano_tx.rs`, `charms-client/src/ethereum_tx.rs`, `charms-client/src/lib.rs`, `charms-lib/src/lib.rs`, `scrolls/src/scrolls_bitcoin/src/lib.rs`, `scrolls/src/scrolls_litecoin/src/lib.rs`, `scrolls/src/scrolls_cardano/src/lib.rs`, `scrolls/src/charms_metadata/src/lib.rs`
 - **Approach:**
-  - In `finish_extract`, the Cardano extract path, and `EthereumTx::verify_proved_spell`, version 16 rebuilds the stdout with the pinned Schnorr key and checks the BIP-340 signature. The stdout is not taken from a key in an untrusted blob. Older versions call `verify_snark_proof` as they do now. The Cardano path still reads the input permutation from the withdraw-0 redeemer before that check.
+  - In `finish_extract`, the Cardano extract path, and `EthereumTx::verify_proved_spell`, version 16 rebuilds the stdout with the pinned Schnorr key and checks the BIP-340 signature. The stdout is not taken from a key in an untrusted blob. Older versions call `verify_snark_proof` as they do now. Version 16 reads the Cardano input permutation from the Charms contract redeemer. Versions 0 through 15 still read the withdraw-0 redeemer.
   - Litecoin already delegates to the Bitcoin extract (`charms-client/src/litecoin_tx.rs`).
   - `SPELL_VK` in `charms-lib` is the Schnorr key the runbook will paste. The guest crate does not hold that constant. Until that paste, tests pass an explicit test key. Do not present `0x00764be8…fa4e9` as a version-16 key after this unit.
-  - `scrolls_cardano` `verify_tx` skips `extract_and_verify_spell` when the spell version is 16, on both `sign` and `certify_final`. It still checks the fee output, still adds the Ed25519 witness from `sign`, and still produces the Mithril finality signature. Older versions keep the current proof check. No new canister method. The deployed-canister upgrade is the runbook.
+  - A version-16 transaction does not call `scrolls_cardano.sign`. `verify_tx` stays as it is for versions 0 through 15, including the fee-address check and the Groth16 check. If question 13 is accepted, `certify_final` skips both the spell check and the fee-address check for version 16 and still signs the Mithril finality. No new canister method.
   - `scrolls_bitcoin` and `scrolls_litecoin` `verify_spell` checks a version-16 spending spell with BIP-340 and the pinned Schnorr key. Versions 0 through 15 keep Groth16. `sign_and_submit` already calls that check on `tx_to_sign` before `check_fee` and the sighash. A new version-16 output still does not call these canisters. The deployed upgrade is the runbook. `v14_sign_inputs` still delegates only the witness to `lmbwh-3qaaa-aaaak-qunha-cai`.
   - A failed version-16 check on Bitcoin or Litecoin still becomes an empty virtual spell. Ethereum still returns the error.
 - **Patterns to follow:** `finish_extract` in `charms-client/src/bitcoin_tx.rs` and `spell_vk` in `charms-client/src/tx.rs`.
@@ -391,30 +378,32 @@ Bake-off was skipped. The algorithm, the signed bytes, and the single module are
   - Integration: `scrolls_bitcoin`, `scrolls_litecoin`, `scrolls_cardano`, and `charms_metadata` still call `extract_and_verify_spell` and reject the bad-proof fixture they already have. A version-16 spending transaction that includes a pre-v16 Scrolls input passes `verify_spell` on the upgraded Bitcoin and Litecoin canisters, and `v14_sign_inputs` is still forwarded for the witness only.
 - **Verification:** Client tests pass for versions 15 and 16 on each chain enum. Canister crates compile against the new client.
 
-### U3. Prover and CLI
+### U3. Client library and CLI
 
-- **Goal:** `spell prove` and the prove server obtain the version-16 Schnorr signature from teeVM, and they stop asking Bitcoin and Litecoin Scrolls for a new address.
+- **Goal:** The library and `spell prove` obtain the version-16 Schnorr signature from teeVM with the user's principal, and they stop asking Bitcoin and Litecoin Scrolls for a new address.
 - **Requirements:** R4, R6, R8, R9
 - **Dependencies:** U1, U2
-- **Files:** `src/lib.rs`, `src/cli/mod.rs`, `src/cli/spell.rs`, `src/cli/server.rs`, `src/spell/prove.rs`, `src/spell/prove_spell_tx.rs`, `src/tx/scrolls_bitcoin.rs`, `src/tx/cardano_tx/mod.rs`, `charms-client/src/request.rs`
+- **Files:** `src/lib.rs`, `src/cli/mod.rs`, `src/cli/spell.rs`, `src/spell/prove.rs`, `src/spell/prove_spell_tx.rs`, `src/spell/validate.rs`, `src/tx/scrolls_bitcoin.rs`, `src/tx/cardano_tx/mod.rs`, `src/tx/bitcoin_tx.rs`, `charms-client/src/request.rs`, `charms-lib/src/lib.rs`
 - **Approach:**
-  - For a version-16 prove, call teeVM `prepare` once and `run` once, as in F1. `schemes` is `[Schnorr_Secp256k1]`, the Candid variant, not a positional index. The private input is CBOR `SpellProverInput`, sealed with `envelope::seal` for the same principal that calls `run`. The proof is `signatures[0]`.
+  - For a version-16 prove, call teeVM `prepare` once and `run` once, as in F1. `schemes` is `[Schnorr_Secp256k1]`, the Candid variant, not a positional index. The caller passes an ICP principal, set statically or from Internet Identity. The private input is CBOR `SpellProverInput`, sealed with `envelope::seal` for that same principal. The proof is `signatures[0]`.
+  - Do not add a Charms fee output and do not call `ensure_hosted_funding` for version 16. `CHARMS_FEE_SETTINGS` is not a version-16 input. Versions 0 through 15 may still use the current fee helper until those paths leave.
+  - `POST /spells/prove` in `src/cli/server.rs` is not the version-16 prove path. The same library call is what the CLI, a Rust crate, and the Wasm module or component use. `charms-lib` already exposes verification to JavaScript. This unit adds the prove call beside it. It does not put a Charms canister or backend between the user and teeVM.
   - A version-16 Bitcoin or Litecoin spell does not call `fill_scroll_outputs`. A version-15 or earlier spell on those chains still does.
-  - A version-16 Cardano spell still calls `sign` on `tty7k-waaaa-aaaak-qvngq-cai` so the witness and the withdraw-0 permutation are present. It does not call `sign` in order to have the canister verify the proof. The source change that skips the check is U2. This unit does not drop `disclosed_signer` or the withdrawal.
+  - A version-16 Cardano spell does not call `sign`, does not set `disclosed_signer`, and does not build the withdraw-0. It writes the input permutation into the Charms contract redeemer. Versions 0 through 15 still call `sign`.
   - Keep `clear_inputs_and_coins` for Bitcoin, Litecoin, and Cardano. Ethereum keeps inputs in `EthereumTx.spell` and puts the signature in `EthereumTx.proof`. The `CHET` prefix stays.
   - `spell vk` prints the protocol version, the module BLAKE3, and the Schnorr public key. The statement commits the Schnorr key. The module hash is not part of the signature.
   - `spell check` stays a local wasm run and does not call teeVM.
   - Mock prove does not call teeVM.
-  - Drop `APP_SP1_PROVER`, `SPELL_SP1_PROVER`, and `NETWORK_PRIVATE_KEY` from the version-16 prove path. The client still verifies old Groth16 proofs, so the SP1 verifier stays in `charms-client`.
-  - The canister URL and the caller identity are configuration for the operator. The unit does not hardcode a secret.
-- **Patterns to follow:** `src/cli/server.rs` `prove_spell`, and the current `spell prove` flag set.
+  - Drop `APP_SP1_PROVER`, `SPELL_SP1_PROVER`, `NETWORK_PRIVATE_KEY`, and `CHARMS_PROVE_API_URL` from the version-16 prove path. The principal replaces the network key. The client still verifies old Groth16 proofs, so the SP1 verifier stays in `charms-client`.
+  - The canister URL is configuration. The unit does not hardcode a secret or a principal.
+- **Patterns to follow:** `src/spell/prove_spell_tx.rs` `prove_spell_tx`, and the current `spell prove` flag set.
 - **Test scenarios:**
-  - Happy path: a mock version-16 prove returns a transaction whose proof verifies only with mock on.
+  - Happy path: a mock version-16 prove returns a transaction whose proof verifies only with mock on, and the transaction has no Charms fee output.
   - Edge: an Ethereum native spell still gets an empty proof and does not call teeVM.
-  - Error: a teeVM `GuestFailed` or `InvalidOutput` fails the prove command and writes no transaction.
+  - Error: a missing principal, a teeVM `GuestFailed`, or `InvalidOutput` fails the prove command and writes no transaction.
   - Integration: `spell vk` output names version 16, a 32-byte module hash, and a 32-byte Schnorr key.
   - Integration: AE5, a version-16 Bitcoin or Litecoin prove does not call `addresses`. A version-15 fixture still would.
-  - Integration: AE6's builder still calls Cardano `sign` and still writes the withdraw-0 permutation.
+  - Integration: AE6's builder does not call Cardano `sign` and does not write a withdraw-0. The permutation is in the Charms contract redeemer.
 - **Verification:** CLI tests cover mock prove, native Ethereum, and `spell vk`. A live teeVM call is the runbook, not this unit.
 
 ### U4. Ethereum verifier source
@@ -437,16 +426,34 @@ Bake-off was skipped. The algorithm, the signed bytes, and the single module are
   - Integration: the version-15 Groth16 vector still passes `Sp1Verifier.t.sol` against the stock verifier. The new `CharmsApply` test does not claim that vector is a version-16 proof.
 - **Verification:** `forge test` passes. The deploy script contains the upgrade steps and does not send a transaction.
 
+### U6. Cardano BIP-340 contract
+
+- **Goal:** `CHARMS_APP_PROXY_SCRIPT` accepts a version-16 transaction only when the 64-byte BIP-340 signature matches the rebuilt stdout, and the builder no longer needs Scrolls to co-sign.
+- **Requirements:** R4, R9
+- **Dependencies:** U2
+- **Files:** `charms-client/src/cardano_tx.rs`, `src/tx/cardano_tx/mod.rs`
+- **Approach:**
+  - Extend the script so a version-16 spend or mint reads the inline datum, applies the permutation in its redeemer, rebuilds CBOR of `(Schnorr key, spell)`, and checks BIP-340. The pinned key is a script parameter, the same way an app verification key is a parameter today. Do not check a fee output. Do not require `SCROLLS_VKEY_HASH`.
+  - The redeemer keeps the version label from `raw_redeemer_bytes` and adds the `Vec<u32>` permutation `compute_input_permutation` already produces. `extract_input_permutation` reads that field for version 16.
+  - Versions 0 through 15 keep the current script behavior, the withdraw-0, and `sign`.
+  - The unit updates the script bytes in the repo. It does not submit them to mainnet.
+- **Patterns to follow:** `policy_id` and `proxy_script_hash`, which apply parameters to `CHARMS_APP_PROXY_SCRIPT` with `uplc`.
+- **Test scenarios:**
+  - Happy path: AE6, a version-16 datum and a matching signature pass the script and the client.
+  - Error: a flipped signature byte, a missing permutation, or a listed Scrolls vkey on a version-16 transaction fails.
+  - Integration: a version-15 fixture still builds the withdraw-0 and still calls `sign`.
+- **Verification:** The script unit test and the client extract test pass. No mainnet submit.
+
 ### U5. Docs that still describe version 16 as Groth16
 
 - **Goal:** Operator docs match KTD2 and name the runbook.
 - **Requirements:** R6, R7
-- **Dependencies:** U2, U3, U4
+- **Dependencies:** U2, U3, U4, U6
 - **Files:** `CLAUDE.md`, `CHIPs/CHIP-0020/README.md`, `scrolls/BITCOIN-V16.md`, `README.md`
 - **Approach:**
   - Update the proof-pipeline paragraphs so version 16 is the one BIP-340 signature and older versions remain Groth16.
-  - State the version-16 Scrolls cut: Bitcoin and Litecoin do not call `addresses` or `sign_and_submit` for a new output; Cardano `sign` and `certify_final` do not verify the spell proof; the inline datum's teeVM certificate is the Cardano certification; the co-sign, the withdraw-0 permutation, and Mithril finality stay.
-  - Add the runbook steps: build the wasm. Stop teeVM and wait until no run is in flight, upgrade ledger `thdmq-qqaaa-aaaay-aae4a-cai`, then upgrade teeVM `tacke-5iaaa-aaaay-aae4q-cai`. Then `deploy` the wasm, record the BLAKE3 and the Schnorr public key, and paste that key into `SPELL_VK` and the new `CharmsApply`. Do not paste the key into the guest wasm. Upgrade `scrolls_cardano` so version 16 skips the proof check. Upgrade `scrolls_bitcoin` and `scrolls_litecoin` so `sign_and_submit` checks a version-16 spending spell with BIP-340 before it signs a pre-v16 Scrolls input. Upgrade `charms_metadata` with the same client check. It is not on the spend path. Then `upgradeToAndCall` the Ethereum proxy. State that Ivan's assistant runs those steps. A new version-16 output does not need the Bitcoin or Litecoin upgrade. A version-16 spell that spends a pre-v16 Scrolls output does. Upgrading teeVM before the ledger leaves the $10.10 reservation charged, because the older ledger cannot credit the unused part back.
+  - State the version-16 cut: the user principal pays teeVM and there is no Charms fee or hosted proving API; Bitcoin and Litecoin do not call `addresses` or `sign_and_submit` for a new output; the Charms Cardano contract checks BIP-340; the required signer, the withdraw-0, `sign`, and the fee output are absent; Mithril finality stays only as the proposed answer to question 13.
+  - Add the runbook steps: build the wasm. Stop teeVM and wait until no run is in flight, upgrade ledger `thdmq-qqaaa-aaaay-aae4a-cai`, then upgrade teeVM `tacke-5iaaa-aaaay-aae4q-cai`. Then `deploy` the wasm, record the BLAKE3 and the Schnorr public key, and paste that key into `SPELL_VK`, the Charms Cardano contract, and the new `CharmsApply`. Do not paste the key into the guest wasm. Publish the updated `CHARMS_APP_PROXY_SCRIPT`. Upgrade `scrolls_bitcoin` and `scrolls_litecoin` so `sign_and_submit` checks a version-16 spending spell with BIP-340 before it signs a pre-v16 Scrolls input. Upgrade `charms_metadata` with the same client check. It is not on the spend path. Then `upgradeToAndCall` the Ethereum proxy. State that Ivan's assistant runs those steps. A new version-16 output does not need the Bitcoin or Litecoin upgrade. A version-16 spell that spends a pre-v16 Scrolls output does. A new version-16 Cardano transaction does not need a `scrolls_cardano` upgrade. Upgrading teeVM before the ledger leaves the $10.10 reservation charged, because the older ledger cannot credit the unused part back.
   - Quote teeVM only for behavior this plan already cites. Do not describe `teevm.run` as a service.
 - **Patterns to follow:** the existing runbook tone in `scrolls/BITCOIN-V16.md`.
 - **Test scenarios:**
@@ -468,7 +475,7 @@ This plan's pull request adds only this document. Its check is review, not a pro
 
 ## Definition of Done
 
-- U1 through U5 are landed, and each unit's verification holds.
+- U1 through U6 are landed, and each unit's verification holds.
 - AE1 through AE6 pass in CI.
 - Versions 0 through 15 still verify with their frozen keys. The version-16 path does not accept `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9` as a live signing key.
 - No implementation diff deploys teeVM, a Scrolls canister, or an Ethereum contract, and none commits a secret or a guessed mainnet key.
@@ -483,7 +490,7 @@ This plan's pull request adds only this document. Its check is review, not a pro
 | --- | --- | --- |
 | Bitcoin | One zero-value `OP_RETURN`: push `spell`, push CBOR `(NormalizedSpell, Proof)`. `src/tx/bitcoin_tx.rs`, `charms-client/src/bitcoin_tx.rs`. `ins` and `coins` are cleared in the embedded spell. | `Proof` is the 64-byte BIP-340 signature. `finish_extract` copies inputs and coins back, rebuilds the stdout as CBOR of `(Schnorr key, filled spell)`, and checks the signature over those bytes. No Scrolls address and no `sign_and_submit` for a new output. Bitcoin consensus does not check this stdout. |
 | Litecoin | The same `OP_RETURN` layout. Extract delegates to the Bitcoin path (`charms-client/src/litecoin_tx.rs`). | Same check and the same Scrolls cut as Bitcoin. |
-| Cardano | CBOR pair as a Plutus inline datum of bounded bytes (`src/tx/cardano_tx/mod.rs`). Extract reads a datum on one of the last two outputs and the input permutation from the withdraw-0 redeemer (`charms-client/src/cardano_tx.rs`). | Same certificate check, in the client and the guest. `scrolls_cardano` does not verify it. `sign` still adds the Ed25519 witness. `certify_final` still produces the Mithril signature. No new Plutus checker. |
+| Cardano | CBOR pair as a Plutus inline datum of bounded bytes (`src/tx/cardano_tx/mod.rs`). Extract reads a datum on one of the last two outputs. Version 16 reads the input permutation from the Charms contract redeemer. Versions 0 through 15 still read the withdraw-0 redeemer (`charms-client/src/cardano_tx.rs`). | `CHARMS_APP_PROXY_SCRIPT` checks the 64-byte BIP-340 signature. The client and the guest check it too. No Scrolls vkey, no withdraw-0, no `sign`, and no fee output. `certify_final` is the proposed Mithril path in question 13. |
 | Ethereum | `EthereumTx.spell` is the full spell CBOR, inputs included. `EthereumTx.proof` is separate. The envelope is `CHET` plus CBOR (`charms-client/src/ethereum_tx.rs`). | Client and `CharmsApply` rebuild the stdout and check BIP-340. `ecrecover` is not this check. Native and placeholder proofs stay empty. |
 
 ### teeVM calls the prover uses
@@ -496,4 +503,4 @@ This plan's pull request adds only this document. Its check is review, not a pro
 
 ### Directive check
 
-The assignment asked for one program in place of both guests. The wrapper cannot be ported: teeVM signs stdout and does not verify an SP1 proof. The single program is the checker. Ivan confirmed version 16 has not been released, so the teeVM check replaces the unpublished version-16 SP1 key in place and the spell version stays 16. Ivan's later constraints are KTD3, KTD7, and KTD8: one BIP-340 signature, no new Bitcoin or Litecoin Scrolls address or spend signature, and no spell-proof check inside `scrolls_cardano`. The Cardano co-sign stays because the withdraw script and the input permutation are not that proof check. [teevm/teevm#30](https://github.com/teevm/teevm/pull/30) landed as `ccd0a7545614b401b90ca435fad60b51b278b8b4`. Main is `d5ae5df965c8b8f4ac97f7529a889b414b1388fd`, and that signature is still BIP-340 over the raw stdout. The guest still receives the Schnorr key on stdin. teeVM does not ship the chain verifiers. Questions 4 through 13 have proposed answers, and those answers are pending Ivan's review.
+The assignment asked for one program in place of both guests. The wrapper cannot be ported: teeVM signs stdout and does not verify an SP1 proof. The single program is the checker. Ivan confirmed version 16 has not been released, so the teeVM check replaces the unpublished version-16 SP1 key in place and the spell version stays 16. Ivan's later constraints are KTD3, KTD7, and KTD8: one BIP-340 signature, no new Bitcoin or Litecoin Scrolls address or spend signature, and no spell-proof check inside `scrolls_cardano`. Ivan then closed questions 6, 9, 11, and 12. The user's principal pays teeVM, there is no Charms fee and no Scrolls fee, and the Charms Cardano contract checks BIP-340 without a Scrolls co-sign or a fee output. [teevm/teevm#30](https://github.com/teevm/teevm/pull/30) landed as `ccd0a7545614b401b90ca435fad60b51b278b8b4`. Main is `d5ae5df965c8b8f4ac97f7529a889b414b1388fd`, and that signature is still BIP-340 over the raw stdout. The guest still receives the Schnorr key on stdin. teeVM does not ship the chain verifiers. Questions 4, 5, 7, 8, 10, and 13 still have proposed answers, and those answers are pending Ivan's review.
