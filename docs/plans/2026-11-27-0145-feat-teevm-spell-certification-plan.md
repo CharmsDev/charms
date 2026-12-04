@@ -63,7 +63,7 @@ teeVM charges the caller's principal on ledger `thdmq-qqaaa-aaaay-aae4a-cai`. A 
 | `scrolls_cardano.sign` `tty7k-waaaa-aaaak-qvngq-cai` | Kept, not on a new v16 transaction | The current `CHARMS_APP_PROXY_SCRIPT` bytes still require this vkey. New v16 assets use a new script and do not call `sign`. Question 11 is closed. |
 | `scrolls_cardano.certify_final` | Removed from v16 | The new script checks the proof on chain. A Mithril signature from this canister is not the version-16 finality path. Question 13 records the change from the earlier proposal. |
 | `scrolls_ethereum` | Kept | It follows the beacon and certifies inclusion. teeVM has no HTTP outcall. The spell stdout is not an inclusion proof. `CharmsApply` checks the spell, not the beacon. |
-| `charms_metadata` | Replaced for v16 | `setMetadata` recovers `metadataSigner`, an immutable of the current `Charms` bytecode, after this canister has verified the creating spell. The deployed canister checks Groth16, so a version-16 certificate fails closed. A small teeVM guest verifies that spell and prints the metadata digest. The upgraded `Charms` accepts that guest's BIP-340 signature. The current ECDSA check stays so pre-v16 publications still verify. The canister is not on the version-16 path. |
+| `charms_metadata` | Replaced for v16 | `setMetadata` recovers `metadataSigner`, an immutable of the current `Charms` bytecode. `sign_metadata` requires a final Bitcoin transaction, takes the version from that block's header time, verifies the spell, and reads the reference NFT before it signs. The deployed canister checks Groth16, so a version-16 certificate fails closed. One metadata guest does those same checks on the transaction bytes the caller supplies, then prints `metadata_digest`. It does not fetch a chain. The upgraded `Charms` accepts that guest's BIP-340 signature. The current ECDSA check stays so pre-v16 publications still verify. The canister is not on the version-16 path. |
 | `CharmsApply` at `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` | Kept | This is the on-chain BIP-340 check. `ecrecover` cannot do it. The proxy stays so the address does not change. |
 | teeVM `tacke-5iaaa-aaaay-aae4q-cai` | Kept | This is the zkVM. |
 | `teevm.run` | Not used | Main `3f27733fbc20d61b182fe4b139bd2bef463a5988` is still the one-line README. |
@@ -77,7 +77,7 @@ The signed message is CBOR of `(Schnorr key, spell)` after the chain's own input
 | Bitcoin | One `OP_RETURN`: push `spell`, push CBOR `(NormalizedSpell, Proof)`. `ins` and `coins` are absent in the embedded spell. | The client and the next spell's guest. | Consensus cannot check BIP-340 over an arbitrary message. `OP_CHECKSIG` and a Taproot script-path witness check a 32-byte sighash. teeVM's own note says the Taproot witness is for that sighash, not for this stdout. Making the stdout a sighash would replace the spell statement. Question 3 closed that. |
 | Litecoin | The same `OP_RETURN` layout. Extract already delegates to the Bitcoin path. | The same check. | The same consensus limit. |
 | Cardano | Inline datum on its own output, one of the last two outputs. Version 16 encodes `(spell, proof, input permutation)`. The output pays the user's change address. The lovelace is the minimum the datum requires. | A new Plutus script checks BIP-340. The client and the guest check it too. | The current `CHARMS_APP_PROXY_SCRIPT` bytes stay, because `policy_id` and `proxy_script_hash` hash them. A new script is a new policy. Spending an output locked to the old bytes still runs the old script, which still requires `sign`. A transfer with no mint and no script input still has the datum, so it still has the permutation. |
-| Ethereum | `CHET` plus CBOR. The spell includes inputs. The proof is separate. Native and placeholder spells keep an empty proof. | `CharmsApply` checks BIP-340 over the rebuilt stdout. The client does too. `setMetadata` checks a second BIP-340 signature, from the metadata guest, over the metadata digest. | The contracts are the on-chain piece. teeVM does not ship them. `scrolls_ethereum` stays only for beacon inclusion. `metadataSigner` stays in the new bytecode so an old ECDSA signature still verifies. |
+| Ethereum | `CHET` plus CBOR. The spell includes inputs. The proof is separate. Native and placeholder spells keep an empty proof. | `CharmsApply` checks BIP-340 over the rebuilt stdout. The client does too. `setMetadata` checks a second BIP-340 signature, from the metadata guest, over the metadata digest. That guest signs only after the creating Bitcoin transaction is proven final, and the digest binds the version to the header time. | The contracts are the on-chain piece. teeVM does not ship them. `scrolls_ethereum` stays only for beacon inclusion. `metadataSigner` stays in the new bytecode so an old ECDSA signature still verifies. |
 
 ### Bitcoin and Litecoin
 
@@ -126,13 +126,13 @@ This is the earlier decision that the only SP1 dependency left is guest verifica
 - AE5. A version-16 Bitcoin or Litecoin prove does not call `addresses` and has no fee output. A non-empty `tx.scrolls` fails the spell check. A version-15 spell on that chain still calls `addresses`.
 - AE6. A version-16 Cardano transaction with the permutation in the datum, no Scrolls vkey, and no `fee_address` passes the new script and the client. A transfer with no script redeemer still restores input order from the datum.
 - AE7. A spend of an output locked to the current Cardano script still uses those bytes and still calls `sign`. The policy ID of an asset minted under those bytes does not change.
-- AE8. `setMetadata` accepts a BIP-340 signature from the metadata guest over the metadata digest, and still accepts an ECDSA signature from `metadataSigner`. A version-16 spell does not call `charms_metadata`.
+- AE8. `setMetadata` accepts a BIP-340 signature from the metadata guest over the metadata digest, and still accepts an ECDSA signature from `metadataSigner`. The guest refuses a transaction that is not proven final, and the signed digest binds the version to that Bitcoin header's time. A version-16 publication does not call `charms_metadata`.
 
 ### Scope Boundaries
 
-In scope: the guest, the version gate, the client crate and its Wasm build, dropping version-16 fee logic, the shared Bitcoin and Litecoin builder, the new Cardano script, and the `CharmsApply` BIP-340 check.
+In scope: the spell guest, the metadata guest, the version gate, the client crate and its Wasm build, dropping version-16 fee logic, the shared Bitcoin and Litecoin builder, the new Cardano script, the `CharmsApply` BIP-340 check, and the `setMetadata` BIP-340 check.
 
-Out of scope: a sighash certificate, a second teeVM module, deleting pre-v16 Scrolls canisters, editing `CHARMS_APP_PROXY_SCRIPT`, a hosted prover, and anything in `teevm.run`. Canister install, hedge provisioning, the new Cardano script publish, and the Ethereum upgrade are the runbook.
+Out of scope: a sighash certificate, a second spell-proof module, deleting pre-v16 Scrolls canisters, editing `CHARMS_APP_PROXY_SCRIPT`, a hosted prover, and anything in `teevm.run`. Canister install, hedge provisioning, the new Cardano script publish, and the Ethereum upgrade are the runbook. The metadata guest is the one extra module. It is not a second way to prove a spell.
 
 ### Assumptions
 
@@ -182,7 +182,7 @@ Questions 1, 2, 3, 6, 9, 11, and 12 stay closed. The text above is those decisio
 - **Requirements:** R1, R2, R3
 - **Dependencies:** none
 - **Files:** `charms-spell-checker/`
-- **Approach:** Port the checker, not the wrapper. Verify pre-v16 previous proofs with the frozen keys. A second small guest verifies the creating spell and prints the metadata digest `setMetadata` checks. Do not check a fee. Fit stdout in 1 MiB. Instruction fit is observed in the runbook against 40 billion. Stop if it does not fit.
+- **Approach:** Port the checker, not the wrapper. Verify pre-v16 previous proofs with the frozen keys. The metadata guest takes the same transaction bytes `sign_metadata` takes. It requires `proven_final`, reads the version from the Bitcoin header time, verifies the spell, checks the reference NFT, and prints `metadata_digest`. It does not fetch a chain and it does not check a fee. Fit stdout in 1 MiB. Instruction fit is observed in the runbook against 40 billion. Stop if it does not fit.
 - **Test scenarios:** AE2. A spell that does not fit is a stop, not a teeVM patch.
 - **Verification:** The guest crate tests pass. The runbook records whether a representative spell fits.
 
@@ -203,7 +203,7 @@ Questions 1, 2, 3, 6, 9, 11, and 12 stay closed. The text above is those decisio
 - **Dependencies:** U2
 - **Files:** `src/tx/bitcoin_tx.rs`, `charms-client/src/litecoin_tx.rs`, `charms-client/src/cardano_tx.rs`, `src/tx/cardano_tx/mod.rs`, `ethereum/src/CharmsApply.sol`, `ethereum/src/Charms.sol`
 - **Approach:** Bitcoin and Litecoin share the `OP_RETURN` builder. Litecoin keeps its address codec, dust, and scrypt finality. Add a new Cardano script. Do not edit `CHARMS_APP_PROXY_SCRIPT`. Put the permutation in the datum. Point `CharmsApply` at BIP-340 over the rebuilt stdout. Upgrade `setMetadata` so it also accepts BIP-340 over the metadata digest from the metadata guest, and still accepts ECDSA from `metadataSigner`. Do not broadcast.
-- **Test scenarios:** AE1, AE6, AE7, AE8. A flipped Ethereum signature byte fails. A version-15 Groth16 vector still passes its existing test and is not a version-16 proof.
+- **Test scenarios:** AE1, AE6, AE7, AE8. A flipped Ethereum signature byte fails. A non-final Bitcoin transaction does not get a metadata signature. A version other than that header's time fails `setMetadata`. A version-15 Groth16 vector still passes its existing test and is not a version-16 proof.
 - **Verification:** Client tests and `forge test`. No mainnet submit.
 
 ### U4. Docs and runbook
