@@ -11,226 +11,305 @@ execution: code
 
 ## Goal Capsule
 
-- **Objective:** Version 16 proves a spell by asking teeVM to run one guest and sign its stdout. The same client library does that from Rust, a browser, Node, or Bun. Pre-v16 Groth16 proofs still verify. New transactions do not pay a Charms fee or a Scrolls fee.
-- **Means:** One BIP-340 signature over the guest's raw stdout. On-chain verification where the chain can check that signature. The client and the next guest where it cannot. (KTD1, KTD3)
-- **Authority:** Ivan's decisions already recorded below, then this simplification, then teeVM main `540829ecae16a205c2e5fc94df5da8bd396c89df`.
-- **Stop conditions:** Stop if the guest does not fit teeVM's current caps. Do not turn the certificate into a 32-byte sighash. Do not delete a canister that still holds the key for a pre-v16 output.
-- **Execution:** This pull request is the plan. Later pull requests change code. Deploys are a runbook.
-- **Who ships:** An implementer lands the code. Ivan's assistant installs teeVM, provisions the hedge, deploys the guest, publishes the new Cardano script, and upgrades `CharmsApply`.
+- **Objective:** Version 16 proves a spell by asking teeVM to run the WASI spell-checker guest and sign its stdout with **Falcon-1024**. A shared Bitcoin/Litecoin **Scrolls teeVM guest** with **ECDSA secp256k1** replaces the deployed Bitcoin and Litecoin Scrolls canisters for new v16 outputs, enforcing v16 Falcon-1024 proofs on chain via per-output `signing_nonce` keys. One client library (`charms-client`) talks to teeVM from Rust, a browser, Node, Bun, or a WASI CLI. Pre-v16 Groth16 proofs remain verifiable. New transactions pay no Charms fee and no Scrolls fee.
+- **Means:** One 1280-byte Falcon-1024 (`fn-dsa 0.4.0`) signature over the spell-checker guest's raw stdout, plus a shared Scrolls teeVM guest that verifies that Falcon-1024 proof and signs BIP-143 `SIGHASH_ALL` sighashes with ECDSA secp256k1. On-chain verification wherever feasible, with explicit concrete teeVM alternatives where native Falcon-1024 exceeds chain limits.
+- **Authority:** Ivan's latest decisions (Falcon-1024 spell proofs replacing BIP-340 Schnorr; ECDSA Scrolls teeVM program with `signing_nonce = hash(prev_txid || vout)`), prior closed decisions not overridden by them (Q6, Q9, Q12; Q11 flagged where Falcon-1024 breaks its BIP-340 premise), and teeVM main `aa398dd86d22a47e35627146a4d9bbea3d10114e`.
+- **Stop conditions:** Stop if any guest (including Falcon-1024 keygen+signing inside `run`, or a pre-v16 Groth16 verification inside the spell-checker guest) exceeds teeVM's 40 billion instruction cap. Do not invent teeVM features absent from `aa398dd8`; list them as explicit teeVM dependencies. Do not delete a canister that still holds keys for pre-v16 outputs.
+- **Execution:** This pull request is the design document only. Later pull requests change code. Deploys are a runbook.
+- **Who ships:** An implementer lands the code (and any agreed teeVM dependencies). Ivan's assistant installs teeVM, provisions the hedge secret S, deploys the guests in order, publishes the new Cardano script, and upgrades Ethereum `CharmsApply` / `Charms`.
 
 ## Product Contract
 
 ### Summary
 
-teeVM is the zkVM. The version-16 proof is one Schnorr BIP-340 signature over the guest's raw stdout. The user calls teeVM directly and teeVM charges that user's principal. There is no Charms prover server and no Charms or Scrolls fee.
+teeVM is the zkVM. The version-16 spell proof is one **Falcon-1024** signature (1280 bytes, `fn-dsa 0.4.0`) over the spell-checker guest's raw stdout, verified under a pinned 1793-byte Falcon-1024 public key. The user calls teeVM directly and teeVM charges that user's ICP principal. There is no hosted Charms prover server, no Charms fee, and no Scrolls fee.
 
-Bitcoin and Litecoin use one transaction shape. Cardano and Ethereum check the signature on chain. Bitcoin and Litecoin consensus cannot check this stdout, so the client and the next spell's guest check it. Versions 0 through 15 keep their frozen Groth16 keys. The guest is what checks those proofs. The client library does not link SP1.
+On **Bitcoin and Litecoin**, a single chain-parameterized **Scrolls teeVM guest** replaces `scrolls_bitcoin` and `scrolls_litecoin` for new v16 outputs. Each Scrolls output locks to a unique P2WPKH address derived from teeVM's `public_keys` (`Ecdsa_Secp256k1`) with `signing_nonce = SHA-256(prev_txid || vout)`. To spend it, the Scrolls guest verifies the spending transaction's embedded v16 Falcon-1024 spell proof and prints the input's 32-byte BIP-143 `SIGHASH_ALL` digest, which teeVM signs under the same `signing_nonce` — giving Bitcoin and Litecoin effective on-chain L1 enforcement of v16 proofs for Scrolls-locked outputs.
 
-### Proof
+On **Cardano**, pure Plutus V3 verification of Falcon-1024 is **infeasible** (no SHAKE256 or NTT builtin; exceeds mainnet 14M mem / 10B CPU `maxTxExecutionUnits`), so the plan flags the Q11 conflict and gives two concrete alternatives (recommended: a teeVM Cardano verifier guest signing `tx_body_hash` with `Ed25519` for `extra_signatories`; alternative: a co-signed `Ed25519`/`Schnorr_Secp256k1` companion signature from the spell guest). On **Ethereum**, pure-Yul Falcon-1024 verification with precomputed `NTT(h)` is feasible at ~1.5M–3.5M gas per proved call (requiring a tighter `MAX_PUBLIC_VALUES` cap due to pure-Yul SHAKE256 scaling), alongside a ~3,000-gas `ecrecover` teeVM verifier-guest alternative if that gas cost is unacceptable.
 
-Closed with questions 1, 2, and 3.
+Versions 0 through 15 keep their frozen Groth16 keys and remain verifiable inside the spell-checker guest. The client library links no SP1 crate.
 
-- One `run` with `schemes: [Schnorr_Secp256k1]`. The proof is `signatures[0]`, 64 bytes. The signed bytes are the raw stdout. There is no `public_input` and no domain-separation wrapper.
-- The guest prints CBOR of `(Schnorr key, spell)`. It reads that key from stdin. The module BLAKE3 is the deploy identity. It is not an input to the signature.
-- Version stays 16. The teeVM check replaces unpublished SP1 key `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9` in place. Version 16 does not also accept that key.
-- ECDSA signs only a 32-byte stdout. This statement is longer, so `Ecdsa_Secp256k1` fails the run with `InvalidOutput`. Ed25519 and Falcon-1024 are not the certificate.
-- teeVM main `540829ecae16a205c2e5fc94df5da8bd396c89df` still signs raw stdout that way. [#34](https://github.com/teevm/teevm/pull/34) added the hedge. It did not change the signature.
+### Proof (Falcon-1024)
+
+Replaces the prior BIP-340 Schnorr decision (Q1–Q3) per Ivan's new instruction.
+
+- **Scheme & sizes:** `SignatureScheme::Falcon_1024` (`fn-dsa = "=0.4.0"`, raw message `HASH_ID_RAW`, empty context `DOMAIN_NONE`). Public key is **1793 bytes** (`V16_FALCON_PUBKEY`). Signature (`Proof`) is **1280 bytes**.
+- **Signing call:** One `run` on the spell-checker module (`SPELL_CHECKER_VK`) with `schemes: [Falcon_1024]`, fixed canonical `signing_nonce: [0u8; 32]` (teeVM at `aa398dd8` has no nonce-independent public key — every `public_keys` and `run` call requires a 32-byte `signing_nonce`), and `committed: None`. The proof is `signatures[0]` (1280 bytes) over raw stdout.
+- **Committed stdout (`self_spell_vk`):** A guest cannot embed its own public key because the key depends on `BLAKE3(wasm)`. For recursive verification of v16 previous transactions, the spell-checker guest reads the 1793-byte `self_spell_pubkey` from stdin, verifies v16 `prev_txs` under `self_spell_pubkey`, computes the 32-byte `self_spell_vk` as `SHA-256(self_spell_pubkey || scrolls_vk)` when teeVM dependency T2 is adopted (or `SHA-256(self_spell_pubkey)` without T2), and prints CBOR of `(self_spell_vk, spell)`. Keeping `self_spell_vk` at 32 bytes preserves the exact 2-element `([u8; 32], NormalizedSpell)` stdout layout, `SPELL_VK: [u8; 32]` in `charms-client`, and `bytes32 PROGRAM_VKEY` / `SpellCodec.publicValues` on Ethereum while collision-resistantly binding the full 1793-byte Falcon-1024 key (and `SCROLLS_VK` under T2).
+- **Version & replacement:** Protocol version stays **16**. The Falcon-1024 check replaces unpublished SP1 key `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9` in place. Version 16 does not also accept that SP1 key.
+- **Draft-standard pinning:** teeVM pins `fn-dsa = "=0.4.0"` (pre-1.0 draft FN-DSA, not round-3 Falcon and not final FIPS 206). Every Rust, Wasm, and on-chain verifier must match `fn-dsa 0.4.0`'s wire encoding, `HASH_ID_RAW`, and `DOMAIN_NONE`; upgrading `fn-dsa` later requires a coordinated key/verifier migration.
+- **Tx-size impact:** 1280 bytes vs 64 bytes (Schnorr) or ~260 bytes (Groth16). On Bitcoin/Litecoin `OP_RETURN`, the signature is non-witness data (+1216 vbytes over Schnorr, ~+1020 vbytes over Groth16). Bitcoin Core v30's default 100 KB `datacarriersize` admits it; Litecoin nodes relaying Charms spells already require `-datacarriersize` above 83 bytes for v15/v16 Groth16 spells and need ~1 KiB more headroom. Cardano's 16,384-byte `maxTxSize` fits 1280 bytes in an inline datum (~8%). Ethereum calldata cost is ~20.5k gas.
+
+### Bitcoin and Litecoin Scrolls teeVM Program
+
+Replaces `scrolls_bitcoin` and `scrolls_litecoin` canisters for all new v16 Scrolls outputs.
+
+- **Single shared module:** One WASI guest (`SCROLLS_VK`), parameterized by `chain` (`Bitcoin` or `Litecoin`), serves both chains. Both chains share identical raw transaction wire encoding, `OP_RETURN "spell" <cbor(NormalizedSpell, Proof)>` parsing, P2WPKH `scriptPubKey` bytes (`OP_0 <HASH160(Q)>`), and BIP-143 `SIGHASH_ALL` computation.
+- **Per-output `signing_nonce` specification:**
+  - Formula: `signing_nonce = SHA-256(prev_txid || vout)` (32 bytes).
+  - `prev_txid`: **32 bytes**, internal/wire byte order of the transaction producing the first input of the transaction creating the Scrolls output (`creating_tx.input[0].previous_output.txid.to_byte_array()`, identical to `charms_data::TxId.0` — reversed from human-readable display hex).
+  - `vout`: **4 bytes**, `u32` little-endian index of the Scrolls output within `creating_tx` (`out_index.to_le_bytes()`, matching Bitcoin/Litecoin wire format and `UtxoId::to_bytes()`).
+  - Preimage length: **36 bytes** (`prev_txid[0..32] || vout_le[0..4]`).
+  - Coinbase ban: `creating_tx.input[0]` must not be the null outpoint (`prev_txid == [0u8; 32] && prev_vout == 0xffffffff`), matching existing `ensure_no_coinbase_scroll_outputs`.
+  - Edge-case note (flagged as Q17, not silently overriding Ivan's formula): two distinct creating transactions spending different outputs (`P:0`, `P:1`) of the same parent tx `P` as their first input and placing a Scrolls output at the same index `vout` derive the same `signing_nonce` and reuse the same P2WPKH address. Soundness still holds because `SIGHASH_ALL` commits to the exact spent outpoint and verified spell, but including `prev_vout` (`SHA-256(prev_txid || prev_vout_le || vout_le)`, 40 bytes) would eliminate address reuse too; optionally adding a 1-byte chain tag (`0x00` BTC, `0x01` LTC) would separate keys across chains even for identical replayed tx bytes.
+- **Locking (creating a v16 Scrolls output):**
+  - For each output index `vout` in `spell.tx.scrolls`, the client calls `teevm.public_keys(vk = SCROLLS_VK, signing_nonce = SHA-256(prev_txid || vout), schemes = [Ecdsa_Secp256k1])` to obtain the **33-byte compressed SEC1 public key** `Q`.
+  - The output's `scriptPubKey` (`spell.tx.coins[vout].dest`) is native SegWit v0 P2WPKH: `OP_0 <HASH160(Q)>` (`0x00 0x14 || RIPEMD160(SHA256(Q))`, 22 bytes — identical on Bitcoin and Litecoin).
+- **Spending a v16 Scrolls output:**
+  - **Guest stdin** (`ScrollsSpendInput`, CBOR):
+    1. `chain: Chain` (`Bitcoin` | `Litecoin`).
+    2. `spending_tx: Vec<u8>` — raw consensus-serialized spending transaction bytes. The guest extracts `(NormalizedSpell, Proof)` directly from `spending_tx`'s unique `OP_RETURN "spell" <cbor>` output so the verified spell cannot diverge from the transaction being signed.
+    3. `input_index: u32` — index of the Scrolls input in `spending_tx.input` to sign.
+    4. `prevouts` / `creating_tx`: either the spent input's `creating_tx: Vec<u8>` (recommended: lets the guest verify `creating_tx.compute_txid() == spending_tx.input[input_index].previous_output.txid`, reject coinbase creators, and read `prevout = creating_tx.output[vout]` directly) or `prevouts: Vec<(u64, Vec<u8>)>` indexed by `input_index` (BIP-143 P2WPKH commits to `outpoint`, `amount`, and `scriptCode`, so a spoofed prevout still produces a signature consensus rejects; `creating_tx` fails fast before signing).
+  - **Guest verification & stdout:**
+    1. Deserialize `spending_tx`, check `input_index < spending_tx.input.len()`, validate `prevout.script_pubkey` is 22-byte P2WPKH (`0x00 0x14 <20B>`).
+    2. Extract `(spell, proof)` from `spending_tx`'s `OP_RETURN` output. Reject `spell.mock == true` (production Scrolls guest hardcodes `mock = false`; mock testing uses a separate test module VK). Require `spell.version == 16`, `spell.tx.ins.is_none()`, and `spell.tx.outs.len() <= spending_tx.output.len()`.
+    3. Reconstruct committed `spell` by populating `spell.tx.ins` from `spending_tx.input` and `spell.tx.coins` from `spending_tx.output[..spell.tx.outs.len()]`.
+    4. Rebuild spell-checker stdout CBOR `(V16_SPELL_VK, spell)` — where `V16_SPELL_VK = SHA-256(V16_FALCON_PUBKEY || TEEVM_VK)` under T2, or `SHA-256(V16_FALCON_PUBKEY)` without T2 — and verify the 1280-byte `proof` under hardcoded 1793-byte `V16_FALCON_PUBKEY` (`fn-dsa 0.4.0`, `DOMAIN_NONE`, `HASH_ID_RAW`).
+    5. Hardcode **`EcdsaSighashType::All` (`0x01`)** (never read sighash type from stdin). Compute the 32-byte BIP-143 P2WPKH `SIGHASH_ALL` digest over `(spending_tx, input_index, scriptCode = OP_DUP OP_HASH160 <20B> OP_EQUALVERIFY OP_CHECKSIG, prevout.value, 0x01)` and write those exact 32 raw bytes to stdout (no trailing newline).
+  - **Client `run` call & broadcast:**
+    - Compute `signing_nonce = SHA-256(prev_txid || vout)` and compute `expected_sighash` (32 bytes) locally.
+    - Call `teevm.prepare` + `teevm.run(vk = SCROLLS_VK, nonce, encrypted_input, schemes = [Ecdsa_Secp256k1], signing_nonce, committed = Some(expected_sighash))`. teeVM requires `committed: Some(32B)` for `Ecdsa_Secp256k1` and asserts `guest_stdout == expected_sighash` before unsealing `SS'` and signing.
+    - teeVM returns 64-byte compact low-S RFC 6979 `r || s`. The client DER-encodes `(r, s)`, appends `0x01` (`SIGHASH_ALL`), and puts `[der_sig || 0x01, Q]` into `spending_tx.input[input_index].witness`.
+    - For a transaction spending `k` Scrolls inputs, the client makes `k` `run` calls (one per Scrolls input with its own `signing_nonce` and `committed` sighash), signs any user inputs locally, and broadcasts `spending_tx` directly to Bitcoin or Litecoin (teeVM has no HTTP outcalls; witness order does not affect BIP-143 sighashes).
+  - **ECDSA & nonce-isolation safety:** teeVM `DESIGN.md` warns that raw-prehash ECDSA is forgeable unless the verifier computes the 32-byte digest independently. Bitcoin and Litecoin consensus nodes recompute the BIP-143 `SIGHASH_ALL` digest from `spending_tx` and the UTXO set before `OP_CHECKSIG`, which satisfies that rule. Although teeVM does not pass `signing_nonce` to the Scrolls guest, calling `run` with another Scrolls output's `signing_nonce` still cannot authorize an invalid spend: the guest only emits `BIP-143 SIGHASH_ALL` for a `spending_tx` whose embedded v16 Falcon-1024 spell already passed, and consensus verifies that the outpoint, `value`, and `HASH160(Q)` match the spent UTXO.
+- **Creation-time `tx.scrolls` enforcement inside the spell checker (teeVM dependencies T1 & T2):**
+  - Today `is_correct` checks that every output in `spell.tx.scrolls` (mandatory for `SCROLL`-tagged charms) pays to a Scrolls-owned `scriptPubKey`, so a creator cannot lock a `SCROLL` covenant output to their own wallet key.
+  - Under teeVM `aa398dd8`, enforcing that inside the spell-checker guest hits two real gaps (detailed under *teeVM Verification & Dependencies*):
+    1. `public_keys` returns unsigned bytes (`T1`: need either attested `public_keys` from teeVM or IC BLS12-381 state-tree certificate verification inside the guest).
+    2. `SCROLLS_VK` pins `V16_FALCON_PUBKEY` (which depends on `SPELL_CHECKER_VK`), so `SPELL_CHECKER` cannot embed `SCROLLS_VK` without a hash cycle (`T2`: expose the running module's own `VK` to the guest so `SPELL_CHECKER` commits `V16_SPELL_VK = SHA-256(self_spell_pubkey || scrolls_vk)` and `SCROLLS` verifies against host-supplied `TEEVM_VK`).
 
 ### Client library
 
-One library crate, `charms-client`. It is the Rust crate. The same crate builds to a Wasm module or component for a browser, Node, and Bun. The CLI is a binary that links this crate. It is not a server. A WASI build of that binary runs under Wasmtime. `charms-lib` is the Wasm entry of this API, not a second prover.
+One library crate, `charms-client`. It is the Rust crate and builds to a Wasm module or component for a browser, Node, and Bun. The CLI is a binary that links this crate (not a server), including a WASI build that runs under Wasmtime. `charms-lib` is the Wasm entry of this API, not a second prover.
 
-The library calls teeVM `prepare` once and `run` once. The caller passes an ICP principal, set statically or from Internet Identity. That principal is the immediate caller. It seals the private input. A shared proxy would let users submit each other's ciphertexts, so there is no Charms backend in front of `run`. `POST /spells/prove` is not a version-16 path.
+The library calls teeVM directly (`public_keys`, `prepare`, `run`) using the caller's ICP principal, supplied statically or via Internet Identity. That principal is the immediate caller and seals the HPKE private input (`MLKEM1024-P384`, 1665-byte key from `prepare`). No Charms backend sits in front of `run` (a shared proxy would let users submit each other's ciphertexts). `POST /spells/prove` is not a version-16 path.
 
-The library does not depend on SP1. It does not read `APP_SP1_PROVER`, `SPELL_SP1_PROVER`, `NETWORK_PRIVATE_KEY`, `CHARMS_PROVE_API_URL`, or `CHARMS_FEE_SETTINGS` for version 16.
+The library links `fn-dsa = "=0.4.0"` for v16 verification and does not depend on SP1. It does not read `APP_SP1_PROVER`, `SPELL_SP1_PROVER`, `NETWORK_PRIVATE_KEY`, `CHARMS_PROVE_API_URL`, or `CHARMS_FEE_SETTINGS` for version 16.
 
 ### Who pays
 
-teeVM charges the caller's principal on ledger `thdmq-qqaaa-aaaay-aae4a-cai`. A `run` reserves $10.10 and credits back what the guest did not use. `prepare` and `public_keys` are $0.01. Anonymous callers are refused. Nothing in the Bitcoin, Litecoin, Cardano, or Ethereum transaction reimburses that charge. There is no Charms fee output and no Scrolls fee output.
+teeVM charges the caller's ICP principal on ledger `thdmq-qqaaa-aaaay-aae4a-cai` (USD credits bought with USDC/USDT or granted). Anonymous callers are refused. Prices at teeVM `aa398dd8`:
+
+- `deploy`: $0.70 base + $1.00 per MB (10⁶ bytes) of raw Wasm (gzipped upload supported up to 10 MiB decompressed; operator one-time cost).
+- `prepare`: $0.01.
+- `public_keys`: reserves $10.00, credits down to `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents. Each ECDSA Scrolls output address lookup is <40M instructions and lands at the **$0.01 floor** (one call per Scrolls output). One-time Falcon-1024 `public_keys` at deploy exceeds 400M instructions (`>$0.10`).
+- `run`: reserves $10.10, credits down to `$0.10 + ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 / 1M instructions), counting decryption, module load, guest execution, key derivation, and signing in one 40B instruction budget. Per teeVM's tests, **Falcon-1024 derive+sign adds >400M instructions (>$0.10)** per spell prove on top of guest execution. A Scrolls ECDSA spend `run` pays `$0.10` base plus fast guest + ECDSA instructions (one `run` per Scrolls input spent).
+
+Nothing in the Bitcoin, Litecoin, Cardano, or Ethereum transaction reimburses teeVM charges. There is no Charms fee output and no Scrolls fee output.
 
 ### Deployed components
 
 | Component | v16 | Why |
 | --- | --- | --- |
-| Hosted prover (`charms server`, `https://v16.charms.dev/spells/prove`) | Removed | The client calls teeVM. Question 6 is closed. |
-| `charms-proof-wrapper` on the prove path | Removed | teeVM signs stdout. It does not verify an inner SP1 proof. |
-| `charms-spell-checker` as an SP1 guest | Replaced | One WASI guest on teeVM. It still verifies pre-v16 Groth16 proofs. |
-| Charms fee (`CHARMS_FEE_SETTINGS`, `get_charms_fee`, `ensure_hosted_funding`) | Removed from v16 | teeVM charges the caller. Question 9 is closed. |
-| Scrolls fee (`check_fee`, Cardano `fee_address`) | Removed from v16 | Scrolls covenants are replaced for new outputs. A pre-v16 canister that a pre-v16 spell still calls keeps its old fee check. |
-| `scrolls_bitcoin` `rpgc6-oqaaa-aaaak-qy3uq-cai` | Kept, not on the v16 path | Pre-v16 outputs are locked to this key. teeVM does not hold it. See the conflict under question 10. |
-| `scrolls_bitcoin` v14 `lmbwh-3qaaa-aaaak-qunha-cai` | Kept, not on the v16 path | v14 outputs were signed by this canister. A pre-v16 spend still delegates the witness. |
-| `scrolls_litecoin` `ya3wx-vqaaa-aaaak-qzmja-cai` | Kept, not on the v16 path | Same reason as Bitcoin Scrolls. |
-| `scrolls_cardano.sign` `tty7k-waaaa-aaaak-qvngq-cai` | Kept, not on a new v16 transaction | The current `CHARMS_APP_PROXY_SCRIPT` bytes still require this vkey. New v16 assets use a new script and do not call `sign`. Question 11 is closed. |
-| `scrolls_cardano.certify_final` | Removed from v16 | The new script checks the proof on chain. A Mithril signature from this canister is not the version-16 finality path. Question 13 records the change from the earlier proposal. |
-| `scrolls_ethereum` | Kept | It follows the beacon and certifies inclusion. teeVM has no HTTP outcall. The spell stdout is not an inclusion proof. `CharmsApply` checks the spell, not the beacon. |
-| `charms_metadata` | Replaced for v16 | `setMetadata` recovers `metadataSigner`, an immutable of the current `Charms` bytecode. `sign_metadata` requires a final Bitcoin transaction, takes the version from that block's header time, verifies the spell, and reads the reference NFT before it signs. The deployed canister checks Groth16, so a version-16 certificate fails closed. One metadata guest does those same checks on the transaction bytes the caller supplies, then prints `metadata_digest`. It does not fetch a chain. The upgraded `Charms` accepts that guest's BIP-340 signature. The current ECDSA check stays so pre-v16 publications still verify. The canister is not on the version-16 path. |
-| `CharmsApply` at `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` | Kept | This is the on-chain BIP-340 check. `ecrecover` cannot do it. The proxy stays so the address does not change. |
-| teeVM `tacke-5iaaa-aaaay-aae4q-cai` | Kept | This is the zkVM. |
+| Hosted prover (`charms server`, `https://v16.charms.dev/spells/prove`) | Removed | The client library calls teeVM directly (Q6). |
+| `charms-proof-wrapper` on the prove path | Removed | teeVM signs stdout with Falcon-1024; no Groth16 proof wrapping. |
+| Charms fee (`CHARMS_FEE_SETTINGS`, `get_charms_fee`, `ensure_hosted_funding`) | Removed from v16 | The caller's ICP principal pays teeVM directly (Q6, Q9). |
+| Scrolls fee (`check_fee`, Cardano `fee_address`) | Removed from v16 | New v16 Scrolls outputs use teeVM programs with no fee outputs; pre-v16 canisters keep old fee checks only for pre-v16 spends (Q9, Q12). |
+| `charms-spell-checker` as an SP1 guest | Replaced | WASI spell-checker guest on teeVM (`Falcon_1024`, `signing_nonce = [0; 32]`); still verifies pre-v16 Groth16 `prev_txs`. |
+| `scrolls_bitcoin` (`rpgc6-oqaaa-aaaak-qy3uq-cai`) | Replaced for v16 / Kept for pre-v16 only | New v16 Bitcoin Scrolls outputs use the shared Scrolls teeVM guest (`Ecdsa_Secp256k1`); canister stays only so pre-v16 spells can spend outputs already locked to its keys (Q10). |
+| `scrolls_bitcoin` v14 (`lmbwh-3qaaa-aaaak-qunha-cai`) | Kept for pre-v16 only | Pre-v16 spends of v14 outputs still delegate witness signing to this canister. |
+| `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`) | Replaced for v16 / Kept for pre-v16 only | Same shared Scrolls teeVM guest handles new v16 Litecoin Scrolls outputs; canister stays only for pre-v16 locked outputs. |
+| `scrolls_cardano.sign` (`tty7k-waaaa-aaaak-qvngq-cai`) | Replaced for v16 / Kept for pre-v16 only | New v16 Cardano assets use a new Plutus V3 script (not calling `scrolls_cardano.sign`); canister stays only for spends of outputs locked to legacy `CHARMS_APP_PROXY_SCRIPT` bytes. |
+| `scrolls_cardano.certify_final` | Removed from v16 | Not on the v16 finality path; `vkey` and `finality_vkey` stay for pre-v16 transactions (Q13). |
+| `scrolls_ethereum` | Kept | Beacon light client for Ethereum finality/inclusion via ICP HTTP outcalls; teeVM has no HTTP outcalls and spell stdout is not a beacon proof. |
+| `charms_metadata` | Replaced for v16 | Metadata teeVM guest verifies `proven_final` on the Bitcoin transaction, binds version to its block header time, verifies the creating spell and reference NFT, and prints `metadata_digest`. Upgraded `Charms.setMetadata` checks that guest's signature while keeping `metadataSigner` ECDSA for pre-v16 publications. |
+| `CharmsApply` & `Charms` proxy (`0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`) | Kept (upgraded) | On-chain Ethereum verifier behind the immutable proxy address; upgraded for v16 Falcon-1024 (or E2 `ecrecover` alternative). |
+| teeVM (`tacke-5iaaa-aaaay-aae4q-cai`) & ledger (`thdmq-qqaaa-aaaay-aae4a-cai`) | Kept | The zkVM and credit ledger on confidential subnet `re2t4-...`. |
 | `teevm.run` | Not used | Main `3f27733fbc20d61b182fe4b139bd2bef463a5988` is still the one-line README. |
 
-### On-chain verification
+### On-chain verification and Falcon-1024 feasibility
 
-The signed message is CBOR of `(Schnorr key, spell)` after the chain's own inputs and amounts are copied back. Every verifier rebuilds those bytes and checks BIP-340. None of them trusts a key carried in an untrusted blob.
+The spell-checker stdout is CBOR of `(V16_SPELL_VK, spell)` (2-element tuple, where `V16_SPELL_VK = SHA-256(V16_FALCON_PUBKEY || SCROLLS_VK)` under T2 or `SHA-256(V16_FALCON_PUBKEY)` without T2) after the chain's inputs and coins are filled back, signed with `Falcon_1024` (1280 B sig, 1793 B pubkey, `fn-dsa 0.4.0`, `HASH_ID_RAW`, `DOMAIN_NONE`).
 
-| Chain | Where the proof sits | Who checks it | What remains, and why |
+| Chain | Proof location & size | On-chain verification & cost | Feasibility & minimal remaining piece / concrete alternative |
 | --- | --- | --- | --- |
-| Bitcoin | One `OP_RETURN`: push `spell`, push CBOR `(NormalizedSpell, Proof)`. `ins` and `coins` are absent in the embedded spell. | The client and the next spell's guest. | Consensus cannot check BIP-340 over an arbitrary message. `OP_CHECKSIG` and a Taproot script-path witness check a 32-byte sighash. teeVM's own note says the Taproot witness is for that sighash, not for this stdout. Making the stdout a sighash would replace the spell statement. Question 3 closed that. |
-| Litecoin | The same `OP_RETURN` layout. Extract already delegates to the Bitcoin path. | The same check. | The same consensus limit. |
-| Cardano | Inline datum on its own output, one of the last two outputs. Version 16 encodes `(spell, proof, input permutation)`. The output pays the user's change address. The lovelace is the minimum the datum requires. | A new Plutus script checks BIP-340. The client and the guest check it too. | The current `CHARMS_APP_PROXY_SCRIPT` bytes stay, because `policy_id` and `proxy_script_hash` hash them. A new script is a new policy. Spending an output locked to the old bytes still runs the old script, which still requires `sign`. A transfer with no mint and no script input still has the datum, so it still has the permutation. |
-| Ethereum | `CHET` plus CBOR. The spell includes inputs. The proof is separate. Native and placeholder spells keep an empty proof. | `CharmsApply` checks BIP-340 over the rebuilt stdout. The client does too. `setMetadata` checks a second BIP-340 signature, from the metadata guest, over the metadata digest. That guest signs only after the creating Bitcoin transaction is proven final, and the digest binds the version to the header time. | The contracts are the on-chain piece. teeVM does not ship them. `scrolls_ethereum` stays only for beacon inclusion. `metadataSigner` stays in the new bytecode so an old ECDSA signature still verifies. |
+| **Bitcoin** | `OP_RETURN`: push `spell`, push CBOR `(NormalizedSpell, Proof)` (1280 B sig; +1216 vbytes vs Schnorr). `ins`/`coins` omitted on wire. | **Scrolls-locked outputs:** L1 P2WPKH `OP_CHECKSIG` enforces the Scrolls teeVM guest's ECDSA `SIGHASH_ALL` signature (~107 WU witness), which teeVM issues only after verifying the spending tx's Falcon-1024 proof. **Non-Scrolls outputs:** client and next spell's guest check Falcon-1024. | **Feasible today.** Bitcoin Script cannot verify Falcon-1024 directly, so the Scrolls teeVM ECDSA guest is the minimal bridge giving Scrolls outputs effective L1 enforcement with zero deployed canisters and zero fees. |
+| **Litecoin** | Same `OP_RETURN` layout (1280 B sig). Extract delegates to Bitcoin path. | Same L1 P2WPKH ECDSA enforcement via the **same** Scrolls teeVM guest for Scrolls outputs; client and next guest check Falcon-1024 for non-Scrolls outputs. | **Feasible today.** Same mechanism and witness cost as Bitcoin. Relay nodes must permit multi-KB `OP_RETURN` (`-datacarriersize`). |
+| **Cardano** | Inline datum on one of the last two outputs: CBOR `(spell, proof, input permutation)` (1280 B sig fits in 16,384 B `maxTxSize`). Output pays user's change address with min-ADA (no `fee_address`). | **Native Plutus V3 Falcon-1024 is INFEASIBLE.** Plutus V3 has `verifyEd25519Signature`, `verifyEcdsaSecp256k1Signature`, `verifySchnorrSecp256k1Signature`, and `bls12_381_*`, but **no SHAKE256 builtin and no NTT/Falcon builtin**. Implementing Keccak-f[1600] XOF + Golomb-Rice decompression + 1024-point NTT (10,240 butterflies) in pure UPLC exceeds mainnet `maxTxExecutionUnits` (**14M mem / 10B CPU**). | **Concrete alternatives (flag Q11 conflict):**<br>• **C1 (Recommended — teeVM Cardano verifier guest):** Mirrors BTC/LTC Scrolls. A teeVM guest verifies the 1280 B Falcon-1024 proof and Cardano native-asset rules and prints the 32-byte Blake2b-256 `tx_body_hash`, signed by teeVM with `Ed25519` (`signing_nonce = [0; 32]`). The new Plutus V3 script only checks that this key hash is in `tx.extra_signatories` (minimal ExUnits, zero canisters, zero fees, proofs stay strictly Falcon-1024; reintroduces a teeVM required signer, conflicting with Q11's Schnorr-era assumption).<br>• **C2 (Companion signature):** Request `schemes: [Falcon_1024, Ed25519]` (or `Schnorr_Secp256k1`) on Cardano spell runs; new Plutus V3 script checks the 64 B companion sig via native builtin (preserves Q11 no-required-signer, adds a second non-Falcon signature on Cardano).<br>In both cases, legacy `CHARMS_APP_PROXY_SCRIPT` bytes stay untouched so existing policy IDs stay valid; spending legacy-script outputs still calls `scrolls_cardano.sign`. |
+| **Ethereum** | `CHET` + CBOR spell (with inputs) + separate 1280 B `proof` (~20.5k calldata gas). Native/placeholder spells keep empty proof (0 verification gas). | **Option E1 (Direct pure-Yul Falcon-1024 in `CharmsApply` and `Charms.setMetadata`):** **Feasible for normal spells, high gas.** With `NTT(h)` precomputed in contract bytecode (2048 B), forward+inverse 1024-point NTT + Golomb-Rice + pure-Yul SHAKE256 (no EVM SHAKE256 precompile: ~12k–20k gas per 136-byte Keccak-f[1600] block, plus ~17 squeeze blocks) costs **~1.5M–3.5M gas** per proved `applySpell` (~1.5M–2.5M gas for 32-byte `setMetadata`). At current `MAX_PUBLIC_VALUES = 96 KiB`, pure-Yul SHAKE256 alone reaches ~10M–15M gas, risking EIP-7825 per-tx gas caps (16.78M); E1 must tighten `MAX_PUBLIC_VALUES` (e.g. 8–16 KiB) and pin/audit Yul against draft `fn-dsa 0.4.0`. | **Concrete low-gas alternative (Option E2 — teeVM verifier guest + `ecrecover`):** Mirrors BTC/LTC Scrolls. Keep Falcon-1024 proofs off-chain/archived; a small teeVM verifier guest checks the Falcon-1024 spell proof and prints `keccak256(domain || chainId || charmsProxy || publicValues)` (32 B), signed by teeVM with `Ecdsa_Secp256k1` (`committed` = that digest). `CharmsApply` recomputes that exact digest and checks **`ecrecover` (~3,000 gas, 65 B sig)** — ~500x–1000x cheaper, keeps 96 KiB `MAX_PUBLIC_VALUES`, no custom lattice Yul audit. Likewise, the metadata guest prints 32-byte `metadataDigest` (`CharmsMetadata.digest`), signed with `Ecdsa_Secp256k1`, checked via `ecrecover` alongside legacy `metadataSigner`. Trade-off: classical secp256k1 on-chain gate (same curve Ethereum L1 uses) + one fast extra teeVM `run`. `scrolls_ethereum` stays only for beacon inclusion in both options. |
 
 ### Bitcoin and Litecoin
 
-One builder and one extract. Version 16 does not call `addresses` or `sign_and_submit`. It does not add a fee output. The user's key spends a new output. The certificate stays in the `OP_RETURN`. It is not a witness.
+One shared `OP_RETURN` builder, one shared extractor, and one shared Scrolls teeVM guest (`SCROLLS_VK`). Version 16 never calls `scrolls_bitcoin` or `scrolls_litecoin` canisters (`addresses` or `sign_and_submit`) and never adds a Charms or Scrolls fee output. Scrolls outputs lock to P2WPKH `OP_0 <HASH160(Q)>` via `teevm.public_keys` and spend via `teevm.run` with `Ecdsa_Secp256k1` (`SIGHASH_ALL`). Ordinary non-Scrolls outputs spend with the user's key, with the 1280-byte Falcon-1024 certificate in `OP_RETURN`.
 
-Unavoidable differences, all outside the spell container:
+Unavoidable differences, all outside the spell container and Scrolls signing path:
 
-- Address bytes. Bitcoin and Litecoin do not share HRP or base58 versions, so `dest` and the change script differ.
-- Dust. Litecoin uses its own dust threshold. Bitcoin uses the Bitcoin dust limit.
-- Finality. Bitcoin proof of work is SHA256d. Litecoin proof of work is scrypt of the same 80-byte header. The Merkle proof shape is the same.
+- **Address codec:** Bitcoin and Litecoin use different Bech32 HRPs (`bc`/`tb` vs `ltc`/`tltc`/`rltc`) and Base58 version bytes, so decoding human-readable recipient/change addresses into `scriptPubKey` differs.
+- **Dust threshold:** Litecoin uses `litecoin_dust`; Bitcoin uses `DUST_LIMIT` (300 sats).
+- **Finality PoW hash:** Bitcoin proof of work is SHA256d; Litecoin proof of work is scrypt over the same 80-byte header (`scrypt_chain_is_final`). The Merkle proof shape is identical.
+- **Broadcast endpoint:** Clients broadcast finished transactions to Bitcoin nodes / `mempool.space` vs Litecoin nodes / `litecoinspace.org`.
 
 ### Pre-v16 proofs
 
-The guest verifies versions 0 through 15 with `verify_snark_proof` and the frozen key for that version. The version-16 library does not link that verifier, because the client dropped SP1. A display-only client can parse an old spell. It does not itself accept the Groth16 proof. Acceptance of that proof is the guest's check when a later spell depends on the transaction.
+The teeVM spell-checker guest still links `verify_snark_proof` with the frozen Groth16 keys for versions 0 through 15. `charms-client` drops all SP1 dependencies: a display-only client parses old spells but does not run Groth16 verification locally; cryptographic acceptance of pre-v16 Groth16 proofs occurs inside the spell-checker guest whenever a v16 spell spends or references them. Pre-v16 Scrolls canisters remain deployed solely for pre-v16 spends of outputs already locked to their keys, and `Charms.setMetadata` keeps `metadataSigner` ECDSA recovery for pre-v16 metadata publications.
 
-This is the earlier decision that the only SP1 dependency left is guest verification. It is not a silent drop of pre-v16 proofs.
+### teeVM Verification & Dependencies
+
+Verified against `teevm/teevm` main commit **`aa398dd86d22a47e35627146a4d9bbea3d10114e`** (`feat(signing): derive nonce-scoped signing keys locally from deploy-sealed seed (#35)`), following `#37` (`e9f12ea2ec5769bfb3f053e3d552d5fc8ecb0706`, gzipped deploy up to 10 MiB decompressed) and `#34` (`540829ecae16a205c2e5fc94df5da8bd396c89df`, hedge secret S).
+
+**Confirmed present at `aa398dd8`:**
+- `signing_nonce: blob` (exact 32 bytes) on both `PublicKeyRequest` and `RunRequest`, deriving `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce || scheme)` locally without vetKD.
+- `SignatureScheme::Falcon_1024` (`fn-dsa = "=0.4.0"`, 1793 B pubkey, 1280 B sig, raw stdout, `HASH_ID_RAW`, `DOMAIN_NONE`, deterministic across replicas).
+- `SignatureScheme::Ecdsa_Secp256k1` (33 B compressed SEC1 pubkey, 64 B compact low-S RFC 6979 `r || s`, raw 32-byte prehash, enforces `committed: Some(32B)` matching stdout before signing).
+- `SignatureScheme::Ed25519` (32 B pubkey, 64 B pure Ed25519 sig over raw stdout — usable for Cardano Option C1).
+- Gzipped Wasm deploy up to 10 MiB decompressed (2 MiB ingress cap), 40B instruction cap, 64 MiB guest memory, 1 MiB stdout cap, `MLKEM1024-P384` HPKE (`1665`-byte key from `prepare`).
+
+**Missing at `aa398dd8` — listed as explicit teeVM dependencies (not invented):**
+- **T1 (Attested `public_keys` for creation-time `tx.scrolls` enforcement):** `public_keys` returns unsigned `Vec<ByteBuf>`. For `charms-spell-checker` to prove that every `tx.scrolls` output `i` really pays to `OP_0 <HASH160(Q_i)>` for `(SCROLLS_VK, SHA-256(prev_txid || i))`, teeVM needs an attested `public_keys` signature over `("teevm/v0/public-key", vk, signing_nonce, scheme, pubkey)` under a pinned key (e.g., canister key or module's `[0; 32]` key). *Fallback with zero teeVM changes:* verify the ICP subnet BLS12-381 state-tree certificate for the `public_keys` update call inside the spell-checker guest against the pinned IC root key (costs 2 BLS12-381 pairings per Scrolls output inside the 40B cap and couples the guest to IC state-tree encoding).
+- **T2 (Host-provided module `VK` to break the `SPELL_CHECKER_VK <-> SCROLLS_VK` hash cycle):** The Scrolls guest must hardcode `V16_FALCON_PUBKEY` (which depends on `SPELL_CHECKER_VK`), so `SPELL_CHECKER` deploys first and `SCROLLS` deploys second. `SPELL_CHECKER` therefore cannot hardcode `SCROLLS_VK`. Passing `scrolls_vk` on stdin to both guests would let an attacker pass a rogue `scrolls_vk` when spending a real Scrolls output into a new `tx.scrolls` output locked to the attacker's key. Exposing the running module's own 32-byte `VK` to the guest (e.g. `argv[1]` or read-only WASI env `TEEVM_VK`, already known to teeVM before launching Wasmi) breaks the cycle cleanly while keeping stdout as a 2-element CBOR tuple: `SPELL_CHECKER` commits `V16_SPELL_VK = SHA-256(self_spell_pubkey || scrolls_vk)` in `(V16_SPELL_VK, spell)` and `SCROLLS` reconstructs `V16_SPELL_VK = SHA-256(V16_FALCON_PUBKEY || TEEVM_VK)`. *Fallback without T2:* drop creation-time `tx.coins[i].dest` pinning inside `SPELL_CHECKER` (`V16_SPELL_VK = SHA-256(self_spell_pubkey)`) and check Scrolls destinations off-chain in wallets/receivers (flagged as weaker than v15 for `SCROLL`-tagged covenants).
+- **T3 (Instruction budget observation — risk, not a missing API):** Every `Falcon_1024` `run` runs Falcon-1024 keygen from `(SS', signing_nonce)` + signing inside the same 40B instruction budget (`>400M` instructions). If U1 measurements show `spell_checker` + pre-v16 Groth16 + Falcon-1024 keygen/sign is too tight or too costly per run, caching the derived `[0u8; 32]` keypair or increasing the budget would become a teeVM dependency; otherwise no change is needed.
 
 ### Requirements
 
-- R1. One WASI guest (`wasm32-wasip1`) replaces both checkers on the prove path.
-- R2. The guest reads stdin, checks the spell, verifies any pre-v16 previous proof, and prints CBOR of `(Schnorr key, spell)`.
-- R3. Version 16 verifies under the pinned Schnorr key over that stdout. Versions 0 through 15 verify in the guest under their frozen Groth16 keys.
-- R4. Bitcoin and Litecoin share the `OP_RETURN` container. Cardano keeps an inline datum. Ethereum keeps the `CHET` envelope. The version-16 proof is 64 bytes.
-- R5. `charms-client` is the only proving library. It builds for Rust and for Wasm. It calls teeVM with the user's principal and adds no fee.
-- R6. Bitcoin and Litecoin version-16 transactions do not call Scrolls. Cardano version-16 mints and new spends use the new script and do not call `sign`. Ethereum version-16 checks the signature in `CharmsApply`.
-- R7. No version-16 path reads Charms or Scrolls fee settings.
+- R1. WASI (`wasm32-wasip1`) teeVM guests replace SP1 proving and v16 Scrolls/metadata canisters: the spell-checker guest (`Falcon_1024`), the shared BTC/LTC Scrolls guest (`Ecdsa_Secp256k1`), and the metadata guest (plus the Cardano verifier guest if Option C1 is chosen, or Ethereum verifier guest if Option E2 is chosen).
+- R2. The spell-checker guest reads stdin (including 1793-byte `self_spell_pubkey`, plus `scrolls_vk` under T2), checks the spell, verifies any pre-v16 Groth16 previous proofs, and prints CBOR `(V16_SPELL_VK, spell)` — where `V16_SPELL_VK = SHA-256(self_spell_pubkey || scrolls_vk)` under T2 or `SHA-256(self_spell_pubkey)` without T2 — signed by teeVM with `Falcon_1024` at `signing_nonce = [0; 32]`.
+- R3. Version 16 verifies the 1280-byte Falcon-1024 proof under pinned 1793-byte `V16_FALCON_PUBKEY` (`fn-dsa 0.4.0`, `HASH_ID_RAW`, `DOMAIN_NONE`). Versions 0–15 verify in the spell-checker guest under frozen Groth16 keys.
+- R4. The shared BTC/LTC Scrolls guest derives per-output P2WPKH addresses via `public_keys(SCROLLS_VK, SHA-256(prev_txid || vout), [Ecdsa_Secp256k1])`, verifies the spending tx's v16 Falcon-1024 spell proof (`mock = false`), and prints the 32-byte BIP-143 `SIGHASH_ALL` digest for teeVM `Ecdsa_Secp256k1` signing (`committed = Some(sighash)`).
+- R5. `charms-client` is the only proving library (Rust crate, Wasm module/component for browser/Node/Bun, WASI CLI under Wasmtime), calls teeVM with the caller's principal, links `fn-dsa 0.4.0`, links no SP1 crate, and adds no Charms or Scrolls fee.
+- R6. Bitcoin and Litecoin share one `OP_RETURN` container, one builder/extractor, and one Scrolls guest; Cardano uses a new Plutus V3 script (under C1 or C2) leaving `CHARMS_APP_PROXY_SCRIPT` intact; Ethereum checks v16 proofs in `CharmsApply` and `Charms.setMetadata` (under E1 or E2).
+- R7. No version-16 path reads Charms or Scrolls fee settings or calls `scrolls_bitcoin`, `scrolls_litecoin`, `scrolls_cardano.certify_final`, `charms_metadata`, or the hosted prover server.
 
 ### Actors
 
-- A1. The user, who supplies the principal and calls the library.
-- A2. A verifier: the library, the guest, the new Cardano script, or `CharmsApply`.
-- A3. Ivan's assistant, who runs the teeVM install and the chain publish steps.
+- A1. The user, who supplies an ICP principal (static or Internet Identity) and calls `charms-client` / CLI.
+- A2. A verifier: `charms-client`, the spell-checker guest, the Scrolls guest, the metadata guest, the new Cardano script (or C1 guest), or Ethereum `CharmsApply` / `Charms`.
+- A3. Ivan's assistant, who installs/reinstalls teeVM, provisions S, deploys guests in order, publishes the new Cardano script, and upgrades the Ethereum proxy.
 
 ### Key Flows
 
-- F1. Prove. The user supplies a principal. The library seals `SpellProverInput` for that principal, calls `prepare` once and `run` once with `[Schnorr_Secp256k1]`, and embeds `signatures[0]`. No fee output. No `addresses` call on Bitcoin or Litecoin. No `sign` call on a new Cardano transaction.
-- F2. Verify. Version 16 rebuilds the stdout and checks BIP-340. An older version is checked in the guest only.
-- F3. Spend a new Bitcoin or Litecoin output. The user's key signs the input. The next spell accepts it when the creating transaction's certificate verifies.
+- F1. **Prove spell:** Caller supplies ICP principal. `charms-client` seals `SpellProverInput` to `prepare(SPELL_CHECKER_VK, nonce)`, calls `run` with `schemes: [Falcon_1024]`, `signing_nonce: [0; 32]`, `committed: None`, and embeds the 1280-byte `signatures[0]`. No fee output.
+- F2. **Create BTC/LTC Scrolls output:** For each `vout` in `spell.tx.scrolls` (non-coinbase), `charms-client` computes `signing_nonce = SHA-256(prev_txid || vout)`, calls `teevm.public_keys(SCROLLS_VK, signing_nonce, [Ecdsa_Secp256k1])` to get 33-byte `Q`, and writes `OP_0 <HASH160(Q)>` into `spell.tx.coins[vout].dest` before F1.
+- F3. **Spend BTC/LTC Scrolls output:** For each Scrolls input `input_index` of `spending_tx` (carrying its v16 Falcon-1024 proof in `OP_RETURN`), `charms-client` computes `signing_nonce = SHA-256(prev_txid || vout)` and `expected_sighash` (BIP-143 `SIGHASH_ALL`), seals `ScrollsSpendInput` via `prepare`, and calls `run(SCROLLS_VK, ..., schemes: [Ecdsa_Secp256k1], signing_nonce, committed: Some(expected_sighash))`. Client DER-encodes `r || s`, appends `0x01`, attaches `[der_sig || 0x01, Q]` to the witness, signs user inputs, and broadcasts directly.
+- F4. **Verify:** Version 16 rebuilds stdout and verifies the 1280-byte Falcon-1024 signature against `V16_FALCON_PUBKEY`. Versions 0–15 verify in the spell-checker guest only.
 
 ### Acceptance Examples
 
-- AE1. A version-16 Bitcoin `OP_RETURN` verifies after inputs and coins are copied back. The same bytes verify on Litecoin.
-- AE2. The guest accepts a version-15 previous transaction under `V15_SPELL_VK` and does not consult the teeVM key. The Wasm client does not link that verifier.
+- AE1. A version-16 Bitcoin `OP_RETURN` with a 1280-byte Falcon-1024 proof verifies after inputs and coins are copied back. The same bytes verify on Litecoin.
+- AE2. The spell-checker guest accepts a version-15 previous transaction under `V15_SPELL_VK` without consulting `V16_FALCON_PUBKEY`. The Wasm build of `charms-client` links no SP1 crate.
 - AE3. An Ethereum native spell with an empty proof is accepted with no signature check.
-- AE4. A bad version-16 Bitcoin signature becomes an empty virtual spell. Ethereum still returns the extract error.
-- AE5. A version-16 Bitcoin or Litecoin prove does not call `addresses` and has no fee output. A non-empty `tx.scrolls` fails the spell check. A version-15 spell on that chain still calls `addresses`.
-- AE6. A version-16 Cardano transaction with the permutation in the datum, no Scrolls vkey, and no `fee_address` passes the new script and the client. A transfer with no script redeemer still restores input order from the datum.
-- AE7. A spend of an output locked to the current Cardano script still uses those bytes and still calls `sign`. The policy ID of an asset minted under those bytes does not change.
-- AE8. `setMetadata` accepts a BIP-340 signature from the metadata guest over the metadata digest, and still accepts an ECDSA signature from `metadataSigner`. The guest refuses a transaction that is not proven final, and the signed digest binds the version to that Bitcoin header's time. A version-16 publication does not call `charms_metadata`.
+- AE4. A bad version-16 Bitcoin Falcon-1024 signature becomes an empty virtual spell. Ethereum still returns the extract error.
+- AE5. A version-16 Bitcoin or Litecoin Scrolls output locks to `OP_0 <HASH160(Q)>` from `teevm.public_keys(SCROLLS_VK, SHA-256(prev_txid || vout), [Ecdsa_Secp256k1])` with no `scrolls_bitcoin`/`scrolls_litecoin` call and no fee output. Spending that output via `teevm.run(SCROLLS_VK, ...)` produces a valid BIP-143 `SIGHASH_ALL` P2WPKH witness accepted by `libbitcoinconsensus` on both Bitcoin and Litecoin; a bad Falcon-1024 proof, a `mock = true` spell, a coinbase creator, or a mismatched `committed` sighash is rejected with no signature.
+- AE6. A version-16 Cardano transaction with the input permutation in the inline datum, no `fee_address` (change output holds datum + min-ADA), and the chosen C1/C2 check passes the new script and `charms-client`. A script-free transfer still restores input order from the datum.
+- AE7. A spend of an output locked to legacy `CHARMS_APP_PROXY_SCRIPT` still uses those bytes and still calls `scrolls_cardano.sign`; existing policy IDs do not change.
+- AE8. `Charms.setMetadata` accepts the metadata guest's v16 signature (Falcon-1024 under E1 or `ecrecover` under E2) over `metadata_digest` and still accepts legacy ECDSA `metadataSigner`. The metadata guest refuses non-final Bitcoin transactions and binds `version` to the proven Bitcoin header's `time`. Version 16 does not call `charms_metadata`.
+- AE9. `CharmsApply` accepts a valid v16 Ethereum proof (E1 Yul Falcon-1024 or E2 `ecrecover` guest) and rejects a flipped signature byte or mismatched `publicValues`.
 
 ### Scope Boundaries
 
-In scope: the spell guest, the metadata guest, the version gate, the client crate and its Wasm build, dropping version-16 fee logic, the shared Bitcoin and Litecoin builder, the new Cardano script, the `CharmsApply` BIP-340 check, and the `setMetadata` BIP-340 check.
+In scope: the WASI spell-checker guest, the shared Bitcoin/Litecoin Scrolls guest, the metadata guest, the Cardano verifier guest (if C1) or Ethereum verifier guest (if E2), the version-16 Falcon-1024 gate, `charms-client` (Rust + Wasm + WASI CLI), dropping v16 fee logic and hosted prover, shared BTC/LTC builder/extractor, new Cardano script, and upgraded `CharmsApply` / `Charms.setMetadata`.
 
-Out of scope: a sighash certificate, a second spell-proof module, deleting pre-v16 Scrolls canisters, editing `CHARMS_APP_PROXY_SCRIPT`, a hosted prover, and anything in `teevm.run`. Canister install, hedge provisioning, the new Cardano script publish, and the Ethereum upgrade are the runbook. The metadata guest is the one extra module. It is not a second way to prove a spell.
+Out of scope: deleting pre-v16 Scrolls canisters (`rpgc6`, `lmbwh`, `ya3wx`, `tty7k`), editing legacy `CHARMS_APP_PROXY_SCRIPT` bytes, adding a hosted prover server, implementing teeVM changes inside this repo (T1/T2 live in `teevm/teevm`), and anything in `teevm.run`. Canister install/reinstall, hedge provisioning, guest deploys, Cardano script publish, and Ethereum proxy upgrade are the runbook.
 
 ### Assumptions
 
-- teeVM main is `540829ecae16a205c2e5fc94df5da8bd396c89df`. [#30](https://github.com/teevm/teevm/pull/30) `ccd0a7545614b401b90ca435fad60b51b278b8b4` signs raw stdout. [#32](https://github.com/teevm/teevm/pull/32) `a35dc47ac1982fbc65d3696fc38ea43245200d28` is the ML-KEM-1024/P-384 seal. [#34](https://github.com/teevm/teevm/pull/34) is the hedge and is main. Caps are unchanged: 40 billion instructions, 64 MiB, 1 MiB stdout, 2 MiB ingress. `prepare` returns 1665 bytes. The HPKE info string is unchanged.
-- The hedged build is a fresh install or a reinstall, then `provision` of the operator secret S, then `deploy` of the guest. An in-place upgrade of a pre-hedge canister is unsupported. The same S reproduces the same keys. `deploy`, `prepare`, `public_keys`, and `run` return `NotReady` until S is set. The earlier runbook that upgraded teeVM in place is withdrawn for that reason.
-- Mock mode does not call teeVM. A mock proof must not verify under the pinned key when mock mode is off.
-- The production Schnorr key is unknown until `deploy` returns it.
+- teeVM main is `aa398dd86d22a47e35627146a4d9bbea3d10114e` (`#35` local nonce-scoped signing keys, `#37` `e9f12ea2ec5769bfb3f053e3d552d5fc8ecb0706` gzipped deploy up to 10 MiB decompressed, `#34` `540829ecae16a205c2e5fc94df5da8bd396c89df` hedge secret S, `#32` `a35dc47ac1982fbc65d3696fc38ea43245200d28` `MLKEM1024-P384` seal, `#30` `ccd0a7545614b401b90ca435fad60b51b278b8b4` raw-stdout signing). Caps: 40B instructions, 64 MiB guest memory, 1 MiB stdout, 2 MiB ingress.
+- Deploying teeVM `aa398dd8` over a pre-nonce or pre-hedge canister in place is unsupported; fresh install or reinstall, provision S, then deploy modules. Same S reproduces the same keys; `deploy`/`prepare`/`public_keys`/`run` return `NotReady` until S is set. Ledger `thdmq-...` upgrades in place (never reinstall ledger).
+- Mock mode does not call teeVM; a mock proof must never verify under `V16_FALCON_PUBKEY` or be accepted by the production Scrolls guest.
+- Production keys (`V16_FALCON_PUBKEY`, `SCROLLS_VK`, `METADATA_FALCON_PUBKEY`) are unknown until `deploy` and `public_keys(..., [0u8; 32], ...)` return them.
 
 ### Questions
 
-Questions 1, 2, 3, 6, 9, 11, and 12 stay closed. The text above is those decisions. Questions 4, 5, 7, 8, 10, and 13 are revisited against the simplification. Where that replaces an earlier proposal, the conflict is named. None of these reopen a closed decision.
+Closed decisions kept intact: **Q6** (caller principal pays teeVM; no hosted proving server; Rust/Wasm/WASI client library), **Q9** (no Charms or Scrolls fees on v16), **Q12** (no Cardano `fee_address`; datum output pays user change address with min-ADA).
 
-4. The guest must fit the current caps. No larger teeVM build is in this plan. U1 stops if a measured spell, including one pre-v16 Groth16 previous transaction, does not fit. Moving `scrolls_ethereum`'s beacon client into the guest is rejected on this cap until someone measures it.
+Superseded by Ivan's latest instruction:
+- **Q1–Q3 (Replaced):** BIP-340 Schnorr (64 B) is replaced by **Falcon-1024** (1280 B sig, 1793 B pubkey, `fn-dsa 0.4.0`, `HASH_ID_RAW`, `DOMAIN_NONE`, `signing_nonce = [0; 32]`). Version stays 16, replacing unpublished SP1 key `0x00764be8...` in place. Guest commits 32-byte `V16_SPELL_VK` (`SHA-256(self_spell_pubkey || scrolls_vk)` under T2, or `SHA-256(self_spell_pubkey)` without T2) with the spell.
+- **Q8 (Updated):** Spell-statement certificate stays Falcon-1024 in `OP_RETURN`, while a separate **Scrolls teeVM guest** (`Ecdsa_Secp256k1`, `signing_nonce = SHA-256(prev_txid || vout)`) signs BIP-143 `SIGHASH_ALL` witnesses after verifying that Falcon-1024 proof — providing on-chain L1 enforcement for Scrolls-locked BTC/LTC outputs without turning the spell certificate itself into a sighash.
 
-5. Do not use `teevm.run`. Certification is canister `run`.
+Revisited prior questions:
+- **Q4 (Measurement gate):** Every guest must fit teeVM's 40B instruction cap, including Falcon-1024's >400M derive+sign overhead inside `run`. U1 measures both the spell-checker guest (with a pre-v16 Groth16 `prev_tx`) and the Scrolls guest (verifying Falcon-1024 inside Wasmi) and stops if either misses. `scrolls_ethereum` stays outside the guest.
+- **Q5:** Do not use `teevm.run`.
+- **Q7:** Deploy identity stays controller and provisions S after fresh install/reinstall. No second controller.
+- **Q10:** Pre-v16 Scrolls canisters (`rpgc6`, `lmbwh`, `ya3wx`) stay only so pre-v16 spells can spend outputs already locked to their keys. v16 does not upgrade or call them and pays no `check_fee`; new v16 Scrolls outputs use the Scrolls teeVM guest. (A v16 spell still cannot move a charm locked to a pre-v16 canister key without a pre-v16 spend first.)
+- **Q11 (Conflict flagged — needs Ivan's pick):** Q11 dropped the required signer assuming Plutus V3's native BIP-340 builtin. Plutus V3 cannot verify Falcon-1024 natively (no SHAKE256 or NTT builtin; blows past 14M mem / 10B CPU). Legacy `CHARMS_APP_PROXY_SCRIPT` bytes still stay untouched and input permutation stays in the inline datum; pick **C1** (recommended: teeVM Cardano `Ed25519` verifier guest + `extra_signatories` in new script — eliminates `scrolls_cardano`, strictly Falcon-1024 spell proofs) or **C2** (companion `Ed25519`/`Schnorr` signature on Cardano runs — preserves no-required-signer).
+- **Q13:** `certify_final` stays removed from v16; `vkey` and `finality_vkey` stay for pre-v16 transactions.
 
-6. Closed. The user's principal pays. There is no proving API.
-
-7. The identity that created the canister stays the controller. The repo does not name that principal. Main now requires that controller to `provision` S before any module runs. This does not add a second controller. It does replace the in-place upgrade in the old runbook, because teeVM documents that upgrade as unsupported.
-
-8. Confirmed. A new Bitcoin or Litecoin output is spent by the user's key. The certificate stays in the spell statement. teeVM can put a BIP-340 signature in a Taproot witness only when stdout is a 32-byte sighash. This plan does not do that. Doing it would override question 3.
-
-9. Closed. No Charms fee and no Scrolls fee on a version-16 transaction.
-
-10. Revised. A version-16 spell does not call `sign_and_submit` and does not spend an output locked to a Scrolls key. The canisters stay so a pre-v16 spell can still spend those outputs, including the v14 witness delegation. v16 does not upgrade them and does not pay `check_fee`. The earlier proposal said to upgrade the canisters so a version-16 spell could spend those outputs. That proposal is withdrawn. It would keep a Scrolls fee on a version-16 transaction and would keep a deployed signer on the new path. The cost is that a version-16 spell cannot move a charm that is still locked to a Scrolls key. A pre-v16 spell can. No migration is in this plan.
-
-11. Closed. The new Cardano script checks BIP-340. The current script bytes stay. The permutation is in the datum.
-
-12. Closed. The datum output pays the change address, not `fee_address`.
-
-13. Revised. Version 16 does not call `certify_final`. The new script is the on-chain proof check. Chain inclusion is not a Charms canister. The earlier proposal kept a Mithril signature from `scrolls_cardano` and skipped that canister's spell and fee checks. That proposal is withdrawn. The teeVM certificate still does not prove the transaction is on chain. `vkey` and `finality_vkey` stay for older transactions.
+New open questions for Ivan:
+- **Q14 (Cardano C1 vs C2):** Confirm C1 (teeVM `Ed25519` tx-signer guest) vs C2 (dual-scheme `[Falcon_1024, Ed25519/Schnorr]` companion signature on Cardano) given Plutus V3's Falcon-1024 infeasibility.
+- **Q15 (Ethereum E1 vs E2):** Confirm E1 (direct pure-Yul `fn-dsa 0.4.0` verifier in `CharmsApply` & `setMetadata`, ~1.5M–3.5M gas per proved call, smaller `MAX_PUBLIC_VALUES` cap, custom lattice Yul audit) vs E2 (teeVM `Ecdsa_Secp256k1` verifier guest + ~3k-gas native `ecrecover` over contract-recomputed Keccak-256 digest, matching BTC/LTC Scrolls).
+- **Q16 (teeVM dependencies T1 & T2 for creation-time `tx.scrolls` checks):** Confirm whether to add T1 (attested `public_keys`) and T2 (host-exposed `TEEVM_VK`) to `teevm/teevm` so `charms-spell-checker` enforces `tx.coins[i].dest` for `tx.scrolls` as strictly as v15, vs using IC state-tree cert verification (heavy BLS12-381 pairings) or checking Scrolls destinations off-chain only.
+- **Q17 (`signing_nonce` preimage details):** Confirm exact `SHA-256(prev_txid || vout)` (36 B, per Ivan's words, accepting P2WPKH address reuse when two creating txs spend sibling outputs `P:0`/`P:1` of the same parent tx `P` at the same `vout`) vs extending to `SHA-256(prev_txid || prev_vout_le || vout_le)` (40 B, strict per-output uniqueness) and/or adding a 1-byte chain tag (`0x00` BTC / `0x01` LTC).
 
 ### Sources
 
-- teeVM main `540829ecae16a205c2e5fc94df5da8bd396c89df`, `DESIGN.md`: the hedge, the caps, and the signature table.
+- teeVM main `aa398dd86d22a47e35627146a4d9bbea3d10114e`: `DESIGN.md`, `IMPLEMENTATION.md`, `README.md`, `src/teevm/teevm.did`, `src/teevm/src/api.rs`, `src/teevm/src/signing.rs`, `src/teevm/Cargo.toml`, `src/teevm/tests/canister.rs`, `guests/btc-sighash/src/main.rs`.
 - `teevm/teevm.run` main `3f27733fbc20d61b182fe4b139bd2bef463a5988`.
-- Guest and wrapper today: `charms-spell-checker/src/lib.rs`, `charms-proof-wrapper/src/lib.rs`.
-- Client: `charms-client/src/tx.rs`, `charms-client/src/bitcoin_tx.rs`, `charms-client/src/litecoin_tx.rs`, `charms-client/src/cardano_tx.rs`, `charms-client/src/ethereum_tx.rs`.
-- Builders: `src/tx/bitcoin_tx.rs`, `src/tx/cardano_tx/mod.rs`, `src/spell/prove_spell_tx.rs`, `src/spell/validate.rs`, `src/cli/server.rs`.
-- Scrolls: `scrolls/src/scrolls_bitcoin/src/lib.rs`, `scrolls/src/scrolls_litecoin/src/lib.rs`, `scrolls/src/scrolls_cardano/src/lib.rs`, `scrolls/src/scrolls_ethereum/src/lib.rs`, `scrolls/src/charms_metadata/src/lib.rs`.
+- Charms main `f7ce28fc40604cf34741ea139179cf728ed4f877`: `charms-data/src/lib.rs`, `charms-spell-checker/src/lib.rs`, `charms-client/src/{lib,tx,bitcoin_tx,litecoin_tx,cardano_tx,ethereum_tx}.rs`, `src/tx/{bitcoin_tx,scrolls_bitcoin,cardano_tx/mod}.rs`, `src/spell/{prove_spell_tx,validate}.rs`, `ethereum/src/{Charms,CharmsApply,libraries/SpellCodec}.sol`, `scrolls/src/{scrolls_bitcoin,scrolls_litecoin,scrolls_cardano,scrolls_ethereum,charms_metadata}/src/lib.rs`, `docs/solutions/security-issues/scrolls-script-map-signature-unbound-from-first-input.md`.
 
 ## Implementation Units
 
-### U1. Guest
+### U1. teeVM Guests
 
-- **Goal:** One WASI program checks the spell and prints the stdout teeVM signs.
-- **Requirements:** R1, R2, R3
-- **Dependencies:** none
-- **Files:** `charms-spell-checker/`
-- **Approach:** Port the checker, not the wrapper. Verify pre-v16 previous proofs with the frozen keys. The metadata guest takes the same transaction bytes `sign_metadata` takes. It requires `proven_final`, reads the version from the Bitcoin header time, verifies the spell, checks the reference NFT, and prints `metadata_digest`. It does not fetch a chain and it does not check a fee. Fit stdout in 1 MiB. Instruction fit is observed in the runbook against 40 billion. Stop if it does not fit.
-- **Test scenarios:** AE2. A spell that does not fit is a stop, not a teeVM patch.
-- **Verification:** The guest crate tests pass. The runbook records whether a representative spell fits.
+- **Goal:** Build the WASI (`wasm32-wasip1`) guests for spell certification, Bitcoin/Litecoin Scrolls signing, and Ethereum metadata (plus the Cardano/Ethereum verifier guest if C1/E2 is chosen).
+- **Requirements:** R1, R2, R3, R4
+- **Dependencies:** teeVM T1/T2 if creation-time `tx.scrolls` pinning stays inside `charms-spell-checker` (Q16).
+- **Files:** `charms-spell-checker/`, new Scrolls guest crate (e.g. `charms-scrolls-guest/`), new metadata guest crate (e.g. `charms-metadata-guest/`).
+- **Approach:**
+  - **Spell-checker guest:** Port `charms-spell-checker` (not `charms-proof-wrapper`) to WASI. Read 1793-byte `self_spell_pubkey` (plus `scrolls_vk` under T2) from stdin, verify v16 `prev_txs` with `fn-dsa = "=0.4.0"` and v0–15 `prev_txs` with frozen Groth16 keys, compute `V16_SPELL_VK` (`SHA-256(self_spell_pubkey || scrolls_vk)` under T2 or `SHA-256(self_spell_pubkey)` without T2), enforce `tx.scrolls` per Q16, reject fee checks, and write CBOR `(V16_SPELL_VK, spell)` within 1 MiB stdout.
+  - **Scrolls guest:** One chain-parameterized WASI guest for Bitcoin and Litecoin. Pin 1793-byte `V16_FALCON_PUBKEY` and `mock = false`. Parse `spending_tx`, validate `input_index` and P2WPKH `prevout` (and `creating_tx` txid / non-coinbase), extract `(spell, proof)` from `OP_RETURN`, verify the 1280-byte Falcon-1024 proof, hardcode `EcdsaSighashType::All` (`0x01`), and write the 32-byte BIP-143 sighash to stdout.
+  - **Metadata guest:** Pin `V16_FALCON_PUBKEY` and `V16_SPELL_VK` (deployed after `SCROLLS_VK` is known under T2). Take Bitcoin `WithBlockProof` tx bytes, require `proven_final`, bind `version` to non-zero header `time`, verify creating spell (v16 Falcon-1024 or pre-v16 Groth16) and reference NFT, and write 32-byte `metadata_digest`.
+  - Measure all guests (including Falcon-1024 derive+sign overhead) on PocketIC against teeVM's 40B instruction cap; stop if any misses.
+- **Test scenarios:** AE2, AE5, AE8. Cross-check Scrolls guest BIP-143 sighash + ECDSA witness against `libbitcoinconsensus`.
+- **Verification:** Guest unit tests and PocketIC end-to-end tests against teeVM `aa398dd8`.
 
 ### U2. Client library
 
-- **Goal:** `charms-client` proves and verifies version 16 with no SP1 dependency and no fee.
+- **Goal:** `charms-client` proves, derives/spends Scrolls outputs, and verifies v16 Falcon-1024 proofs from Rust, Wasm (browser/Node/Bun), and WASI CLI (Wasmtime) with no SP1 dependency and no fees.
 - **Requirements:** R3, R4, R5, R7
 - **Dependencies:** U1
-- **Files:** `charms-client/`, `charms-lib/`, `src/cli/spell.rs`, `src/spell/prove_spell_tx.rs`, `src/spell/validate.rs`
-- **Approach:** One prove function calls teeVM with the caller's principal. Wasm build for the browser, Node, and Bun. CLI binary links the same crate. Drop the version-16 fee helpers and the prove-server path. Version 16 verification is BIP-340. Do not call `verify_snark_proof` from this crate.
-- **Test scenarios:** AE1, AE3, AE4, AE5. A missing principal fails the prove. The Wasm build links no SP1 crate.
-- **Verification:** `cargo test` and the Wasm build.
+- **Files:** `charms-client/`, `charms-lib/`, `src/cli/spell.rs`, `src/spell/prove_spell_tx.rs`, `src/spell/validate.rs`, `src/tx/scrolls_bitcoin.rs`
+- **Approach:** Implement direct teeVM Candid + `MLKEM1024-P384` HPKE calls (`public_keys`, `prepare`, `run`) using the caller's ICP principal. Verify v16 proofs with `fn-dsa = "=0.4.0"` against 1793-byte `V16_FALCON_PUBKEY` and pinned `V16_SPELL_VK`. Replace `scrolls_bitcoin`/`scrolls_litecoin` canister calls on v16 with `teevm.public_keys` (locking) and `teevm.run` (`Ecdsa_Secp256k1` + `committed = Some(sighash)`, spending) + DER/witness assembly + direct broadcast. Drop v16 fee helpers and hosted prover server path. Do not link SP1 in `charms-client`.
+- **Test scenarios:** AE1, AE3, AE4, AE5. Missing principal fails prove. Wasm build links no SP1 crate.
+- **Verification:** `cargo test`, Wasm component/module build, and WASI CLI build under Wasmtime.
 
 ### U3. Chain checks
 
-- **Goal:** Cardano and Ethereum check BIP-340 on chain. Bitcoin and Litecoin share one transaction shape.
+- **Goal:** Align Bitcoin/Litecoin tx building, add the new Cardano v16 script, and upgrade Ethereum `CharmsApply` and `Charms.setMetadata`.
 - **Requirements:** R4, R6, R7
-- **Dependencies:** U2
-- **Files:** `src/tx/bitcoin_tx.rs`, `charms-client/src/litecoin_tx.rs`, `charms-client/src/cardano_tx.rs`, `src/tx/cardano_tx/mod.rs`, `ethereum/src/CharmsApply.sol`, `ethereum/src/Charms.sol`
-- **Approach:** Bitcoin and Litecoin share the `OP_RETURN` builder. Litecoin keeps its address codec, dust, and scrypt finality. Add a new Cardano script. Do not edit `CHARMS_APP_PROXY_SCRIPT`. Put the permutation in the datum. Point `CharmsApply` at BIP-340 over the rebuilt stdout. Upgrade `setMetadata` so it also accepts BIP-340 over the metadata digest from the metadata guest, and still accepts ECDSA from `metadataSigner`. Do not broadcast.
-- **Test scenarios:** AE1, AE6, AE7, AE8. A flipped Ethereum signature byte fails. A non-final Bitcoin transaction does not get a metadata signature. A version other than that header's time fails `setMetadata`. A version-15 Groth16 vector still passes its existing test and is not a version-16 proof.
-- **Verification:** Client tests and `forge test`. No mainnet submit.
+- **Dependencies:** U2, Ivan's decisions on Q14 (Cardano C1 vs C2) and Q15 (Ethereum E1 vs E2).
+- **Files:** `src/tx/bitcoin_tx.rs`, `charms-client/src/litecoin_tx.rs`, `charms-client/src/cardano_tx.rs`, `src/tx/cardano_tx/mod.rs`, `ethereum/src/CharmsApply.sol`, `ethereum/src/Charms.sol`, `ethereum/src/libraries/SpellCodec.sol`
+- **Approach:** Share the Bitcoin/Litecoin `OP_RETURN` builder (updating witness-weight fee estimation for P2WPKH ~108 WU/input and 1280 B `OP_RETURN` proof); keep Litecoin's address codec, dust, scrypt finality, and broadcast URL. Add a new Cardano Plutus V3 script (C1 `extra_signatories` against teeVM `Ed25519` guest or C2 native companion-sig check), never editing `CHARMS_APP_PROXY_SCRIPT`, putting the input permutation in the inline datum on a change-addressed min-ADA output. Upgrade `CharmsApply` and `Charms.setMetadata` per E1 (precomputed-NTT pure-Yul `fn-dsa 0.4.0` + tighter `MAX_PUBLIC_VALUES`) or E2 (teeVM `Ecdsa_Secp256k1` verifier guest + `ecrecover`), keeping legacy `metadataSigner` ECDSA. Do not broadcast.
+- **Test scenarios:** AE1, AE5, AE6, AE7, AE8, AE9. Flipped signature byte fails on every chain. Non-final Bitcoin tx or wrong header time fails `setMetadata`. Version-15 Groth16 vector still passes its existing test and is rejected as v16.
+- **Verification:** Workspace `cargo test`, `forge test` (including gas benchmarks for E1 if selected). No mainnet submit.
 
 ### U4. Docs and runbook
 
-- **Goal:** Docs match this plan.
-- **Requirements:** R5, R6
+- **Goal:** Docs and deploy runbook match this plan.
+- **Requirements:** R5, R6, R7
 - **Dependencies:** U1, U2, U3
 - **Files:** `CLAUDE.md`, `README.md`, `scrolls/BITCOIN-V16.md`
-- **Approach:** State the component table, the four verification rows, and the runbook: fresh install or reinstall teeVM, `provision` S, `deploy` the guest, paste the spell guest's Schnorr key into the client, the new Cardano script, and `CharmsApply`, paste the metadata guest's key into the upgraded `Charms` `setMetadata` check, publish that script, `upgradeToAndCall` the Ethereum proxy. Do not upgrade a pre-hedge teeVM in place. Do not upgrade `scrolls_bitcoin` or `scrolls_litecoin` for version 16. Do not describe `teevm.run` as a service.
+- **Approach:** Document the component disposition table, per-chain verification and feasibility, nonce encoding, client library shape, and ordered runbook:
+  1. Upgrade ledger `thdmq-qqaaa-aaaay-aae4a-cai` in place if needed (never reinstall ledger).
+  2. Fresh install or reinstall teeVM `tacke-5iaaa-aaaay-aae4q-cai` on confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` (do not upgrade pre-nonce/pre-hedge teeVM in place).
+  3. Provision hedge secret S (`provisioning_key` -> `provision` -> `hedge_status`).
+  4. `deploy` the spell-checker guest (gzipped if >2 MiB raw, <=10 MiB decompressed) -> `SPELL_CHECKER_VK`.
+  5. Call `public_keys(SPELL_CHECKER_VK, [0u8; 32], [Falcon_1024])` -> record 1793-byte `V16_FALCON_PUBKEY`.
+  6. Compile the shared BTC/LTC Scrolls guest with `V16_FALCON_PUBKEY` pinned -> `deploy` -> record `SCROLLS_VK`, and compute `V16_SPELL_VK` (`SHA-256(V16_FALCON_PUBKEY || SCROLLS_VK)` under T2, or `SHA-256(V16_FALCON_PUBKEY)` without T2).
+  7. Compile the metadata guest (and C1/E2 verifier guest if selected) with `V16_FALCON_PUBKEY` and `V16_SPELL_VK` pinned -> `deploy` each -> record their fixed-nonce (`[0u8; 32]`) public keys via `public_keys`.
+  8. Paste keys into `charms-client`, the new Cardano script, `CharmsApply`, and `Charms.setMetadata`; publish the new Cardano script; `upgradeToAndCall` the Ethereum proxy.
+  9. Do not upgrade `scrolls_bitcoin` or `scrolls_litecoin` for v16. Do not describe `teevm.run` as a service.
 - **Test scenarios:** None. Prose.
-- **Verification:** A search for the old version-16 SP1 key in docs finds it only as the key this plan replaces.
+- **Verification:** Search for old SP1 key `0x00764be8...` in docs finds it only as the replaced key.
 
 ## Verification Contract
 
-Implementation pull requests run `cargo test` for the workspace and the guest, the Wasm build of `charms-client`, and `forge test`. This pull request is the document only.
+Implementation pull requests run `cargo test` for the workspace and guests, the Wasm module/component and WASI CLI builds of `charms-client`, PocketIC tests against teeVM `aa398dd8`, `libbitcoinconsensus` spend checks for the Scrolls guest, and `forge test`. This pull request is the design document only.
 
 ## Definition of Done
 
 - U1 through U4 are landed.
-- AE1 through AE8 pass.
-- Versions 0 through 15 still verify in the guest. Version 16 does not accept the unpublished SP1 key as a live signing key.
-- No implementation diff deploys a canister or a contract, and none commits a secret or a guessed mainnet key.
-- The runbook is written and unrun unless Ivan's assistant has run it outside these pull requests.
+- AE1 through AE9 pass.
+- Versions 0 through 15 still verify in the spell-checker guest. Version 16 does not accept the unpublished SP1 key.
+- No implementation diff deploys a canister or contract, commits a secret, or guesses a mainnet key.
+- The runbook is written and unrun unless Ivan's assistant ran it outside these pull requests.
 
-## Conflicts recorded, not overridden
+## Conflicts and Trade-offs Recorded (Not Silently Overridden)
 
-- Question 3 stays a spell-statement signature. Bitcoin and Litecoin therefore do not verify it on chain. teeVM's Taproot note is for a different stdout.
-- Question 10's earlier proposal, a canister upgrade so version 16 could spend Scrolls outputs, is withdrawn. Those outputs stay on the pre-v16 path.
-- Question 13's earlier proposal, a Mithril signature from `scrolls_cardano`, is withdrawn for version 16.
-- The in-place teeVM upgrade in the previous runbook is withdrawn because hedged main does not support it.
+- **Q1–Q3 replaced explicitly:** Falcon-1024 (1280 B sig, 1793 B pubkey) replaces BIP-340 Schnorr per Ivan's new instruction.
+- **Q11 conflict (Cardano):** Q11 dropped the required signer assuming Plutus V3's native BIP-340 builtin. Native Plutus V3 Falcon-1024 is infeasible (no SHAKE256/NTT builtins; exceeds 14M mem / 10B CPU). C1 reintroduces a teeVM `Ed25519` required signer (eliminating `scrolls_cardano` and keeping proofs strictly Falcon-1024); C2 preserves no-required-signer by adding a 64-byte companion signature on Cardano. Flagged as Q14.
+- **Ethereum gas & `fn-dsa 0.4.0` coupling:** Direct pure-Yul Falcon-1024 (E1) is feasible for normal spells (~1.5M–3.5M gas with precomputed NTT) but requires tightening `MAX_PUBLIC_VALUES` below 96 KiB and auditing custom Yul against draft `fn-dsa 0.4.0`. E2 (`ecrecover` via teeVM verifier guest, ~3k gas) trades post-quantum on-chain verification for ~500x–1000x lower gas. Flagged as Q15.
+- **Creation-time `tx.scrolls` enforcement:** Requires teeVM dependencies T1 (attested `public_keys`) and T2 (host-supplied `TEEVM_VK` to break the `SPELL_CHECKER_VK <-> SCROLLS_VK` hash cycle), or IC state-tree BLS12-381 verification in the guest. Flagged as Q16.
+- **`signing_nonce` preimage reuse edge case:** `SHA-256(prev_txid || vout)` matches Ivan's formula verbatim; omitting `prev_vout` allows P2WPKH address reuse across sibling spends of the same parent tx (soundness intact). Flagged as Q17.
+- **Q10 & Q13:** Pre-v16 Scrolls canister outputs stay on the pre-v16 spend path (a v16 spell cannot spend them); `certify_final` stays off v16.
+- **teeVM upgrade:** In-place upgrade from pre-nonce/pre-hedge teeVM is unsupported; fresh install or reinstall + S provisioning is required.
