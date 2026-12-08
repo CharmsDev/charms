@@ -13,10 +13,10 @@ execution: code
 
 - **Objective:** Version 16 proves a spell by asking teeVM to run the WASI spell-checker guest and sign its stdout with **Falcon-1024**. Chain-native on-chain enforcement uses thin teeVM verifier guests on every chain: a shared Bitcoin/Litecoin **Scrolls guest** (`Ecdsa_Secp256k1` with per-output `signing_nonce`), a **Cardano verifier guest** (`Ed25519` for `extra_signatories`), an **Ethereum verifier guest** (`Ecdsa_Secp256k1` for `ecrecover`), and a **metadata guest** (`Ecdsa_Secp256k1` for `setMetadata`). One client library (`charms-client`) talks to teeVM from Rust, a browser, Node, Bun, or a WASI CLI. Pre-v16 Groth16 proofs remain verifiable. New transactions pay no Charms fee and no Scrolls fee.
 - **Means:** One 1280-byte Falcon-1024 (`fn-dsa 0.4.0`) signature over the spell-checker guest's raw stdout, paired with chain-specific teeVM verifier guests that check that Falcon-1024 proof and sign the exact digest each chain verifies natively on chain (BIP-143 `SIGHASH_ALL`, Cardano `tx_body_hash`, EVM `keccak256`).
-- **Authority:** Ivan's closed decisions (Falcon-1024 spell proofs replacing BIP-340 Schnorr; ECDSA Scrolls teeVM program with 40-byte `signing_nonce = SHA-256(prev_txid || prev_vout || vout)`, no chain tag; Q14 = C1 Cardano Ed25519 teeVM guest; Q15 = E2 Ethereum ECDSA teeVM guest with 1280-byte Falcon proof carried on chain; Q17 = full first-input outpoint + output index; plus prior closed Q6, Q9, Q12) and teeVM main `aa398dd86d22a47e35627146a4d9bbea3d10114e`. Only Q16 remains open.
+- **Authority:** Closed design decisions (Falcon-1024 spell proofs replacing BIP-340 Schnorr; ECDSA Scrolls teeVM program with 40-byte `signing_nonce = SHA-256(prev_txid || prev_vout || vout)`, no chain tag; Q14 = C1 Cardano Ed25519 teeVM guest; Q15 = E2 Ethereum ECDSA teeVM guest with 1280-byte Falcon proof carried on chain; Q17 = full first-input outpoint + output index; plus prior closed Q6, Q9, Q12) and teeVM main `aa398dd86d22a47e35627146a4d9bbea3d10114e`. Only Q16 remains open.
 - **Stop conditions:** Stop if any guest (including Falcon-1024 keygen+signing inside `run`, or a pre-v16 Groth16 verification inside the spell-checker guest) exceeds teeVM's 40 billion instruction cap. Do not invent teeVM features absent from `aa398dd8`; list them as explicit teeVM dependencies. Do not delete a canister that still holds keys for pre-v16 outputs.
 - **Execution:** This pull request is the design document only. Later pull requests change code. Deploys are a runbook.
-- **Who ships:** An implementer lands the code (and any agreed teeVM dependencies). Ivan's assistant installs teeVM, provisions the hedge secret S, deploys the guests in order, registers/publishes `V16_CARDANO_WITHDRAW_SCRIPT` on the `"v16"` protocol-version NFT UTXO, and upgrades Ethereum `CharmsApply` / `Charms`.
+- **Who ships:** An implementer lands the code (and any agreed teeVM dependencies). The operator installs teeVM, provisions the hedge secret S, deploys the guests in order, registers/publishes `V16_CARDANO_WITHDRAW_SCRIPT` on the `"v16"` protocol-version NFT UTXO, and upgrades Ethereum `CharmsApply` / `Charms`.
 
 ## Product Contract
 
@@ -34,7 +34,7 @@ Versions 0 through 15 keep their frozen Groth16 keys and remain verifiable insid
 
 ### Proof (Falcon-1024)
 
-Replaces the prior BIP-340 Schnorr decision (Q1–Q3) per Ivan's instruction.
+Version 16 uses Falcon-1024 in place of the prior BIP-340 Schnorr design (Q1–Q3).
 
 - **Scheme & sizes:** `SignatureScheme::Falcon_1024` (`fn-dsa = "=0.4.0"`, raw message `HASH_ID_RAW`, empty context `DOMAIN_NONE`). Public key is **1793 bytes** (`V16_FALCON_PUBKEY`). Signature (`Proof`) is **1280 bytes**.
 - **Signing call:** One `run` on the spell-checker module (`SPELL_CHECKER_VK`) with `schemes: [Falcon_1024]`, fixed canonical `signing_nonce: [0u8; 32]` (teeVM at `aa398dd8` has no nonce-independent public key — every `public_keys` and `run` call requires a 32-byte `signing_nonce`), and `committed: None`. The proof is `signatures[0]` (1280 bytes) over raw stdout.
@@ -178,7 +178,7 @@ Verified against `teevm/teevm` main commit **`aa398dd86d22a47e35627146a4d9bbea3d
 
 - A1. The user, who supplies an ICP principal (static or Internet Identity) and calls `charms-client` / CLI.
 - A2. A verifier: `charms-client`, the five teeVM guests, `CHARMS_APP_PROXY_SCRIPT` + `V16_CARDANO_WITHDRAW_SCRIPT` on Cardano, or Ethereum `CharmsApply` / `Charms`.
-- A3. Ivan's assistant, who installs/reinstalls teeVM, provisions S, deploys guests in order, registers/publishes `V16_CARDANO_WITHDRAW_SCRIPT` on the `"v16"` protocol-version NFT UTXO, and upgrades the Ethereum proxy.
+- A3. The operator, who installs/reinstalls teeVM, provisions S, deploys guests in order, registers/publishes `V16_CARDANO_WITHDRAW_SCRIPT` on the `"v16"` protocol-version NFT UTXO, and upgrades the Ethereum proxy.
 
 ### Key Flows
 
@@ -219,7 +219,7 @@ Out of scope: deleting pre-v16 Scrolls canisters (`rpgc6`, `lmbwh`, `ya3wx`, `tt
 
 Closed decisions kept intact: **Q6** (caller principal pays teeVM; no hosted proving server; Rust/Wasm/WASI client library), **Q9** (no Charms or Scrolls fees on v16), **Q12** (no Cardano `fee_address`; datum output pays user change address with min-ADA).
 
-Closed by Ivan's decisions:
+Updated and closed decisions:
 - **Q1–Q3 (Replaced):** BIP-340 Schnorr (64 B) is replaced by **Falcon-1024** (1280 B sig, 1793 B pubkey, `fn-dsa 0.4.0`, `HASH_ID_RAW`, `DOMAIN_NONE`, `signing_nonce = [0; 32]`). Version stays 16, replacing unpublished SP1 key `0x00764be8...` in place. Guest commits 32-byte `V16_SPELL_VK` (`SHA-256(self_spell_pubkey || scrolls_vk)` under T2, or `SHA-256(self_spell_pubkey)` without T2) with the spell.
 - **Q8 (Updated):** Spell-statement certificate stays Falcon-1024 in `OP_RETURN`, while a separate **Scrolls teeVM guest** (`Ecdsa_Secp256k1`, `signing_nonce = SHA-256(prev_txid || prev_vout || vout)`) signs BIP-143 `SIGHASH_ALL` witnesses after verifying that Falcon-1024 proof — providing on-chain L1 enforcement for Scrolls-locked BTC/LTC outputs without turning the spell certificate itself into a sighash.
 - **Q11 & Q14 (Closed — C1):** Plutus V3 cannot verify Falcon-1024 natively, superseding Q11's Schnorr-era "no required signer" premise. Cardano v16 uses a teeVM `Ed25519` verifier guest signing `tx_body_hash` after verifying the Falcon-1024 proof and `native_outs_comply` against the immutable `CHARMS_APP_PROXY_SCRIPT` (which embeds only `PROTOCOL_VERSION_NFT_POLICY_ID`, avoiding any key cycle). `V16_CARDANO_WITHDRAW_SCRIPT` (parameterized with `Blake2b-224(CARDANO_VERIFIER_VKEY)` and published on the `"v16"` protocol-version NFT UTXO) checks `tx.extra_signatories`, eliminating `scrolls_cardano.sign` for v16 while preserving all existing policy IDs and keeping input permutation in the inline datum. C2 (companion signature) is rejected.
@@ -233,7 +233,7 @@ Revisited prior questions:
 - **Q10:** Pre-v16 Scrolls canisters (`rpgc6`, `lmbwh`, `ya3wx`) stay only so pre-v16 spells can spend outputs already locked to their keys. v16 does not upgrade or call them and pays no `check_fee`; new v16 Scrolls outputs use the Scrolls teeVM guest. (A v16 spell still cannot move a charm locked to a pre-v16 canister key without a pre-v16 spend first.)
 - **Q13:** `certify_final` stays removed from v16; `vkey` and `finality_vkey` stay for pre-v16 transactions.
 
-Remaining open question for Ivan:
+Remaining open question:
 - **Q16 (teeVM dependencies T1 & T2 for creation-time `tx.scrolls` checks):** Confirm whether to add T1 (attested `public_keys`) and T2 (host-exposed `TEEVM_VK`) to `teevm/teevm` so `charms-spell-checker` enforces `tx.coins[i].dest` for `tx.scrolls` as strictly as v15, vs using IC state-tree cert verification (heavy BLS12-381 pairings) or checking Scrolls destinations off-chain only.
 
 ### Sources
@@ -310,11 +310,11 @@ Implementation pull requests run `cargo test` for the workspace and guests, the 
 - AE1 through AE9 pass.
 - Versions 0 through 15 still verify in the spell-checker guest. Version 16 does not accept the unpublished SP1 key.
 - No implementation diff deploys a canister or contract, commits a secret, or guesses a mainnet key.
-- The runbook is written and unrun unless Ivan's assistant ran it outside these pull requests.
+- The runbook is written and unrun unless executed by the operator outside these pull requests.
 
 ## Conflicts and Trade-offs Recorded (Not Silently Overridden)
 
-- **Q1–Q3 replaced explicitly:** Falcon-1024 (1280 B sig, 1793 B pubkey) replaces BIP-340 Schnorr per Ivan's instruction.
+- **Q1–Q3 replaced explicitly:** Falcon-1024 (1280 B sig, 1793 B pubkey) replaces BIP-340 Schnorr.
 - **Q11 superseded by Q14 = C1 (Cardano):** Q11's "no required signer" assumed Plutus V3's native BIP-340 builtin; Plutus V3 cannot verify Falcon-1024 natively. C1 uses a teeVM `Ed25519` verifier guest + `extra_signatories` (eliminating `scrolls_cardano.sign` for v16 and keeping spell proofs strictly Falcon-1024).
 - **Q15 = E2 (Ethereum):** On-chain verification uses `ecrecover` (~3k gas) against the Ethereum verifier teeVM guest rather than pure-Yul Falcon-1024 (E1), trading classical secp256k1 on-chain gating (same curve Ethereum L1 uses) + one fast teeVM `run` for ~500x–1000x lower gas, unchanged `MAX_PUBLIC_VALUES = 96 KiB`, and no custom lattice Solidity audit, while carrying the 1280-byte Falcon-1024 proof on chain for recursive verification.
 - **Creation-time `tx.scrolls` enforcement (open Q16):** Requires teeVM dependencies T1 (attested `public_keys`) and T2 (host-supplied `TEEVM_VK` to break the `SPELL_CHECKER_VK <-> SCROLLS_VK` hash cycle), or IC state-tree BLS12-381 verification in the guest.
