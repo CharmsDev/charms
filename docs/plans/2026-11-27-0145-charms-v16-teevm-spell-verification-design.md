@@ -1,5 +1,5 @@
 ---
-title: teeVM Spell Certification Plan
+title: "Charms v16 Design: teeVM Spell Verification"
 type: feat
 date: 2026-11-27
 artifact_contract: ce-unified-plan/v1
@@ -7,7 +7,7 @@ product_contract_source: ce-plan-bootstrap
 execution: code
 ---
 
-# teeVM spell certification plan
+# Charms v16 Design: teeVM Spell Verification
 
 ## Goal capsule
 
