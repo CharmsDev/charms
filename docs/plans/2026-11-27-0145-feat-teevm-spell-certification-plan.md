@@ -38,7 +38,7 @@ Later sections refer to these values by name instead of restating them.
 | `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, and `signing_nonce` | Two immutable programs (`BLAKE3(decompressed wasm)`, chain fixed at build time, separate `Schnorr_Secp256k1` keys). Frozen v0 `signing_nonce = SHA-256(prev_txid \|\| prev_vout \|\| vout)` (40 B preimage, no chain tag). | Bitcoin and Litecoin Scrolls |
 | Taproot constants | `NUMS_H = 0x50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`, sole leaf `<P> OP_CHECKSIG` (`0x20 \|\| P[0..32] \|\| 0xac`, 34 B, `LeafVersion::TapScript` `0xc0`, no recovery leaf), `TapSighashType::Default` (`0x00`), 135 WU witness (`[sig (64 B), tapscript (34 B), control_block (33 B)]`) | `charms-spell-checker`, `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `charms` |
 | Cardano constants | `CARDANO_VK` (frozen at `0xffffffff`), 32 B `CARDANO_VKEY`, 28 B `CARDANO_VKEY_HASH = Blake2b-224(CARDANO_VKEY)`, Plutus V3 `V16_CARDANO_SCRIPT` (`cardano/`), always-fail `PRE_V16_BURN_SCRIPT_HASH`, untouched pre-v16 `CHARMS_APP_PROXY_SCRIPT` (`590244...`), `V15_NFT_TX_HASH:0`, `SCROLLS_WITHDRAW_SCRIPT_HASH` | `CARDANO_VK`, `charms-spell-checker`, `charms` |
-| Mithril finality | `MITHRIL_NETWORK` (**OPEN, TBD**), `MITHRIL_GENESIS_VK` (**OPEN, TBD**), depth at least 180 Cardano blocks (about 1 hour) | `charms-spell-checker` |
+| Mithril finality | `MITHRIL_NETWORK = "mainnet"` (certificate metadata network name, aggregator `release-mainnet` at `https://aggregator.release-mainnet.api.mithril.network/aggregator`), 32 B Ed25519 `MITHRIL_GENESIS_VK = bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` (decoded raw key from `release-mainnet/genesis.vkey`), depth at least 180 Cardano blocks (about 1 hour) | `charms-spell-checker`, `charms` |
 | Ethereum constants | `Charms` proxy `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`, `CharmsApply.PROGRAM_VKEY = SPELL_VK`, `MAX_PUBLIC_VALUES = 96 KiB`, `falconProof.length == 1280`, `ETH_VERIFIER_VK` (`ETH_VERIFIER_PUBKEY`, `ETH_VERIFIER_DOMAIN`), `METADATA_VK` (`METADATA_SIGNER_V16_PUBKEY`, `METADATA_V16_DOMAIN`), legacy 65 B ECDSA `metadataSigner` | Ethereum guests and contracts |
 | v16 metadata version | `uint64` `version = (1 << 63) + proven_block_height` (checkpoint-anchored proven block height, never header timestamp), assuming legacy Unix seconds stay below `2^63` | `METADATA_VK`, `charms`, `Charms.setMetadata` v16 path, `abi.encode` digest |
 | Production `mock` pin | `mock = false` compiled in. Mock tests use a separate test VK. | Production chain guests and client metadata paths |
@@ -64,7 +64,7 @@ Protocol version stays 16. Version 16 replaces the SP1 key on `main` (`charms-li
   - `SPELL_VK` and `V16_FALCON_PUBKEY`
   - `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, and `NUMS_H`
   - `CARDANO_VKEY_HASH`, unparameterized `V16_CARDANO_SCRIPT` template, and `PRE_V16_BURN_SCRIPT_HASH`
-  - `MITHRIL_NETWORK` (**OPEN, TBD**) and `MITHRIL_GENESIS_VK` (**OPEN, TBD**)
+  - `MITHRIL_NETWORK` and `MITHRIL_GENESIS_VK`
   - Bitcoin and Litecoin SPV checkpoints
   - teeVM canister ID and authenticated `attestation_key`
 - **Verification and stdout.** The guest checks `input.self_spell_vk == SPELL_VK`. It verifies v16 `prev_txs` under `V16_FALCON_PUBKEY` and `SPELL_VK`, and versions 0 through 15 under frozen Groth16 keys. It applies the Cardano virtual-spell rule (Cardano model), Mithril finality for Cardano beams, checkpoint-anchored SPV finality for Bitcoin and Litecoin beams, and creation-time `tx.scrolls` enforcement (Scrolls guest). After copying inputs and coins back, it writes deterministic CBOR `(SPELL_VK, spell)` matching `charms_lib::SPELL_VK`, `charms_client::tx::to_serialized_pv`, and Ethereum `SpellCodec.publicValues(PROGRAM_VKEY, spellCbor)`.
@@ -121,11 +121,12 @@ Charms on Cardano are plain Cardano native tokens (CNTs). Plain CNT transfers ru
   - **Inputs, outputs, and minting.** Require `CARDANO_VKEY_HASH` in `tx.body.required_signers` and at least one v16 mint, burn, or Scrolls spend. Verify every spent Scrolls input matches the spell. A Scrolls output is any output holding a non-token charm (`app.tag != TOKEN`). Every Scrolls output must pay `spend_address(CARDANO_VKEY_HASH, apps_hash(non_token_apps))`, and no other output may pay any `V16_CARDANO_SCRIPT` spend-script address. Spell outputs must carry exact `TOKEN` CNT amounts, and no output in `0..tx.body.outputs.len()` may carry extra units of any spell `(policy_id, asset_name)`. Reject any Cardano NFT mint. Require `tx.body.mint` to match the expected `(policy_id, asset_name)` signed-amount map across all mints and burns, rejecting any unlisted policy, unlisted `asset_name` under shared `app.vk`, or mismatched amount, with no fee check.
   - **Pre-v16 to v16 migration.** Apps keep identical `(tag, identity, vk)`. Each migrated pre-v16 `TOKEN` quantity under `CHARMS_APP_PROXY_SCRIPT` must be retired in the same transaction that mints matching v16 CNTs under `V16_CARDANO_SCRIPT(CARDANO_VKEY_HASH, app.vk)`, either by locking old CNTs to `PRE_V16_BURN_SCRIPT_HASH` or burning them in `tx.body.mint`. Reject any positive pre-v16 mint and any v16 migration mint without matching retirement in the same transaction.
   - **Signing.** `CARDANO_VK` prints 32 B `tx_body_hash`. teeVM signs with `Ed25519` (`signing_nonce = [0; 32]`, `committed = Some(tx_body_hash)`). The client attaches `Vkeywitness(CARDANO_VKEY, ed25519_sig)` in `tx.witness_set.vkeywitnesses` plus user witnesses without altering `tx.body` or `script_data_hash`, and Cardano L1 verifies the witness natively.
-- **Beam finality via Mithril.** The client supplies a Mithril certificate and Cardano transactions Merkle proof for the beam source transaction. `charms-spell-checker` verifies three checks in-guest:
-  1. Certificate chain verifies back to pinned `MITHRIL_GENESIS_VK` and `MITHRIL_NETWORK` (never client-supplied).
+- **Beam finality via Mithril.** The client fetches a Mithril certificate and Cardano transactions Merkle proof from the `release-mainnet` aggregator for the beam source transaction. `charms-spell-checker` verifies three checks in-guest:
+  1. Certificate chain verifies back to pinned `MITHRIL_GENESIS_VK` (Ed25519-genesis) and `MITHRIL_NETWORK` (never client-supplied).
   2. Merkle inclusion proves the beam source transaction (by original-body `Blake2b-256` hash) is in the certified set.
   3. The beam source transaction is at least 180 Cardano blocks behind the certified tip.
-  Trust assumes an honest stake quorum among Mithril signers (`https://eprint.iacr.org/2021/916`). Keep `MITHRIL_NETWORK` and `MITHRIL_GENESIS_VK` as **OPEN (TBD)** constants until finalized. Do not invent values.
+  Trust assumes an honest stake quorum among Mithril signers (`https://eprint.iacr.org/2021/916`). `MITHRIL_GENESIS_VK` is the decoded 32 B raw Ed25519 key from `https://raw.githubusercontent.com/IntersectMBO/mithril/main/mithril-infra/configuration/release-mainnet/genesis.vkey` (published as hex of a JSON byte array, referenced from Mithril `networks.json`), matching current Ed25519-genesis mainnet certificates.
+- **Future Mithril dual genesis bundle (documented, not pinned).** `https://raw.githubusercontent.com/IntersectMBO/mithril/main/mithril-infra/configuration/release-mainnet/genesis-dual.vkey` (Mithril issue `https://github.com/IntersectMBO/mithril/issues/3388`, published 2026-09-28) publishes a v1 bundle for Mithril's future lagrange era: `01 20` followed by the same 32 B Ed25519 key, then `40`, then the 64 B Schnorr-over-Jubjub key `40d3862f0b46e668a2d6f77bb85336046c0665a56a6c7b5e4fa7fca75eb2a4a8529066891175ea370e6585b65415d9fe82690a4ab3fc8c074471e85082c6591340`. Version 2 does not pin this bundle. A later `charms-spell-checker` revision (`version >= 3`) can switch to the dual key via F6 when mainnet enters the lagrange era, with no chain-side change.
 
 ### Ethereum model
 
@@ -238,7 +239,7 @@ Out of scope:
 
 - In-place teeVM upgrade over a pre-nonce or pre-hedge canister is unsupported. Fresh install or reinstall, provision hedge secret `S` with the deploy identity as sole controller (no second controller), then deploy modules. The same `S` reproduces the same keys. Paid methods require `DK₀` and `S` (except updating an existing updatable module, which keeps its stored seed). `attestation_key()` requires `S` and a stored attestation key.
 - Mock mode does not call teeVM. A mock proof never verifies under `V16_FALCON_PUBKEY` or passes any production chain guest or client metadata path.
-- Mithril beam finality assumes an honest stake quorum (`https://eprint.iacr.org/2021/916`). `MITHRIL_NETWORK` and `MITHRIL_GENESIS_VK` remain **OPEN (TBD)**.
+- Mithril beam finality assumes an honest stake quorum (`https://eprint.iacr.org/2021/916`).
 - Bitcoin and Litecoin Scrolls outputs have no recovery leaf and freeze v0 key derivation forever. If teeVM can no longer sign for `P`, BTC and LTC in Scrolls outputs are stuck permanently.
 - Legacy metadata versions are Unix seconds below `2^63`, so `(1 << 63) + proven_block_height` orders above every legacy publication and keeps later legacy timestamps below it under `version > rec.version`.
 - All production keys in Pinned values are finalized at deployment. `CARDANO_VKEY` is strictly a script required-signatory key and never holds plain `PubKeyHash` UTXOs.
@@ -247,7 +248,7 @@ Out of scope:
 
 - teeVM main `4ce71955289d07af7a69154cc5e5dea6def15782`: `README.md`, `DESIGN.md`, `IMPLEMENTATION.md`, `src/teevm/teevm.did`, `src/teevm/src/{api,lib,program,signing}.rs`, `src/teevm/src/guest/wasi.rs`.
 - Charms main `f7ce28fc40604cf34741ea139179cf728ed4f877`: `charms-data/src/lib.rs`, `charms-lib/src/lib.rs`, `charms-spell-checker/src/lib.rs`, `charms-client/src/{lib,tx,bitcoin_tx,litecoin_tx,cardano_tx,ethereum_tx}.rs`, `src/cli/spell.rs`, `src/script.rs`, `src/tx/{bitcoin_tx,scrolls_bitcoin,cardano_tx/mod}.rs`, `src/spell/{prove_spell_tx,validate}.rs`, `ethereum/src/{Charms,CharmsApply,CharmsAuth,libraries/CharmsMetadata,libraries/SpellCodec}.sol`, `scrolls/src/{scrolls_bitcoin,scrolls_litecoin,scrolls_cardano,scrolls_ethereum,charms_metadata}/src/lib.rs`, `docs/solutions/security-issues/scrolls-script-map-signature-unbound-from-first-input.md`.
-- Mithril stake-based threshold multisignatures: `https://eprint.iacr.org/2021/916`.
+- Mithril stake-based threshold multisignatures (`https://eprint.iacr.org/2021/916`), `release-mainnet` genesis files (`genesis.vkey` and `genesis-dual.vkey` in `IntersectMBO/mithril`), and Mithril issue `https://github.com/IntersectMBO/mithril/issues/3388`.
 
 ## Implementation units
 
@@ -258,7 +259,7 @@ Out of scope:
 - **Dependencies.** Pinned teeVM runtime and U3's `V16_CARDANO_SCRIPT` template and `PRE_V16_BURN_SCRIPT_HASH`.
 - **Files.** `charms-spell-checker/`, `charms-scrolls-guest/` (compiled into separate chain-fixed Wasm binaries for `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK`), `charms-cardano-guest/`, `charms-eth-verifier-guest/`, `charms-metadata-guest/`, `test-vectors/`.
 - **Approach.** Port `charms-spell-checker` to WASI (with the developer signing helper and version 2 pins within 1 MiB stdout), and build the five chain guests per their normative sections (compiling `charms-scrolls-guest/` with each chain fixed at build time and no runtime chain selector). Measure all six guests on PocketIC against the 40B instruction cap (with a pre-v16 Groth16 `prev_tx`, `tx.scrolls` attestation, and Mithril verification in `charms-spell-checker`) and stop if any misses.
-- **Test scenarios.** AE1, AE2, AE5, AE6, AE8, AE9, AE10, non-canonical CBOR raw-body hashing on Cardano, shared vectors, and `libbitcoinconsensus` cross-checks.
+- **Test scenarios.** AE1, AE2, AE5, AE6, AE8, AE9, AE10, non-canonical CBOR raw-body hashing on Cardano, shared vectors, `libbitcoinconsensus` cross-checks, and a Mithril mainnet genesis test that re-derives the decoded 32 B `MITHRIL_GENESIS_VK` from the official `release-mainnet/genesis.vkey` file (never copying the literal hex into the test) and verifies the current mainnet genesis certificate against the pinned key.
 - **Verification.** Guest unit tests and PocketIC tests against the pinned teeVM runtime.
 
 ### U2. Client library
@@ -287,7 +288,7 @@ Out of scope:
 - **Requirements.** R5, R6, R7
 - **Dependencies.** U1, U2, U3
 - **Files.** `CLAUDE.md`, `README.md`, `scrolls/BITCOIN-V16.md`.
-- **Approach.** Document the six guests, per-chain verification, frozen v0 Scrolls derivation and accepted risk, Cardano CNT model and Mithril finality (OPEN constants), `charms` targets, and this deploy sequence:
+- **Approach.** Document the six guests, per-chain verification, frozen v0 Scrolls derivation and accepted risk, Cardano CNT model and Mithril finality, `charms` targets, and this deploy sequence:
   1. Fresh install or reinstall teeVM on subnet `re2t4-...` (never upgrade a pre-nonce or pre-hedge canister in place).
   2. Provision hedge secret `S` (`provisioning_key`, `provision`, `hedge_status`).
   3. Call `attestation_key()`, verify its CBOR tag 55799 IC `Certificate` against the IC root key (`certified_data`, `module_hash`, `controllers`), and record `attestation_key`.
@@ -296,7 +297,7 @@ Out of scope:
   6. Deploy the `version = 1` stub at `CARDANO_VK` (dedicated bootstrap key) and call `public_keys` for `CARDANO_VKEY` and `CARDANO_VKEY_HASH`.
   7. Compile production `charms-cardano-guest`, deploy at `CARDANO_VK` with `version = 0xffffffff`, and confirm `module_metadata(CARDANO_VK)` reports `0xffffffff`.
   8. Compile immutable `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK` (each with its chain fixed at build time from `charms-scrolls-guest/`), `ETH_VERIFIER_VK`, and `METADATA_VK`. Deploy each with `signed: None`, record `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK`, and record `ETH_VERIFIER_PUBKEY` and `METADATA_SIGNER_V16_PUBKEY` via `public_keys(..., [0u8; 32], {Schnorr_Secp256k1})`. No Cardano protocol-version NFT or withdraw script publish is needed.
-  9. Finalize `MITHRIL_NETWORK` and `MITHRIL_GENESIS_VK`, compile production `charms-spell-checker` (`version = 2`) with the version 2 pins, and deploy at `SPELL_VK` (gzipped if over 2 MiB raw, at most 10 MiB decompressed). `SPELL_VK` and `V16_FALCON_PUBKEY` stay unchanged.
+  9. Compile production `charms-spell-checker` (`version = 2`) with the version 2 pins, and deploy at `SPELL_VK` (gzipped if over 2 MiB raw, at most 10 MiB decompressed). `SPELL_VK` and `V16_FALCON_PUBKEY` stay unchanged.
   10. Paste the finalized production keys into `charms`, `CharmsApply` (`PROGRAM_VKEY = SPELL_VK`), and `Charms.setMetadata`, then call `upgradeToAndCall` on the Ethereum proxy.
   11. Leave pre-v16 Scrolls canisters untouched.
   12. Run F6 for later `charms-spell-checker` revisions. No chain guest, Cardano validator, or Ethereum contract needs redeployment.
@@ -311,5 +312,5 @@ Implementation pull requests run `cargo test` for workspace and guests, Wasm and
 - U1 through U4 are landed.
 - AE1 through AE10 pass.
 - Versions 0 through 15 still verify in `charms-spell-checker`. Version 16 rejects the SP1 key `0x00764be8...` currently on `main`.
-- No implementation diff deploys a canister or contract, commits a secret, or guesses a mainnet key or Mithril genesis value.
+- No implementation diff deploys a canister or contract, commits a secret, or guesses an unfinalized production key.
 - The runbook is written and unrun unless executed outside these pull requests.
