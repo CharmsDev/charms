@@ -12,7 +12,7 @@ execution: code
 ## Goal capsule
 
 - **Objective.** Version 16 certifies spells with six WASI (`wasm32-wasip1`) teeVM guests: an updatable spell-checker (`SPELL_VK`), a Bitcoin Scrolls guest (`SCROLLS_BITCOIN_VK`), a Litecoin Scrolls guest (`SCROLLS_LITECOIN_VK`), a Cardano guest (`CARDANO_VK`) for one repo-hosted Aiken validator (`V16_CARDANO_SCRIPT`), an Ethereum verifier guest (`ETH_VERIFIER_VK`), and an Ethereum metadata guest (`METADATA_VK`). One client library (`charms`) calls teeVM directly as an authenticated ICP principal from Rust, a browser, Node, Bun, or a WASI CLI. Pre-v16 Groth16 proofs remain verifiable in `charms-spell-checker`, pre-v16 Cardano spends stay unchanged, and v16 transactions add no Charms or Scrolls fee outputs.
-- **Target runtime.** `teevm/teevm` main `4ce71955289d07af7a69154cc5e5dea6def15782`.
+- **Target runtime.** `teevm/teevm` main `b86b027cda6114fe59963fe49247d9cebde2b90b`.
 - **Stop conditions.** Stop if any guest exceeds teeVM's 40B instruction cap (covering pre-v16 Groth16, `public_keys` attestation, and Mithril verification in `charms-spell-checker`, plus Falcon-1024 verification in each chain guest). Do not invent teeVM APIs absent from the pinned runtime. Do not delete or upgrade canisters holding keys for pre-v16 outputs.
 - **Execution.** Design document only. Implementation lands in follow-up pull requests, and deployment follows U4.
 
@@ -24,7 +24,7 @@ Later sections refer to these values by name instead of restating them.
 
 | Name | Value or derivation | Scope |
 | --- | --- | --- |
-| teeVM runtime | `teevm/teevm` main `4ce71955289d07af7a69154cc5e5dea6def15782` | All v16 guests and `charms` |
+| teeVM runtime | `teevm/teevm` main `b86b027cda6114fe59963fe49247d9cebde2b90b` | All v16 guests and `charms` |
 | teeVM canister | `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` (`re2t4-...`) | Production |
 | `SignatureScheme::Fn_Dsa_1024_V0_4_0` | `scheme_id = "fn-dsa-1024-v0-4-0"`, `fn-dsa = "=0.4.0"`, `HASH_ID_RAW`, `fn_dsa::DOMAIN_NONE` (`b""`), 1793 B pubkey, 1280 B sig, hedged via `raw_rand` | Sole scheme on `SPELL_VK`, developer deploys, `attestation_key` |
 | `SignatureScheme::Schnorr_Secp256k1` | `scheme_id = "schnorr-secp256k1"`, 32 B x-only BIP-340 pubkey, 64 B raw sig (`k256::schnorr::SigningKey::sign_raw`), hedged via `raw_rand`, `committed` enforced | `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, `METADATA_VK` |
@@ -246,7 +246,7 @@ Out of scope:
 
 ### Sources
 
-- teeVM main `4ce71955289d07af7a69154cc5e5dea6def15782`: `README.md`, `DESIGN.md`, `IMPLEMENTATION.md`, `src/teevm/teevm.did`, `src/teevm/src/{api,lib,program,signing}.rs`, `src/teevm/src/guest/wasi.rs`.
+- teeVM main `b86b027cda6114fe59963fe49247d9cebde2b90b`: `README.md`, `DESIGN.md`, `IMPLEMENTATION.md`, `src/teevm/teevm.did`, `src/teevm/src/{api,lib,program,signing}.rs`, `src/teevm/src/guest/wasi.rs`.
 - Charms main `f7ce28fc40604cf34741ea139179cf728ed4f877`: `charms-data/src/lib.rs`, `charms-lib/src/lib.rs`, `charms-spell-checker/src/lib.rs`, `charms-client/src/{lib,tx,bitcoin_tx,litecoin_tx,cardano_tx,ethereum_tx}.rs`, `src/cli/spell.rs`, `src/script.rs`, `src/tx/{bitcoin_tx,scrolls_bitcoin,cardano_tx/mod}.rs`, `src/spell/{prove_spell_tx,validate}.rs`, `ethereum/src/{Charms,CharmsApply,CharmsAuth,libraries/CharmsMetadata,libraries/SpellCodec}.sol`, `scrolls/src/{scrolls_bitcoin,scrolls_litecoin,scrolls_cardano,scrolls_ethereum,charms_metadata}/src/lib.rs`, `docs/solutions/security-issues/scrolls-script-map-signature-unbound-from-first-input.md`.
 - Mithril stake-based threshold multisignatures (`https://eprint.iacr.org/2021/916`), `release-mainnet` genesis files (`genesis.vkey` and `genesis-dual.vkey` in `IntersectMBO/mithril`), and Mithril issue `https://github.com/IntersectMBO/mithril/issues/3388`.
 
