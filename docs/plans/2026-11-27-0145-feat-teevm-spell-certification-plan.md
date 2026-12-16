@@ -11,7 +11,7 @@ execution: code
 
 ## Goal capsule
 
-- **Objective.** Version 16 certifies spells with five WASI (`wasm32-wasip1`) teeVM guests: an updatable spell-checker (`SPELL_VK`), a shared Bitcoin and Litecoin Scrolls guest (`SCROLLS_VK`), a Cardano guest (`CARDANO_VK`) for one repo-hosted Aiken validator (`V16_CARDANO_SCRIPT`), an Ethereum verifier guest (`ETH_VERIFIER_VK`), and an Ethereum metadata guest (`METADATA_VK`). One client library (`charms`) calls teeVM directly as an authenticated ICP principal from Rust, a browser, Node, Bun, or a WASI CLI. Pre-v16 Groth16 proofs remain verifiable in `charms-spell-checker`, pre-v16 Cardano spends stay unchanged, and v16 transactions add no Charms or Scrolls fee outputs.
+- **Objective.** Version 16 certifies spells with six WASI (`wasm32-wasip1`) teeVM guests: an updatable spell-checker (`SPELL_VK`), a Bitcoin Scrolls guest (`SCROLLS_BITCOIN_VK`), a Litecoin Scrolls guest (`SCROLLS_LITECOIN_VK`), a Cardano guest (`CARDANO_VK`) for one repo-hosted Aiken validator (`V16_CARDANO_SCRIPT`), an Ethereum verifier guest (`ETH_VERIFIER_VK`), and an Ethereum metadata guest (`METADATA_VK`). One client library (`charms`) calls teeVM directly as an authenticated ICP principal from Rust, a browser, Node, Bun, or a WASI CLI. Pre-v16 Groth16 proofs remain verifiable in `charms-spell-checker`, pre-v16 Cardano spends stay unchanged, and v16 transactions add no Charms or Scrolls fee outputs.
 - **Target runtime.** `teevm/teevm` main `4ce71955289d07af7a69154cc5e5dea6def15782`.
 - **Stop conditions.** Stop if any guest exceeds teeVM's 40B instruction cap (covering pre-v16 Groth16, `public_keys` attestation, and Mithril verification in `charms-spell-checker`, plus Falcon-1024 verification in each chain guest). Do not invent teeVM APIs absent from the pinned runtime. Do not delete or upgrade canisters holding keys for pre-v16 outputs.
 - **Execution.** Design document only. Implementation lands in follow-up pull requests, and deployment follows U4.
@@ -27,16 +27,16 @@ Later sections refer to these values by name instead of restating them.
 | teeVM runtime | `teevm/teevm` main `4ce71955289d07af7a69154cc5e5dea6def15782` | All v16 guests and `charms` |
 | teeVM canister | `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` (`re2t4-...`) | Production |
 | `SignatureScheme::Fn_Dsa_1024_V0_4_0` | `scheme_id = "fn-dsa-1024-v0-4-0"`, `fn-dsa = "=0.4.0"`, `HASH_ID_RAW`, `fn_dsa::DOMAIN_NONE` (`b""`), 1793 B pubkey, 1280 B sig, hedged via `raw_rand` | Sole scheme on `SPELL_VK`, developer deploys, `attestation_key` |
-| `SignatureScheme::Schnorr_Secp256k1` | `scheme_id = "schnorr-secp256k1"`, 32 B x-only BIP-340 pubkey, 64 B raw sig (`k256::schnorr::SigningKey::sign_raw`), hedged via `raw_rand`, `committed` enforced | `SCROLLS_VK`, `ETH_VERIFIER_VK`, `METADATA_VK` |
+| `SignatureScheme::Schnorr_Secp256k1` | `scheme_id = "schnorr-secp256k1"`, 32 B x-only BIP-340 pubkey, 64 B raw sig (`k256::schnorr::SigningKey::sign_raw`), hedged via `raw_rand`, `committed` enforced | `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, `METADATA_VK` |
 | `SignatureScheme::Ed25519` | `scheme_id = "ed25519"`, 32 B pubkey, 64 B RFC 8032 sig over raw stdout, `committed` enforced | `CARDANO_VK` only (never `SPELL_VK`) |
 | `SPELL_VK` | 32 B, `BLAKE3("fn-dsa-1024-v0-4-0" \|\| developer_public_key)`. Replaces SP1 key `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9` in place. | `charms-lib/src/lib.rs`, `src/cli/spell.rs`, `charms-client`, `charms-spell-checker`, `CharmsApply.PROGRAM_VKEY` |
 | Developer deploy digest | `BLAKE3(u32be(version) \|\| BLAKE3(decompressed wasm))`, signed under `Fn_Dsa_1024_V0_4_0` (no `signing_nonce`). `version = 0xffffffff` (`u32::MAX`) freezes permanently. | `SPELL_VK`, `CARDANO_VK` |
 | `V16_FALCON_PUBKEY` | 1793 B key from `public_keys(SPELL_VK, [0u8; 32], {Fn_Dsa_1024_V0_4_0})` | Verifies v16 proofs |
 | `attestation_key` | 1793 B key from `attestation_key()`, bound by CBOR tag 55799 IC `Certificate` over `/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" \|\| public_key)` | Verifies `public_keys` attestations (`DomainContext(b"teevm/v0/public-keys")`) |
 | teeVM KDF and HPKE | `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' \|\| signing_nonce \|\| scheme_id)` (exact 32 B `signing_nonce`). Sealing uses `MLKEM1024-P384` (1665 B key from `prepare`). | `PublicKeyRequest`, `RunRequest` |
-| teeVM caps | Gzipped Wasm up to 10 MiB decompressed (2 MiB ingress), 40B instructions (`exec_guest`), 64 MiB guest memory, 1 MiB stdout | All five guests |
-| `SCROLLS_VK` and `signing_nonce` | Immutable `BLAKE3(decompressed wasm)`. Frozen v0 `signing_nonce = SHA-256(prev_txid \|\| prev_vout \|\| vout)` (40 B preimage, no chain tag). | Bitcoin and Litecoin Scrolls |
-| Taproot constants | `NUMS_H = 0x50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`, sole leaf `<P> OP_CHECKSIG` (`0x20 \|\| P[0..32] \|\| 0xac`, 34 B, `LeafVersion::TapScript` `0xc0`, no recovery leaf), `TapSighashType::Default` (`0x00`), 135 WU witness (`[sig (64 B), tapscript (34 B), control_block (33 B)]`) | `charms-spell-checker`, `SCROLLS_VK`, `charms` |
+| teeVM caps | Gzipped Wasm up to 10 MiB decompressed (2 MiB ingress), 40B instructions (`exec_guest`), 64 MiB guest memory, 1 MiB stdout | All six guests |
+| `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, and `signing_nonce` | Two immutable programs (`BLAKE3(decompressed wasm)`, chain fixed at build time, separate `Schnorr_Secp256k1` keys). Frozen v0 `signing_nonce = SHA-256(prev_txid \|\| prev_vout \|\| vout)` (40 B preimage, no chain tag). | Bitcoin and Litecoin Scrolls |
+| Taproot constants | `NUMS_H = 0x50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`, sole leaf `<P> OP_CHECKSIG` (`0x20 \|\| P[0..32] \|\| 0xac`, 34 B, `LeafVersion::TapScript` `0xc0`, no recovery leaf), `TapSighashType::Default` (`0x00`), 135 WU witness (`[sig (64 B), tapscript (34 B), control_block (33 B)]`) | `charms-spell-checker`, `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `charms` |
 | Cardano constants | `CARDANO_VK` (frozen at `0xffffffff`), 32 B `CARDANO_VKEY`, 28 B `CARDANO_VKEY_HASH = Blake2b-224(CARDANO_VKEY)`, Plutus V3 `V16_CARDANO_SCRIPT` (`cardano/`), always-fail `PRE_V16_BURN_SCRIPT_HASH`, untouched pre-v16 `CHARMS_APP_PROXY_SCRIPT` (`590244...`), `V15_NFT_TX_HASH:0`, `SCROLLS_WITHDRAW_SCRIPT_HASH` | `CARDANO_VK`, `charms-spell-checker`, `charms` |
 | Mithril finality | `MITHRIL_NETWORK` (**OPEN, TBD**), `MITHRIL_GENESIS_VK` (**OPEN, TBD**), depth at least 180 Cardano blocks (about 1 hour) | `charms-spell-checker` |
 | Ethereum constants | `Charms` proxy `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`, `CharmsApply.PROGRAM_VKEY = SPELL_VK`, `MAX_PUBLIC_VALUES = 96 KiB`, `falconProof.length == 1280`, `ETH_VERIFIER_VK` (`ETH_VERIFIER_PUBKEY`, `ETH_VERIFIER_DOMAIN`), `METADATA_VK` (`METADATA_SIGNER_V16_PUBKEY`, `METADATA_V16_DOMAIN`), legacy 65 B ECDSA `metadataSigner` | Ethereum guests and contracts |
@@ -54,7 +54,7 @@ teeVM deploys immutable and developer-signed updatable modules via `deploy(Deplo
   Updates keep `SS'`, HPKE keys, `vk`, and runtime keys unchanged. An updatable VK rejects `signed: None`. Deploying `version = 0xffffffff` permanently freezes the module. `module_metadata(ModuleMetadataRequest { vk })` returns `Updatable { version, signature_scheme, public_key, signature }` or `Immutable` as an uncertified query.
 - **Spell-checker (`SPELL_VK`).** Uses `developer_public_key` and permits only `Fn_Dsa_1024_V0_4_0` for both revisions and runtime proofs. Every teeVM call and committed stdout use `SPELL_VK`. Production `charms-spell-checker` deploys at `version = 2` with the version 2 pins. Because `SPELL_VK` and `V16_FALCON_PUBKEY` stay constant, spell-checker updates require no chain-guest redeploy, UTXO migration, Cardano validator change, or Ethereum upgrade.
 - **Cardano guest (`CARDANO_VK`).** Pinning `CARDANO_VKEY_HASH` inside an immutable `BLAKE3(wasm)` binary creates a hash cycle. `CARDANO_VK` runs the same stub-then-real bootstrap with a dedicated `Fn_Dsa_1024_V0_4_0` bootstrap key, reads `CARDANO_VKEY` and `CARDANO_VKEY_HASH` after `version = 1`, and deploys production Wasm at `version = 0xffffffff`. teeVM permanently rejects later updates, and `module_metadata(CARDANO_VK)` confirms the frozen version and signed hash.
-- **Immutable guests (`signed: None`).** `SCROLLS_VK`, `ETH_VERIFIER_VK`, and `METADATA_VK` deploy with `signed: None` and `vk = BLAKE3(decompressed wasm)`. An immutable VK rejects `signed: Some(...)`, and anyone can verify its Wasm via BLAKE3.
+- **Immutable guests (`signed: None`).** `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, and `METADATA_VK` deploy with `signed: None` and `vk = BLAKE3(decompressed wasm)`. An immutable VK rejects `signed: Some(...)`, and anyone can verify its Wasm via BLAKE3.
 
 ### Spell-checker guest (`SPELL_VK`)
 
@@ -62,7 +62,7 @@ Protocol version stays 16. Version 16 replaces the SP1 key on `main` (`charms-li
 
 - **Version 2 pins (single normative list).** Production `charms-spell-checker` (`version >= 2`) compiles these constants into Wasm and never trusts a key or VK from stdin:
   - `SPELL_VK` and `V16_FALCON_PUBKEY`
-  - `SCROLLS_VK` and `NUMS_H`
+  - `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, and `NUMS_H`
   - `CARDANO_VKEY_HASH`, unparameterized `V16_CARDANO_SCRIPT` template, and `PRE_V16_BURN_SCRIPT_HASH`
   - `MITHRIL_NETWORK` (**OPEN, TBD**) and `MITHRIL_GENESIS_VK` (**OPEN, TBD**)
   - Bitcoin and Litecoin SPV checkpoints
@@ -72,7 +72,7 @@ Protocol version stays 16. Version 16 replaces the SP1 key on `main` (`charms-li
 
 ### Scrolls guest (Bitcoin)
 
-`SCROLLS_VK` handles v16 Bitcoin Scrolls outputs via Taproot script-path spending (BIP-341 and BIP-342) with untweaked BIP-340 keys. Litecoin shares this guest via `chain` (`Bitcoin` or `Litecoin`), with chain-specific deltas in Bitcoin and Litecoin differences. All Rust Taproot, sighash, and BIP-340 code uses `rust-bitcoin` (`bitcoin::taproot`, `bitcoin::sighash`, `TaprootBuilder`, `ScriptBuf::new_p2tr`) and `secp256k1` (`secp256k1::XOnlyPublicKey`, `schnorr::Signature`), with no hand-rolled crypto.
+`SCROLLS_BITCOIN_VK` handles v16 Bitcoin Scrolls outputs via Taproot script-path spending (BIP-341 and BIP-342) with untweaked BIP-340 keys. Bitcoin and Litecoin share one source crate (`charms-scrolls-guest/`) and the same spell rules and format, compiled into two immutable programs (`SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK`) with each program's chain fixed at build time and separate `Schnorr_Secp256k1` keys. See Bitcoin and Litecoin differences for Litecoin deltas. All Rust Taproot, sighash, and BIP-340 code uses `rust-bitcoin` (`bitcoin::taproot`, `bitcoin::sighash`, `TaprootBuilder`, `ScriptBuf::new_p2tr`) and `secp256k1` (`secp256k1::XOnlyPublicKey`, `schnorr::Signature`), with no hand-rolled crypto.
 
 - **Frozen v0 key derivation.** Key derivation is frozen forever for v16 outputs. Its 40 B `signing_nonce` preimage (`prev_txid[0..32] || prev_vout_le[0..4] || vout_le[0..4]`, no chain tag) contains:
   - `prev_txid`: 32 B internal wire bytes from `creating_tx.input[0].previous_output.txid.to_byte_array()` (`charms_data::TxId.0`).
@@ -80,28 +80,28 @@ Protocol version stays 16. Version 16 replaces the SP1 key on `main` (`charms-li
   - `vout`: 4 B little-endian Scrolls output index (`out_index.to_le_bytes()`).
   - **Coinbase ban.** `creating_tx.input[0]` must not be the null outpoint (`prev_txid == [0u8; 32] && prev_vout == 0xffffffff`), matching `ensure_no_coinbase_scroll_outputs`.
   - **Test vector.** Display `prev_txid` `0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20` (wire `201f...0201`), `prev_vout = 1`, and `vout = 2` give preimage `201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a0908070605040302010100000002000000` and `signing_nonce` `466f47be73d2a242a9fe0a79612941e3c0e627f0f12de6188447e0287fbfe61a`.
-- **Taproot tree and accepted risk.** The 34 B P2TR script uses internal key `NUMS_H` and sole leaf `<P> OP_CHECKSIG` with no recovery leaf, where `P` is `keys[&Schnorr_Secp256k1]` from `teevm.public_keys(SCROLLS_VK, signing_nonce, {Schnorr_Secp256k1})`. Untweaked Tapscript requires no teeVM tap-tweaking API. **Accepted risk.** If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently.
-- **Creation-time enforcement in `charms-spell-checker`.** Matching `check_scroll_outputs_are_listed` (`charms-client/src/lib.rs`), `charms-spell-checker` rejects any `SCROLL`-tagged output omitted from `spell.tx.scrolls` and any index not less than `spell.tx.outs.len()`. For non-empty `spell.tx.scrolls`, `SpellProverInput` supplies `PublicKeyResponse` (`{ keys, attestation }`) per `vout`. The guest rejects a coinbase `spell.tx.ins[0]`, recomputes `signing_nonce`, verifies `attestation` under `attestation_key` over `(SCROLLS_VK, signing_nonce, canister_id, keys)`, rebuilds the 34 B P2TR script, and requires `spell.tx.coins[vout].dest` to match. Any missing or invalid attestation, wrong `vk`, `canister_id`, or `signing_nonce`, unlisted `SCROLL`-tagged output, coinbase creator, or destination mismatch rejects the spell with no proof.
-- **Spending stdin (`ScrollsSpendInput`, CBOR).**
-  1. `chain: Chain` (`Bitcoin` or `Litecoin`).
-  2. `spending_tx: Vec<u8>` (raw consensus-serialized spending transaction).
-  3. `input_index: u32` (Scrolls input index in `spending_tx.input`).
-  4. `creating_tx: Vec<u8>` (raw consensus-serialized transaction producing `spending_tx.input[input_index].previous_output`).
-  5. `prevouts: Vec<(u64, Vec<u8>)>` (`(value_sats, script_pubkey)` for every input, `prevouts.len() == spending_tx.input.len()`, BIP-341 `Prevouts::All`).
-  6. `scrolls_pubkey: [u8; 32]` (x-only leaf key `P`).
-- **Guest verification and stdout.** `SCROLLS_VK` pins `SPELL_VK`, `V16_FALCON_PUBKEY`, `NUMS_H`, and `mock = false`:
+- **Taproot tree and accepted risk.** The 34 B P2TR script uses internal key `NUMS_H` and sole leaf `<P> OP_CHECKSIG` with no recovery leaf, where `P` is `keys[&Schnorr_Secp256k1]` from `teevm.public_keys(SCROLLS_BITCOIN_VK, signing_nonce, {Schnorr_Secp256k1})`. Untweaked Tapscript requires no teeVM tap-tweaking API. **Accepted risk.** If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently.
+- **Creation-time enforcement in `charms-spell-checker`.** Matching `check_scroll_outputs_are_listed` (`charms-client/src/lib.rs`), `charms-spell-checker` rejects any `SCROLL`-tagged output omitted from `spell.tx.scrolls` and any index not less than `spell.tx.outs.len()`. For non-empty `spell.tx.scrolls`, `SpellProverInput` supplies `PublicKeyResponse` (`{ keys, attestation }`) per `vout`. The guest selects the pinned Scrolls VK for the spell's chain (`SCROLLS_BITCOIN_VK` for Bitcoin, `SCROLLS_LITECOIN_VK` for Litecoin), rejects a coinbase `spell.tx.ins[0]`, recomputes `signing_nonce`, verifies `attestation` under `attestation_key` over `(scrolls_vk, signing_nonce, canister_id, keys)`, rebuilds the 34 B P2TR script, and requires `spell.tx.coins[vout].dest` to match. Any missing or invalid attestation, wrong `vk` (including an attestation from the other chain's Scrolls program), wrong `canister_id` or `signing_nonce`, unlisted `SCROLL`-tagged output, coinbase creator, or destination mismatch rejects the spell with no proof.
+- **Spending stdin (`ScrollsSpendInput`, CBOR, no runtime chain selector).**
+  1. `spending_tx: Vec<u8>` (raw consensus-serialized spending transaction).
+  2. `input_index: u32` (Scrolls input index in `spending_tx.input`).
+  3. `creating_tx: Vec<u8>` (raw consensus-serialized transaction producing `spending_tx.input[input_index].previous_output`).
+  4. `prevouts: Vec<(u64, Vec<u8>)>` (`(value_sats, script_pubkey)` for every input, `prevouts.len() == spending_tx.input.len()`, BIP-341 `Prevouts::All`).
+  5. `scrolls_pubkey: [u8; 32]` (x-only leaf key `P`).
+- **Guest verification and stdout.** `SCROLLS_BITCOIN_VK` pins `SPELL_VK`, `V16_FALCON_PUBKEY`, `NUMS_H`, `mock = false`, and its build-time chain (Bitcoin):
   1. Deserialize both transactions. Verify `input_index < spending_tx.input.len()`, `prevouts.len() == spending_tx.input.len()`, non-coinbase `creating_tx.input[0]`, `creating_tx.compute_txid() == spending_tx.input[input_index].previous_output.txid`, and `prevouts[input_index] == creating_tx.output[vout]`.
   2. Parse `scrolls_pubkey`, rebuild the P2TR script, and verify `prevouts[input_index].script_pubkey` matches.
   3. Extract `(spell, proof)` from the unique `OP_RETURN "spell" <cbor>` output. Reject `spell.mock == true` and require `spell.version == 16`, `spell.tx.ins.is_none()`, and `spell.tx.outs.len() <= spending_tx.output.len()`.
   4. Fill `spell.tx.ins` from `spending_tx.input` and `spell.tx.coins` from `spending_tx.output[..spell.tx.outs.len()]`.
   5. Rebuild deterministic CBOR `(SPELL_VK, spell)` and verify `proof` under `V16_FALCON_PUBKEY`.
   6. Hardcode `TapSighashType::Default` (never read sighash type from stdin), compute the 32 B Tapscript sighash via `SighashCache::taproot_script_spend_signature_hash` over `Prevouts::All(&prevouts)` and `TapLeafHash` of `<P> OP_CHECKSIG`, and write those 32 raw bytes to stdout.
-- **Client spend call.** Compute `signing_nonce` and `expected_sighash`, seal `ScrollsSpendInput` via `prepare`, call `run(SCROLLS_VK, ..., {Schnorr_Secp256k1}, signing_nonce, Some(expected_sighash))`, and read the 64 B raw BIP-340 signature (no DER, no sighash byte). Build the 33 B `ControlBlock`, attach `[sig, tapscript, control_block]` to `spending_tx.input[input_index].witness`, repeat for each of the `k` Scrolls inputs, sign user inputs locally, and broadcast directly.
+- **Client spend call.** Compute `signing_nonce` and `expected_sighash`, seal `ScrollsSpendInput` via `prepare`, call `run(SCROLLS_BITCOIN_VK, ..., {Schnorr_Secp256k1}, signing_nonce, Some(expected_sighash))`, and read the 64 B raw BIP-340 signature (no DER, no sighash byte). Build the 33 B `ControlBlock`, attach `[sig, tapscript, control_block]` to `spending_tx.input[input_index].witness`, repeat for each of the `k` Scrolls inputs, sign user inputs locally, and broadcast directly.
 
 ### Bitcoin and Litecoin differences
 
-Litecoin shares the `OP_RETURN` container, builder, extractor (delegating extraction to the Bitcoin path), and `SCROLLS_VK` with Bitcoin. Fee estimation on both chains accounts for 135 WU witness per Scrolls input and the 1280 B `OP_RETURN` proof. Four chain-specific parts stay separate:
+Litecoin shares the `OP_RETURN` container, builder, extractor (delegating extraction to the Bitcoin path), and `charms-scrolls-guest/` source crate with Bitcoin, keeping identical spell rules and format. Fee estimation on both chains accounts for 135 WU witness per Scrolls input and the 1280 B `OP_RETURN` proof. Five chain-specific parts stay separate:
 
+- **Deployed Scrolls program and key.** Immutable `SCROLLS_BITCOIN_VK` on Bitcoin versus immutable `SCROLLS_LITECOIN_VK` on Litecoin (`signed: None`), each compiled with its chain fixed at build time and deriving its own `Schnorr_Secp256k1` keys.
 - **Address codec.** Bech32m and Bech32 HRPs (`bc` and `tb` versus `ltc`, `tltc`, and `rltc`) and Base58 version bytes.
 - **Dust threshold.** `DUST_LIMIT` (300 sats) on Bitcoin versus `litecoin_dust` on Litecoin.
 - **Finality PoW hash.** SHA256d on Bitcoin versus scrypt (`scrypt_chain_is_final`) on Litecoin over the same 80 B header and Merkle proof shape from each chain's pinned SPV checkpoint.
@@ -151,7 +151,7 @@ One crate, `charms`, targets Rust, a Wasm module or component (browser, Node, Bu
 
 | Component | Role | Details |
 | --- | --- | --- |
-| teeVM (`tacke-5iaaa-aaaay-aae4q-cai`) | v16 runtime | Subnet `re2t4-...`. Hosts `SPELL_VK`, `CARDANO_VK`, `SCROLLS_VK`, `ETH_VERIFIER_VK`, `METADATA_VK`. |
+| teeVM (`tacke-5iaaa-aaaay-aae4q-cai`) | v16 runtime | Subnet `re2t4-...`. Hosts `SPELL_VK`, `CARDANO_VK`, `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, `METADATA_VK`. |
 | `V16_CARDANO_SCRIPT` and `CHARMS_APP_PROXY_SCRIPT` | Cardano on-chain | Repo validator (`cardano/`) for v16. Untouched `CHARMS_APP_PROXY_SCRIPT` for pre-v16. |
 | `CharmsApply` and `Charms` proxy | Ethereum on-chain | BIP-340 spell and metadata verification plus legacy ECDSA `metadataSigner` (Ethereum model). |
 | `scrolls_ethereum` | Ethereum finality | Beacon light client via ICP HTTP outcalls (v16 and pre-v16). |
@@ -161,8 +161,8 @@ One crate, `charms`, targets Rust, a Wasm module or component (browser, Node, Bu
 
 | Chain | Wire location | Normative gate | Bad v16 signature |
 | --- | --- | --- | --- |
-| **Bitcoin** | `OP_RETURN`: push `spell`, push CBOR `(NormalizedSpell, Proof)`. `ins` and `coins` omitted. | `charms-spell-checker` and `SCROLLS_VK` (Scrolls guest). Non-Scrolls verify Falcon-1024 in `charms` and next guest. | Empty virtual spell. |
-| **Litecoin** | Same `OP_RETURN` layout (delegates extraction to Bitcoin). | Same as Bitcoin (Bitcoin and Litecoin differences). | Empty virtual spell. |
+| **Bitcoin** | `OP_RETURN`: push `spell`, push CBOR `(NormalizedSpell, Proof)`. `ins` and `coins` omitted. | `charms-spell-checker` and `SCROLLS_BITCOIN_VK` (Scrolls guest). Non-Scrolls verify Falcon-1024 in `charms` and next guest. | Empty virtual spell. |
+| **Litecoin** | Same `OP_RETURN` layout (delegates extraction to Bitcoin). | `charms-spell-checker` and `SCROLLS_LITECOIN_VK` (Bitcoin and Litecoin differences). Non-Scrolls verify Falcon-1024 in `charms` and next guest. | Empty virtual spell. |
 | **Cardano** | Plain transfers: none. Scripted transactions: CBOR `(spell, falcon_proof, input_permutation)` in one unambiguous bytes datum among the last two outputs, `CARDANO_VKEY_HASH` in `required_signers`, `Vkeywitness`. | `V16_CARDANO_SCRIPT`, `CARDANO_VK`, Cardano L1 Ed25519, Mithril finality (Cardano model). | Virtual spell from output CNTs. |
 | **Ethereum** | `CHET`, CBOR spell (with inputs), and `(schnorr_sig_64B \|\| falcon_proof_1280B)` or dedicated `falcon_proof` field alongside `schnorr_sig`. Empty proof for native and placeholder spells. | `ETH_VERIFIER_VK`, `CharmsApply`, `METADATA_VK`, `Charms.setMetadata` (Ethereum model). | Extract error. |
 
@@ -182,14 +182,14 @@ Confirmed interfaces on the pinned teeVM runtime (caps and schemes are in Pinned
 - `attestation_key()` (certified query) returns `attestation_key` and CBOR tag 55799 IC `certificate`. Verifiers authenticate against the IC root key and check certified `module_hash` and `controllers` before pinning.
 - `public_keys(PublicKeyRequest { vk, signing_nonce, schemes: BTreeSet<SignatureScheme> })` returns `{ keys: BTreeMap<SignatureScheme, ByteBuf>, attestation: ByteBuf }`. The `attestation` signs `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...` in ascending UTF-8 `scheme_id` order.
 - `signing_nonce: blob` (exact 32 B) applies to `PublicKeyRequest` and `RunRequest`. `RunResponse { committed, signatures: BTreeMap<SignatureScheme, ByteBuf> }`. Anonymous callers are refused.
-- **40B instruction budget risk.** `exec_guest` must fit within 40B instructions, covering pre-v16 Groth16, `public_keys` attestation, and Mithril verification in `charms-spell-checker` plus Falcon-1024 verification in each chain guest. U1 measures all five guests on PocketIC and stops if any misses. No new teeVM API is required beyond the pinned runtime.
+- **40B instruction budget risk.** `exec_guest` must fit within 40B instructions, covering pre-v16 Groth16, `public_keys` attestation, and Mithril verification in `charms-spell-checker` plus Falcon-1024 verification in each chain guest. U1 measures all six guests on PocketIC and stops if any misses. No new teeVM API is required beyond the pinned runtime.
 
 ### Requirements
 
-- **R1.** Deploy the five WASI teeVM guests per Module lifecycles.
+- **R1.** Deploy the six WASI teeVM guests per Module lifecycles.
 - **R2.** Production `charms-spell-checker` (`version >= 2`) compiles the version 2 pins and enforces Spell-checker guest (`SPELL_VK`).
 - **R3.** Version 16 verifies Falcon-1024 proofs over deterministic CBOR `(SPELL_VK, spell)` under `V16_FALCON_PUBKEY`. Versions 0 through 15 verify in `charms-spell-checker` under frozen Groth16 keys. Shared deterministic-CBOR and `publicValues` vectors pass across Rust, Wasm, all guests, and Solidity.
-- **R4.** `SCROLLS_VK` enforces Scrolls guest (Bitcoin) using `rust-bitcoin` and `secp256k1`.
+- **R4.** `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK` deploy immutable with each chain fixed at build time and separate `Schnorr_Secp256k1` keys, enforcing Scrolls guest (Bitcoin) and Bitcoin and Litecoin differences using `rust-bitcoin` and `secp256k1`.
 - **R5.** `charms` (Rust, Wasm for browser, Node, and Bun, and WASI CLI under Wasmtime) enforces Client library, including authenticated principals, `SPELL_VK` export, the v16 metadata version and `mock = false` on production metadata paths, zero SP1 crates, and zero fee outputs.
 - **R6.** Chain enforcement matches Bitcoin and Litecoin differences, Cardano model (including Mithril beam finality and unchanged pre-v16 spends), and Ethereum model (including `abi.encode` digests, audited BIP-340 with differential tests, and v16 metadata ordering via `version > rec.version` alone).
 - **R7.** Version-16 paths emit no fee outputs and never call pre-v16 Scrolls canisters.
@@ -197,8 +197,8 @@ Confirmed interfaces on the pinned teeVM runtime (caps and schemes are in Pinned
 ### Key flows
 
 - **F1. Prove spell.** Authenticated principal calls `prepare(SPELL_VK, nonce)` and `run` with sealed `SpellProverInput` (carrying `PublicKeyResponse` entries for `tx.scrolls` and Mithril proofs for Cardano beams), `{Fn_Dsa_1024_V0_4_0}`, `[0; 32]`, and `committed: None` to get the proof with no fee output.
-- **F2. Create Scrolls output.** For each non-coinbase `vout` in `spell.tx.scrolls`, compute `signing_nonce`, call `public_keys(SCROLLS_VK, signing_nonce, {Schnorr_Secp256k1})`, write the P2TR script to `spell.tx.coins[vout].dest`, and pass `{ keys, attestation }` to F1.
-- **F3. Spend Scrolls output.** For each Scrolls `input_index`, compute `signing_nonce` and `expected_sighash`, seal `ScrollsSpendInput` via `prepare`, call `run(SCROLLS_VK, ..., {Schnorr_Secp256k1}, signing_nonce, Some(expected_sighash))`, attach `[sig, tapscript, control_block]`, sign user inputs, and broadcast directly.
+- **F2. Create Scrolls output.** For each non-coinbase `vout` in `spell.tx.scrolls`, select the chain's Scrolls VK (`SCROLLS_BITCOIN_VK` or `SCROLLS_LITECOIN_VK`), compute `signing_nonce`, call `public_keys(scrolls_vk, signing_nonce, {Schnorr_Secp256k1})`, write the P2TR script to `spell.tx.coins[vout].dest`, and pass `{ keys, attestation }` to F1.
+- **F3. Spend Scrolls output.** For each Scrolls `input_index`, select the chain's Scrolls VK (`SCROLLS_BITCOIN_VK` or `SCROLLS_LITECOIN_VK`), compute `signing_nonce` and `expected_sighash`, seal `ScrollsSpendInput` via `prepare`, call `run(scrolls_vk, ..., {Schnorr_Secp256k1}, signing_nonce, Some(expected_sighash))`, attach `[sig, tapscript, control_block]`, sign user inputs, and broadcast directly.
 - **F4. Co-sign Cardano or Ethereum.**
   - **Cardano.** Plain CNT transfers skip scripts, spells, datums, and teeVM. Scripted transactions attach `V16_CARDANO_SCRIPT`, list `CARDANO_VKEY_HASH` in `required_signers`, place CBOR `(spell, falcon_proof, input_permutation)` in one unambiguous bytes datum among the last two outputs, hash original raw body bytes, call `run(CARDANO_VK, ..., {Ed25519}, [0; 32], Some(tx_body_hash))` on raw transaction CBOR plus deduplicated raw `prev_txs`, attach `Vkeywitness` plus user witnesses, and submit.
   - **Ethereum.** Call `run(ETH_VERIFIER_VK, ..., {Schnorr_Secp256k1}, [0; 32], Some(digest))` for `schnorr_sig`, then submit `(schnorr_sig_64B || falcon_proof_1280B)` or dedicated `falcon_proof` alongside `schnorr_sig` to `CharmsApply`.
@@ -211,7 +211,7 @@ Confirmed interfaces on the pinned teeVM runtime (caps and schemes are in Pinned
 - **AE2.** `charms-spell-checker` accepts a v15 `prev_tx` under `V15_SPELL_VK` without checking `V16_FALCON_PUBKEY`. The Wasm build of `charms` links no SP1 crate.
 - **AE3.** An Ethereum native spell with an empty proof passes with no signature check.
 - **AE4.** A bad v16 Bitcoin Falcon-1024 signature becomes an empty virtual spell. Ethereum returns an extract error.
-- **AE5.** Bitcoin and Litecoin Scrolls outputs satisfy Scrolls guest (Bitcoin) with no pre-v16 canister call and no fee output. Sibling inputs (`P:0` and `P:1`) at the same `vout` yield distinct `signing_nonce` values and P2TR addresses. Creation rejects unlisted `SCROLL`-tagged outputs, non-Scrolls destinations, missing or forged attestations, wrong VK or nonce, or coinbase first inputs. Spending produces a witness accepted by `libbitcoinconsensus` on both chains and rejects bad proofs, `mock = true`, coinbase creators, wrong internal keys, or mismatched `scrolls_pubkey`, `prevouts`, or `committed` sighash.
+- **AE5.** Bitcoin Scrolls outputs use `SCROLLS_BITCOIN_VK` and Litecoin Scrolls outputs use `SCROLLS_LITECOIN_VK`, satisfying Scrolls guest (Bitcoin) and Bitcoin and Litecoin differences with no pre-v16 canister call and no fee output. Sibling inputs (`P:0` and `P:1`) at the same `vout` yield distinct `signing_nonce` values and P2TR addresses. Creation rejects unlisted `SCROLL`-tagged outputs, non-Scrolls destinations, missing or forged attestations, wrong VK or nonce, or coinbase first inputs. Spending produces a witness accepted by `libbitcoinconsensus` on both chains and rejects bad proofs, `mock = true`, coinbase creators, wrong internal keys, or mismatched `scrolls_pubkey`, `prevouts`, or `committed` sighash. Bitcoin rejects any Scrolls attestation or spend signature from `SCROLLS_LITECOIN_VK`, and Litecoin rejects any Scrolls attestation or spend signature from `SCROLLS_BITCOIN_VK`.
 - **AE6.** Cardano v16 satisfies Cardano model:
   - Plain CNT transfers pass with no script, spell, datum, or teeVM call. As a `prev_tx`, `CARDANO_VK` and `charms-spell-checker` ignore any datum and build a virtual spell from output CNTs, including plain-transferred CNTs spent from a Scrolls address with no non-token state.
   - Scripted transactions carry one unambiguous bytes datum among the last two outputs, `CARDANO_VKEY_HASH` in `required_signers`, and `CARDANO_VK`'s Ed25519 witness over `Blake2b-256(original_tx_body_bytes)` (including non-canonical CBOR), passing `V16_CARDANO_SCRIPT` (`mint` and `spend`), Cardano L1, and `charms`. Pre-v16 migration retires old CNTs (`PRE_V16_BURN_SCRIPT_HASH` lock or burn in `tx.body.mint`) in the same transaction that mints matching v16 CNTs.
@@ -220,12 +220,12 @@ Confirmed interfaces on the pinned teeVM runtime (caps and schemes are in Pinned
 - **AE7.** Pre-v16 Cardano spends stay unchanged. `CHARMS_APP_PROXY_SCRIPT` bytes are untouched, and spends referencing `V15_NFT_TX_HASH:0` and `SCROLLS_WITHDRAW_SCRIPT_HASH` still call `scrolls_cardano.sign` with the permutation in the withdraw-0 redeemer.
 - **AE8.** `Charms.setMetadata` accepts `METADATA_VK`'s BIP-340 signature over the `abi.encode` digest with `uint64` `version = (1 << 63) + proven_block_height` and keeps legacy ECDSA `metadataSigner`, rejecting zero `ecrecover` on both paths. Under `version > rec.version` alone (no second comparison or stored domain tag), a legacy publication then a v16 update is accepted, a lower height is rejected, and a later legacy timestamp is rejected. `METADATA_VK` and `charms` pin `mock = false` (negative test in both). `METADATA_VK` starts SPV from a pinned Bitcoin checkpoint, rejects unanchored or non-final Bitcoin transactions, never reads header timestamps for `version`, and rejects cross-chain or cross-contract replay.
 - **AE9.** `CharmsApply` checks `falconProof.length == 1280`, `MAX_PUBLIC_VALUES = 96 KiB`, the `abi.encode` digest, and the BIP-340 signature against `ETH_VERIFIER_PUBKEY` (rejecting zero `ecrecover`). Flipped Schnorr or Falcon bytes, mismatched `publicValues`, or cross-chain or cross-contract replay fail. Differential tests match Solidity BIP-340 against Rust `secp256k1` on every official valid and invalid vector. A later spell recursively verifies the carried proof in `charms-spell-checker`.
-- **AE10.** Bootstrapping `SPELL_VK` at `version = 1` and updating to `version = 2` and `version = 3` preserves `V16_FALCON_PUBKEY`, so v2 and v3 proofs verify under the same `SPELL_VK`, `V16_FALCON_PUBKEY`, and chain guests. Stale versions (`<= current`), wrong scheme or key, invalid signatures, `signed: None` on `SPELL_VK`, and any update after `0xffffffff` (including frozen `CARDANO_VK`) fail. Immutable VKs (`SCROLLS_VK`, `ETH_VERIFIER_VK`, `METADATA_VK`) reject `signed: Some(...)`.
+- **AE10.** Bootstrapping `SPELL_VK` at `version = 1` and updating to `version = 2` and `version = 3` preserves `V16_FALCON_PUBKEY`, so v2 and v3 proofs verify under the same `SPELL_VK`, `V16_FALCON_PUBKEY`, and chain guests. Stale versions (`<= current`), wrong scheme or key, invalid signatures, `signed: None` on `SPELL_VK`, and any update after `0xffffffff` (including frozen `CARDANO_VK`) fail. Immutable VKs (`SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, `METADATA_VK`) reject `signed: Some(...)`.
 
 ### Scope boundaries
 
 In scope:
-- Five WASI teeVM guests (`SPELL_VK`, `CARDANO_VK`, `SCROLLS_VK`, `ETH_VERIFIER_VK`, `METADATA_VK`) and the developer signing helper.
+- Six WASI teeVM guests (`SPELL_VK`, `CARDANO_VK`, `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, `METADATA_VK`) and the developer signing helper.
 - `charms` client library (Rust, Wasm, WASI CLI), shared Bitcoin and Litecoin Taproot builder and extractor, and shared deterministic-CBOR and `publicValues` vectors.
 - Repo-hosted `V16_CARDANO_SCRIPT` (`mint` and `spend`) plus `PRE_V16_BURN_SCRIPT_HASH`, and upgraded `CharmsApply` and `Charms.setMetadata`.
 
@@ -253,11 +253,11 @@ Out of scope:
 
 ### U1. teeVM guests
 
-- **Goal.** Build the five WASI guests, the developer signing helper, and shared deterministic-CBOR and `publicValues` test vectors.
+- **Goal.** Build the six WASI guests, the developer signing helper, and shared deterministic-CBOR and `publicValues` test vectors.
 - **Requirements.** R1, R2, R3, R4
 - **Dependencies.** Pinned teeVM runtime and U3's `V16_CARDANO_SCRIPT` template and `PRE_V16_BURN_SCRIPT_HASH`.
-- **Files.** `charms-spell-checker/`, `charms-scrolls-guest/`, `charms-cardano-guest/`, `charms-eth-verifier-guest/`, `charms-metadata-guest/`, `test-vectors/`.
-- **Approach.** Port `charms-spell-checker` to WASI (with the developer signing helper and version 2 pins within 1 MiB stdout), and build the four chain guests per their normative sections. Measure all five guests on PocketIC against the 40B instruction cap (with a pre-v16 Groth16 `prev_tx`, `tx.scrolls` attestation, and Mithril verification in `charms-spell-checker`) and stop if any misses.
+- **Files.** `charms-spell-checker/`, `charms-scrolls-guest/` (compiled into separate chain-fixed Wasm binaries for `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK`), `charms-cardano-guest/`, `charms-eth-verifier-guest/`, `charms-metadata-guest/`, `test-vectors/`.
+- **Approach.** Port `charms-spell-checker` to WASI (with the developer signing helper and version 2 pins within 1 MiB stdout), and build the five chain guests per their normative sections (compiling `charms-scrolls-guest/` with each chain fixed at build time and no runtime chain selector). Measure all six guests on PocketIC against the 40B instruction cap (with a pre-v16 Groth16 `prev_tx`, `tx.scrolls` attestation, and Mithril verification in `charms-spell-checker`) and stop if any misses.
 - **Test scenarios.** AE1, AE2, AE5, AE6, AE8, AE9, AE10, non-canonical CBOR raw-body hashing on Cardano, shared vectors, and `libbitcoinconsensus` cross-checks.
 - **Verification.** Guest unit tests and PocketIC tests against the pinned teeVM runtime.
 
@@ -287,7 +287,7 @@ Out of scope:
 - **Requirements.** R5, R6, R7
 - **Dependencies.** U1, U2, U3
 - **Files.** `CLAUDE.md`, `README.md`, `scrolls/BITCOIN-V16.md`.
-- **Approach.** Document the five guests, per-chain verification, frozen v0 Scrolls derivation and accepted risk, Cardano CNT model and Mithril finality (OPEN constants), `charms` targets, and this deploy sequence:
+- **Approach.** Document the six guests, per-chain verification, frozen v0 Scrolls derivation and accepted risk, Cardano CNT model and Mithril finality (OPEN constants), `charms` targets, and this deploy sequence:
   1. Fresh install or reinstall teeVM on subnet `re2t4-...` (never upgrade a pre-nonce or pre-hedge canister in place).
   2. Provision hedge secret `S` (`provisioning_key`, `provision`, `hedge_status`).
   3. Call `attestation_key()`, verify its CBOR tag 55799 IC `Certificate` against the IC root key (`certified_data`, `module_hash`, `controllers`), and record `attestation_key`.
@@ -295,7 +295,7 @@ Out of scope:
   5. Deploy the `version = 1` stub at `SPELL_VK` and call `public_keys` for `V16_FALCON_PUBKEY`.
   6. Deploy the `version = 1` stub at `CARDANO_VK` (dedicated bootstrap key) and call `public_keys` for `CARDANO_VKEY` and `CARDANO_VKEY_HASH`.
   7. Compile production `charms-cardano-guest`, deploy at `CARDANO_VK` with `version = 0xffffffff`, and confirm `module_metadata(CARDANO_VK)` reports `0xffffffff`.
-  8. Compile immutable `SCROLLS_VK`, `ETH_VERIFIER_VK`, and `METADATA_VK`, deploy with `signed: None`, and record `SCROLLS_VK`, `ETH_VERIFIER_PUBKEY`, and `METADATA_SIGNER_V16_PUBKEY` via `public_keys(..., [0u8; 32], {Schnorr_Secp256k1})`. No Cardano protocol-version NFT or withdraw script publish is needed.
+  8. Compile immutable `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK` (each with its chain fixed at build time from `charms-scrolls-guest/`), `ETH_VERIFIER_VK`, and `METADATA_VK`. Deploy each with `signed: None`, record `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK`, and record `ETH_VERIFIER_PUBKEY` and `METADATA_SIGNER_V16_PUBKEY` via `public_keys(..., [0u8; 32], {Schnorr_Secp256k1})`. No Cardano protocol-version NFT or withdraw script publish is needed.
   9. Finalize `MITHRIL_NETWORK` and `MITHRIL_GENESIS_VK`, compile production `charms-spell-checker` (`version = 2`) with the version 2 pins, and deploy at `SPELL_VK` (gzipped if over 2 MiB raw, at most 10 MiB decompressed). `SPELL_VK` and `V16_FALCON_PUBKEY` stay unchanged.
   10. Paste the finalized production keys into `charms`, `CharmsApply` (`PROGRAM_VKEY = SPELL_VK`), and `Charms.setMetadata`, then call `upgradeToAndCall` on the Ethereum proxy.
   11. Leave pre-v16 Scrolls canisters untouched.
@@ -304,7 +304,7 @@ Out of scope:
 
 ## Verification contract
 
-Implementation pull requests run `cargo test` for workspace and guests, Wasm and WASI CLI builds of `charms`, PocketIC tests against the pinned teeVM runtime, `libbitcoinconsensus` Taproot checks for `SCROLLS_VK`, Aiken tests for `V16_CARDANO_SCRIPT` and the always-fail migration script, differential BIP-340 tests (valid and invalid vectors) and shared deterministic-CBOR and `publicValues` tests across Rust and Foundry, and `forge test`. This pull request contains the design document only.
+Implementation pull requests run `cargo test` for workspace and guests, Wasm and WASI CLI builds of `charms`, PocketIC tests against the pinned teeVM runtime, `libbitcoinconsensus` Taproot checks for `SCROLLS_BITCOIN_VK` and `SCROLLS_LITECOIN_VK`, Aiken tests for `V16_CARDANO_SCRIPT` and the always-fail migration script, differential BIP-340 tests (valid and invalid vectors) and shared deterministic-CBOR and `publicValues` tests across Rust and Foundry, and `forge test`. This pull request contains the design document only.
 
 ## Definition of done
 
