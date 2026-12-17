@@ -66,10 +66,11 @@ contract TransactTest is CharmsTestBase {
     function test_zeroInputSpellThatCreatesACharmIsRefusedEvenWithAProof() public {
         Spell memory s = _spell(_apps(coin), 0, 1);
         s.outs[0] = Output(alice, _charms(_token(0, 5)));
+        bytes memory proof = _proof(s);
 
         vm.prank(alice);
         vm.expectRevert(ICharmsErrors.NotPlaceholderOrWrap.selector);
-        charms.transact(s, bytes32(uint256(1)), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(uint256(1)), proof, new bytes[](0));
     }
 
     function test_spellWithInputsMustUseAZeroSalt() public {
@@ -529,10 +530,11 @@ contract TransactTest is CharmsTestBase {
 
     function test_nativeSpellWithAProofIsRefused() public {
         Spell memory s = _bundleTransfer(_bundle());
+        bytes memory proof = _proof(s);
 
         vm.prank(alice);
         vm.expectRevert(ICharmsErrors.ProofNotRequired.selector);
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function test_spellOfAnotherVersionIsUnsupported() public {
@@ -563,10 +565,11 @@ contract TransactTest is CharmsTestBase {
         Spell memory s = _spell(_apps(coin), 1, 1);
         s.ins[0].utxo = UtxoRef(placeholder, 0);
         s.outs[0] = Output(alice, _charms(_token(0, 100)));
+        bytes memory proof = _proof(s);
 
         vm.prank(alice);
         vm.expectRevert(ICharmsErrors.ProofsUnsupported.selector);
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function test_placeholderLogCarriesItsIdItsAnchorAndTheSpell() public {
@@ -764,8 +767,9 @@ contract TransactTest is CharmsTestBase {
         s.versionedApps = _pins(v1);
         s.ins[0].utxo = UtxoRef(placeholder, 0);
         s.outs[0] = Output(owner, _charms(_token(0, amount)));
+        bytes memory proof = _proof(s);
         vm.prank(owner);
-        return charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        return charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function _pinnedSpend(bytes32 pinned, Pin memory declared)

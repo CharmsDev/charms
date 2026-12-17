@@ -140,6 +140,8 @@ interface ICharmsErrors {
     error ProofNotRequired();
     error ProofRequired();
     error ProofsUnsupported();
+    error InvalidProof();
+    error InvalidPubkey();
     error BeamingUnsupported();
     error ProvedSpellWithoutInputs();
     error MalformedBlob();
@@ -180,9 +182,11 @@ interface ICharms is ICharmsErrors {
     /// @notice Spend `spell.ins` and create `spell.outs`. Returns the new `ethTxId`.
     /// @dev Wallets and the CLI call this for any spell that is not an ERC-20 `transfer` or a
     /// vault lock or unlock. `proof` is empty when the contract can check the spell itself, and
-    /// required otherwise. `salt` is used when `ins` is empty (a placeholder). Otherwise `salt`
-    /// is 0. `signatures` has one entry per input owner other than `msg.sender`, in order of first
-    /// appearance, over EIP-712 `Spend(bytes32 txId)`. ECDSA or ERC-1271 `staticcall`.
+    /// required otherwise. A required `proof` is the 32-byte `spellVk`, the 64-byte BIP-340
+    /// signature of `ETH_VERIFIER_VK`, and the 1280-byte Falcon-1024 proof, in that order.
+    /// `salt` is used when `ins` is empty (a placeholder). Otherwise `salt` is 0. `signatures` has
+    /// one entry per input owner other than `msg.sender`, in order of first appearance, over
+    /// EIP-712 `Spend(bytes32 txId)`. ECDSA or ERC-1271 `staticcall`.
     function transact(
         ICharmsTypes.Spell calldata spell,
         bytes32 salt,

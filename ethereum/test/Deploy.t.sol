@@ -11,10 +11,10 @@ import {Charms} from "../src/Charms.sol";
 import {CharmsApply} from "../src/CharmsApply.sol";
 import {CharmsInitializer} from "../src/CharmsInitializer.sol";
 import {CharmsProxy} from "../src/CharmsProxy.sol";
-import {ICharmsLedger, ICharmsTypes} from "../src/interfaces/ICharms.sol";
-import {ISP1Verifier} from "../src/interfaces/ISP1Verifier.sol";
+import {ICharmsErrors, ICharmsLedger, ICharmsTypes} from "../src/interfaces/ICharms.sol";
 import {CharmsIds} from "../src/libraries/CharmsIds.sol";
 import {SpellCodec} from "../src/libraries/SpellCodec.sol";
+import {Bip340Signer} from "./utils/Bip340Signer.sol";
 
 contract DeployTest is Test {
     /// @dev The keyless deterministic-deployment proxy and its runtime code.
@@ -22,8 +22,6 @@ contract DeployTest is Test {
     bytes internal constant FACTORY_CODE =
         hex"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3";
 
-    bytes32 internal constant PROGRAM_VKEY =
-        0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9;
     address internal constant CALLER = 0x1111111111111111111111111111111111111111;
     address internal constant REF_OWNER = 0x2222222222222222222222222222222222222222;
     address internal constant NEXT_OWNER = 0x3333333333333333333333333333333333333333;
@@ -37,15 +35,17 @@ contract DeployTest is Test {
 
     address internal admin = makeAddr("admin");
     address internal signer = makeAddr("metadataSigner");
+    bytes32 internal ethVerifierPubkey;
     Deploy internal script;
 
     function setUp() public {
         vm.etch(FACTORY, FACTORY_CODE);
         script = new Deploy();
+        ethVerifierPubkey = Bip340Signer.pubkey(uint256(keccak256("eth verifier key")));
     }
 
     function test_installsSpellVersion16AtItsCreate2Address() public {
-        Charms charms = script.run(FACTORY, admin, signer);
+        Charms charms = _run(admin);
 
         address initializer = vm.computeCreate2Address(
             script.INITIALIZER_SALT(), keccak256(type(CharmsInitializer).creationCode), FACTORY
@@ -62,16 +62,8 @@ contract DeployTest is Test {
         );
         assertEq(charms.admin(), admin);
         assertEq(charms.SPELL_VERSION(), 16);
-        assertEq(charms.APPLY().PROGRAM_VKEY(), PROGRAM_VKEY);
-
-        address verifier = address(charms.APPLY().VERIFIER());
-        assertEq(
-            verifier,
-            vm.computeCreate2Address(
-                script.VERIFIER_SALT(), keccak256(vm.getCode(script.VERIFIER_ARTIFACT())), FACTORY
-            )
-        );
-        assertGt(verifier.code.length, 0);
+        assertEq(charms.APPLY().ETH_VERIFIER_PUBKEY(), ethVerifierPubkey);
+        assertEq(address(charms.APPLY()), _applierAddress());
 
         address forwarder = vm.computeCreateAddress(address(charms), 1);
         assertGt(forwarder.code.length, 0);
@@ -83,24 +75,18 @@ contract DeployTest is Test {
             ICharmsTypes.App(uint32(0x74), keccak256("app"), keccak256("vk"));
         assertEq(charms.tokenAddress(app).code.length, 0);
 
-        script.check(charms, admin, signer);
-    }
-
-    function test_groth16HashMatchesTheVector() public view {
-        string memory json = vm.readFile("test/vectors/spells.json");
-        assertEq(script.GROTH16_VK_HASH(), vm.parseJsonBytes32(json, "$.sp1.groth16VkHash"));
+        script.check(charms, admin, signer, ethVerifierPubkey);
     }
 
     function test_rerunKeepsTheSameDeployment() public {
-        Charms first = script.run(FACTORY, admin, signer);
-        Charms second = script.run(FACTORY, admin, signer);
+        Charms first = _run(admin);
+        Charms second = _run(admin);
         assertEq(address(second), address(first));
         assertEq(address(second.APPLY()), address(first.APPLY()));
-        assertEq(address(second.APPLY().VERIFIER()), address(first.APPLY().VERIFIER()));
     }
 
     function test_rerunLeavesATokenUpgradeInPlace() public {
-        Charms charms = script.run(FACTORY, admin, signer);
+        Charms charms = _run(admin);
         ICharmsTypes.App memory coin =
             ICharmsTypes.App(uint32(0x74), keccak256("coin"), keccak256("coin/vk"));
         address clone = charms.ensureToken(coin);
@@ -110,7 +96,7 @@ contract DeployTest is Test {
         charms.upgradeToAndCall(address(next), "");
         assertEq(CharmTokenNext(clone).revision(), 2);
 
-        Charms again = script.run(FACTORY, admin, signer);
+        Charms again = _run(admin);
 
         assertEq(address(again), address(charms));
         assertEq(_implementation(again), address(next));
@@ -119,26 +105,43 @@ contract DeployTest is Test {
     }
 
     function test_adminIsPartOfTheProxyAddress() public {
-        Charms one = script.run(FACTORY, admin, signer);
-        Charms other = script.run(FACTORY, makeAddr("other admin"), signer);
+        Charms one = _run(admin);
+        Charms other = _run(makeAddr("other admin"));
         assertTrue(address(one) != address(other));
         assertEq(address(one.APPLY()), address(other.APPLY()));
-        assertEq(address(one.APPLY().VERIFIER()), address(other.APPLY().VERIFIER()));
         assertTrue(_implementation(one) != _implementation(other));
         assertTrue(one.tokenImplementation() != other.tokenImplementation());
     }
 
     function test_refusesAZeroAdmin() public {
-        address verifier = vm.computeCreate2Address(
-            script.VERIFIER_SALT(), keccak256(vm.getCode(script.VERIFIER_ARTIFACT())), FACTORY
-        );
         vm.expectRevert(bytes("admin is zero"));
-        script.run(FACTORY, address(0), signer);
-        assertEq(verifier.code.length, 0);
+        _run(address(0));
+        assertEq(_applierAddress().code.length, 0);
+    }
+
+    function test_refusesAMissingOrInvalidEthVerifierPubkey() public {
+        bytes32[3] memory bad = [
+            bytes32(0),
+            // Off the curve: BIP-340 test vector 5.
+            0xeefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34,
+            bytes32(type(uint256).max)
+        ];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.expectRevert(bytes("eth verifier pubkey"));
+            script.run(FACTORY, admin, signer, bad[i]);
+        }
+    }
+
+    function test_checkRefusesAnotherEthVerifierPubkey() public {
+        Charms charms = _run(admin);
+        bytes32 other = Bip340Signer.pubkey(uint256(keccak256("another key")));
+
+        vm.expectRevert(bytes("eth verifier pubkey"));
+        script.check(charms, admin, signer, other);
     }
 
     function test_nativeWrapNeedsNoProof() public {
-        Charms charms = script.run(FACTORY, admin, signer);
+        Charms charms = _run(admin);
         uint64 units = uint64(1 ether / 10 ** 10);
         vm.deal(admin, 1 ether);
         vm.prank(admin);
@@ -156,7 +159,7 @@ contract DeployTest is Test {
     }
 
     function test_claimEncodingAtTheCreate2Address() public {
-        Charms charms = script.run(FACTORY, admin, signer);
+        Charms charms = _run(admin);
         assertEq(address(charms), 0x2d4ecAdc8eeD495c0aD037bcd876Ec180A011EeE);
         (, ICharmsTypes.Spell memory claim) = _placeholder(charms, PLACEHOLDER_TX);
         assertEq(
@@ -164,16 +167,16 @@ contract DeployTest is Test {
         );
     }
 
-    function test_corruptedV16ProofLeavesStateUnchanged() public {
+    /// @dev SP1 Groth16 is the proof v15 accepts. Version 16 takes only the teeVM proof.
+    function test_aGroth16ProofOfTheClaimIsRefusedAndLeavesStateUnchanged() public {
         Charms charms = _proofCharms();
         (bytes32 txId, ICharmsTypes.Spell memory claim) = _placeholder(charms, PREVIOUS_PLACEHOLDER);
-        bytes memory proof = _v16Proof();
-        proof[proof.length - 1] ^= 0x01;
+        bytes memory proof = _groth16Proof();
         bytes32 created =
             CharmsIds.ethTxId(block.chainid, address(charms), bytes32(0), SpellCodec.encode(claim));
 
         vm.prank(CALLER);
-        vm.expectRevert();
+        vm.expectRevert(ICharmsErrors.InvalidProof.selector);
         charms.transact(claim, bytes32(0), proof, new bytes[](0));
 
         assertEq(_owner(charms, txId, 0), CALLER);
@@ -186,9 +189,7 @@ contract DeployTest is Test {
         uint64 nonce = vm.getNonce(address(this));
         address predicted = vm.computeCreateAddress(address(this), nonce + 3);
         CharmToken token = new CharmToken(ICharmsLedger(predicted));
-        Charms impl = new Charms(
-            new CharmsApply(15, bytes32(0), ISP1Verifier(address(0))), address(token), signer
-        );
+        Charms impl = new Charms(new CharmsApply(15, bytes32(0)), address(token), signer);
         Charms old = Charms(
             payable(address(
                     new CharmsProxy(
@@ -200,11 +201,22 @@ contract DeployTest is Test {
         vm.prank(admin);
         old.upgradeToAndCall(address(impl), "");
         vm.expectRevert(bytes("spell version"));
-        script.check(old, admin, signer);
+        script.check(old, admin, signer, ethVerifierPubkey);
+    }
+
+    function _run(address admin_) internal returns (Charms) {
+        return script.run(FACTORY, admin_, signer, ethVerifierPubkey);
+    }
+
+    function _applierAddress() internal view returns (address) {
+        bytes memory init = abi.encodePacked(
+            type(CharmsApply).creationCode, abi.encode(uint32(16), ethVerifierPubkey)
+        );
+        return vm.computeCreate2Address(script.APPLY_SALT(), keccak256(init), FACTORY);
     }
 
     function _proofCharms() internal returns (Charms charms) {
-        Charms deployed = script.run(FACTORY, admin, signer);
+        Charms deployed = _run(admin);
         vm.etch(PREVIOUS_PROXY, address(deployed).code);
         bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
         vm.store(PREVIOUS_PROXY, slot, vm.load(address(deployed), slot));
@@ -235,7 +247,7 @@ contract DeployTest is Test {
         claim.outs[0].owner = NEXT_OWNER;
     }
 
-    function _v16Proof() internal view returns (bytes memory) {
+    function _groth16Proof() internal view returns (bytes memory) {
         return vm.parseJsonBytes(vm.readFile("test/vectors/v16-deploy-proof.json"), ".proof");
     }
 

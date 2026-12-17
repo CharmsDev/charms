@@ -104,9 +104,11 @@ contract UpgradeTest is CharmsTestBase {
     }
 
     function test_upgradeToAContractWithoutProxiableUuidReverts() public {
+        address applier = address(charms.APPLY());
+
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.NoTokenImplementation.selector);
-        charms.upgradeToAndCall(address(verifier), "");
+        charms.upgradeToAndCall(applier, "");
     }
 
     function test_upgradeToAContractWithAnotherProxiableUuidReverts() public {
@@ -268,7 +270,7 @@ contract UpgradeTest is CharmsTestBase {
 
         CharmTokenNext nextToken = new CharmTokenNext(ICharmsLedger(address(charms)));
         Charms next = new Charms(
-            new CharmsApply(16, PROGRAM_VKEY, verifier), address(nextToken), charms.metadataSigner()
+            new CharmsApply(16, ethVerifierPubkey), address(nextToken), charms.metadataSigner()
         );
         vm.prank(admin);
         charms.upgradeToAndCall(address(next), "");
@@ -282,9 +284,8 @@ contract UpgradeTest is CharmsTestBase {
 
     function test_upgradeRejectsATokenBoundElsewhere() public {
         CharmToken foreign = new CharmToken(ICharmsLedger(address(0xdead)));
-        Charms next = new Charms(
-            new CharmsApply(16, PROGRAM_VKEY, verifier), address(foreign), metadataSigner
-        );
+        Charms next =
+            new Charms(new CharmsApply(16, ethVerifierPubkey), address(foreign), metadataSigner);
 
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.TokenCharmsMismatch.selector);
@@ -321,7 +322,7 @@ contract UpgradeTest is CharmsTestBase {
         (address nextSigner, uint256 nextKey) = makeAddrAndKey("next-signer");
         CharmTokenNext nextToken = new CharmTokenNext(ICharmsLedger(address(charms)));
         Charms next =
-            new Charms(new CharmsApply(16, PROGRAM_VKEY, verifier), address(nextToken), nextSigner);
+            new Charms(new CharmsApply(16, ethVerifierPubkey), address(nextToken), nextSigner);
         vm.prank(admin);
         charms.upgradeToAndCall(address(next), "");
 
@@ -356,9 +357,8 @@ contract UpgradeTest is CharmsTestBase {
     }
 
     function test_upgradeRejectsATokenWithNoCode() public {
-        Charms next = new Charms(
-            new CharmsApply(16, PROGRAM_VKEY, verifier), address(0xBEEF), metadataSigner
-        );
+        Charms next =
+            new Charms(new CharmsApply(16, ethVerifierPubkey), address(0xBEEF), metadataSigner);
 
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.NoTokenImplementation.selector);
@@ -366,7 +366,7 @@ contract UpgradeTest is CharmsTestBase {
     }
 
     function test_constructorRejectsAZeroMetadataSigner() public {
-        CharmsApply applier = new CharmsApply(16, PROGRAM_VKEY, verifier);
+        CharmsApply applier = new CharmsApply(16, ethVerifierPubkey);
         address token = charms.tokenImplementation();
 
         vm.expectRevert(ICharmsErrors.ZeroMetadataSigner.selector);
@@ -425,7 +425,7 @@ contract UpgradeTest is CharmsTestBase {
 
     function _implementationV16() internal returns (Charms) {
         return new Charms(
-            new CharmsApply(16, PROGRAM_VKEY, verifier),
+            new CharmsApply(16, ethVerifierPubkey),
             charms.tokenImplementation(),
             charms.metadataSigner()
         );

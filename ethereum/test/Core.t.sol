@@ -8,7 +8,6 @@ import {CharmsInitializer} from "../src/CharmsInitializer.sol";
 import {CharmsProxy} from "../src/CharmsProxy.sol";
 import {CharmsStorage} from "../src/CharmsStorage.sol";
 import {ICharmToken, ICharmsErrors} from "../src/interfaces/ICharms.sol";
-import {ISP1Verifier} from "../src/interfaces/ISP1Verifier.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
 import {HoldingWallet1271, ICharmsUtxo} from "./utils/Mocks.sol";
 
@@ -148,10 +147,11 @@ contract CoreTest is CharmsTestBase {
         s.ins[0] = _input(minted, 0, _charms(_token(0, 5)));
         s.ins[1] = _input(minted, 0, _charms(_token(0, 5)));
         s.outs[0] = Output(alice, _charms(_token(0, 10)));
+        bytes memory proof = _proof(s);
 
         vm.prank(alice);
         vm.expectRevert(ICharmsErrors.InputSpent.selector);
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function test_aRefThatIsAlsoAnInputIsNotLive() public {
@@ -163,10 +163,11 @@ contract CoreTest is CharmsTestBase {
         s.refs = new UtxoRef[](1);
         s.refs[0] = UtxoRef(minted, 0);
         s.outs[0] = Output(bob, _charms(_token(0, 5)));
+        bytes memory proof = _proof(s);
 
         vm.prank(alice);
         vm.expectRevert(ICharmsErrors.RefNotLive.selector);
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function test_aZeroAdminCannotInitializeTheProxy() public {
@@ -176,7 +177,7 @@ contract CoreTest is CharmsTestBase {
     }
 
     function test_theApplyModuleRefusesADirectCall() public {
-        CharmsApply module = new CharmsApply(15, bytes32(0), ISP1Verifier(address(0)));
+        CharmsApply module = new CharmsApply(15, bytes32(0));
         Spell memory s = _spell(_apps(_app(T, "coin")), 0, 1);
         CharmsStorage.Context memory c;
 

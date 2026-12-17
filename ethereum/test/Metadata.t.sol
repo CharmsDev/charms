@@ -266,7 +266,7 @@ contract MetadataTest is CharmsTestBase {
         App memory coin = _app(T, "coin");
         Metadata memory metadata = _example();
         bytes memory sig = _sign(coin, metadata, 1);
-        Charms other = _deploy(16, PROGRAM_VKEY, verifier);
+        Charms other = _deploy(16, ethVerifierPubkey);
 
         other.setMetadata(coin, metadata, 1, sig);
         assertEq(other.metadataVersion(coin), 1);

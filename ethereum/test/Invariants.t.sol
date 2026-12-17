@@ -11,8 +11,8 @@ import {ICharmsLedger} from "../src/interfaces/ICharms.sol";
 import {UtxoBody} from "../src/libraries/UtxoBody.sol";
 import {CharmsHarness} from "./invariant/CharmsHarness.sol";
 import {ACTORS, FIRST_VAULT, Handler, OPS, TOKENS, UNIT, VAULTS} from "./invariant/Handler.sol";
+import {Bip340Signer} from "./utils/Bip340Signer.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
-import {MockVerifier} from "./utils/Mocks.sol";
 
 /// @notice CHIP-0020's phase-1 invariants for the supply, balance, and locked tables.
 contract InvariantsTest is CharmsTestBase {
@@ -20,8 +20,8 @@ contract InvariantsTest is CharmsTestBase {
     Handler internal handler;
 
     function setUp() public override {
-        verifier = new MockVerifier();
-        CharmsApply applier = new CharmsApply(16, PROGRAM_VKEY, verifier);
+        ethVerifierPubkey = Bip340Signer.pubkey(ETH_VERIFIER_KEY);
+        CharmsApply applier = new CharmsApply(16, ethVerifierPubkey);
         (CharmsInitializer initializer, address predicted) = _beginBoot();
         CharmToken token = new CharmToken(ICharmsLedger(predicted));
         CharmsHarness impl = new CharmsHarness(applier, address(token), metadataSigner);

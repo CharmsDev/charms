@@ -11,7 +11,6 @@ import {CharmsProxy} from "../src/CharmsProxy.sol";
 import {ICharmsLedger, ICharmsTypes} from "../src/interfaces/ICharms.sol";
 import {appKey} from "../src/libraries/CharmTokenClone.sol";
 import {CharmsMetadata} from "../src/libraries/CharmsMetadata.sol";
-import {MockVerifier} from "../test/utils/Mocks.sol";
 
 /// @notice Anvil walk of tag-`t` `setMetadata`. Spell version stays 16.
 contract ShowMetadata is Script, ICharmsTypes {
@@ -35,10 +34,9 @@ contract ShowMetadata is Script, ICharmsTypes {
 
         vm.startBroadcast(deployerKey);
         uint64 nonce = vm.getNonce(deployer);
-        MockVerifier verifier = new MockVerifier();
-        CharmsApply applier = new CharmsApply(16, keccak256("v16 program vk"), verifier);
+        CharmsApply applier = new CharmsApply(16, bytes32(0));
         CharmsInitializer initializer = new CharmsInitializer();
-        address predicted = vm.computeCreateAddress(deployer, nonce + 5);
+        address predicted = vm.computeCreateAddress(deployer, nonce + 4);
         CharmToken implementation = new CharmToken(ICharmsLedger(predicted));
         Charms logic = new Charms(applier, address(implementation), signer);
         CharmsProxy proxy = new CharmsProxy(

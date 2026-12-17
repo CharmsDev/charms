@@ -10,25 +10,20 @@ import {CharmsApply} from "../src/CharmsApply.sol";
 import {CharmsInitializer} from "../src/CharmsInitializer.sol";
 import {CharmsProxy} from "../src/CharmsProxy.sol";
 import {ICharmsLedger} from "../src/interfaces/ICharms.sol";
-import {IStockSP1Verifier} from "../src/interfaces/ISP1Verifier.sol";
+import {Bip340} from "../src/libraries/Bip340.sol";
 
 /// @notice Installs Charms at spell version 16. The proxy address is `ETHEREUM_CHARMS`.
 /// @dev `deployer` is a CREATE2 factory that takes `salt ‖ initCode` as calldata, such as
-/// 0x4e59b44847b379578588920ca78fbf26c0b4956c.
+/// 0x4e59b44847b379578588920ca78fbf26c0b4956c. `ethVerifierPubkey` is the BIP-340 key teeVM
+/// `public_keys` reports for `ETH_VERIFIER_VK`.
 ///
 /// forge script script/Deploy.s.sol \
-///     --sig "run(address,address,address)" <deployer> <admin> <metadataSigner> \
+///     --sig "run(address,address,address,bytes32)" \
+///     <deployer> <admin> <metadataSigner> <ethVerifierPubkey> \
 ///     --rpc-url <url> --broadcast --private-key <admin key>
 contract Deploy is Script {
     uint32 public constant SPELL_VERSION = 16;
-    bytes32 public constant PROGRAM_VKEY =
-        0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9;
-    bytes32 public constant GROTH16_VK_HASH =
-        0x4388a21c687fdd5f218d7e3d13190cac4c5355818d3605fd5fb811df468ee696;
 
-    string public constant VERIFIER_ARTIFACT = "SP1VerifierGroth16.sol:SP1Verifier";
-
-    bytes32 public constant VERIFIER_SALT = keccak256("sp1-verifier-groth16");
     bytes32 public constant APPLY_SALT = keccak256("charms-apply");
     bytes32 public constant INITIALIZER_SALT = keccak256("charms-initializer-v2");
     bytes32 public constant TOKEN_SALT = keccak256("charms-token");
@@ -38,14 +33,14 @@ contract Deploy is Script {
     bytes32 internal constant IMPLEMENTATION_SLOT =
         bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
 
-    function run(address deployer, address admin, address metadataSigner)
+    function run(address deployer, address admin, address metadataSigner, bytes32 ethVerifierPubkey)
         external
         returns (Charms charms)
     {
         require(deployer.code.length != 0, "deployer has no code");
         require(admin != address(0), "admin is zero");
         require(metadataSigner != address(0), "metadata signer is zero");
-        bytes memory verifierInit = vm.getCode(VERIFIER_ARTIFACT);
+        require(Bip340.isValidPubkey(ethVerifierPubkey), "eth verifier pubkey");
 
         vm.startBroadcast(admin);
         address initializer =
@@ -60,12 +55,11 @@ contract Deploy is Script {
             TOKEN_SALT,
             abi.encodePacked(type(CharmToken).creationCode, abi.encode(ICharmsLedger(predicted)))
         );
-        address verifier = _create2(deployer, VERIFIER_SALT, verifierInit);
         address applier = _create2(
             deployer,
             APPLY_SALT,
             abi.encodePacked(
-                type(CharmsApply).creationCode, abi.encode(SPELL_VERSION, PROGRAM_VKEY, verifier)
+                type(CharmsApply).creationCode, abi.encode(SPELL_VERSION, ethVerifierPubkey)
             )
         );
         address implementation = _create2(
@@ -79,8 +73,7 @@ contract Deploy is Script {
         }
         vm.stopBroadcast();
 
-        check(charms, admin, metadataSigner);
-        console.log("SP1Verifier", verifier);
+        check(charms, admin, metadataSigner, ethVerifierPubkey);
         console.log("CharmsApply", applier);
         console.log("CharmsInitializer", initializer);
         console.log("CharmToken", token);
@@ -90,9 +83,13 @@ contract Deploy is Script {
     }
 
     /// @notice Reverts unless `charms` is this release under `admin`.
-    function check(Charms charms, address admin, address metadataSigner) public view {
+    function check(Charms charms, address admin, address metadataSigner, bytes32 ethVerifierPubkey)
+        public
+        view
+    {
         require(admin != address(0), "admin is zero");
         require(metadataSigner != address(0), "metadata signer is zero");
+        require(ethVerifierPubkey != 0, "eth verifier pubkey is zero");
         require(charms.admin() == admin, "admin");
         require(charms.metadataSigner() == metadataSigner, "metadata signer");
         require(charms.SPELL_VERSION() == SPELL_VERSION, "spell version");
@@ -104,14 +101,7 @@ contract Deploy is Script {
         address forwarder = vm.computeCreateAddress(address(charms), 1);
         require(forwarder.code.length != 0, "forwarder");
         require(address(CharmTokenProxy(forwarder).charms()) == address(charms), "forwarder charms");
-        CharmsApply applier = charms.APPLY();
-        require(applier.PROGRAM_VKEY() == PROGRAM_VKEY, "program vkey");
-        address verifier = address(applier.VERIFIER());
-        require(verifier.code.length != 0, "verifier has no code");
-        require(
-            IStockSP1Verifier(verifier).VERIFIER_HASH() == GROTH16_VK_HASH,
-            "not the Groth16 verifier"
-        );
+        require(charms.APPLY().ETH_VERIFIER_PUBKEY() == ethVerifierPubkey, "eth verifier pubkey");
     }
 
     function _create2(address deployer, bytes32 salt, bytes memory initCode)

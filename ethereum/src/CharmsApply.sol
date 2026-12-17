@@ -7,7 +7,7 @@ import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/Signa
 
 import {CharmsStorage} from "./CharmsStorage.sol";
 import {ICharmTokenHooks} from "./interfaces/ICharms.sol";
-import {ISP1Verifier} from "./interfaces/ISP1Verifier.sol";
+import {Bip340} from "./libraries/Bip340.sol";
 import {CborWellFormed} from "./libraries/CborWellFormed.sol";
 import {appKey} from "./libraries/CharmTokenClone.sol";
 import {CharmsIds} from "./libraries/CharmsIds.sol";
@@ -17,25 +17,29 @@ import {UtxoList} from "./libraries/UtxoList.sol";
 
 /// @notice `_apply` of CHIP-0020: the only writer of UTXO, supply, balance, and vault state.
 /// `Charms` `delegatecall`s `applySpell`, so this code runs in the proxy's storage.
-/// @dev A zero verifier rejects proofs and `beamedOuts`.
+/// @dev A zero `ETH_VERIFIER_PUBKEY` rejects proofs and `beamedOuts`.
 contract CharmsApply is CharmsStorage {
     using UtxoList for UtxoList.List;
 
-    uint256 internal constant MAX_PUBLIC_VALUES = 96 * 1024;
+    uint256 public constant MAX_PUBLIC_VALUES = 96 * 1024;
+    uint256 public constant FALCON_PROOF_LEN = 1280;
+    bytes32 public constant ETH_VERIFIER_DOMAIN = keccak256("charms/ethereum/eth-verifier/v16");
     bytes32 internal constant SPEND_TYPEHASH = keccak256("Spend(bytes32 txId)");
     bytes32 internal constant DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
     );
 
     uint32 public immutable SPELL_VERSION;
-    bytes32 public immutable PROGRAM_VKEY;
-    ISP1Verifier public immutable VERIFIER;
+    /// @notice BIP-340 key of the `ETH_VERIFIER_VK` teeVM guest. Fixed across guest updates.
+    bytes32 public immutable ETH_VERIFIER_PUBKEY;
     address private immutable SELF = address(this);
 
-    constructor(uint32 spellVersion, bytes32 programVKey, ISP1Verifier verifier) {
+    constructor(uint32 spellVersion, bytes32 ethVerifierPubkey) {
+        if (ethVerifierPubkey != 0 && !Bip340.isValidPubkey(ethVerifierPubkey)) {
+            revert InvalidPubkey();
+        }
         SPELL_VERSION = spellVersion;
-        PROGRAM_VKEY = programVKey;
-        VERIFIER = verifier;
+        ETH_VERIFIER_PUBKEY = ethVerifierPubkey;
     }
 
     /// @dev Spells built by `wrap`, `unwrap`, and `tokenTransfer` carry no proof, so one that is
@@ -45,7 +49,7 @@ contract CharmsApply is CharmsStorage {
         if (address(this) == SELF) revert NotDelegated();
         if (s.version != SPELL_VERSION) revert UnsupportedVersion(s.version);
         _checkShape(s);
-        bool proofs = address(VERIFIER) != address(0);
+        bool proofs = ETH_VERIFIER_PUBKEY != 0;
         if (s.beamedOuts.length != 0 && !proofs) revert BeamingUnsupported();
         bytes32[] memory keys = new bytes32[](s.apps.length);
         for (uint256 i; i < keys.length; ++i) {
@@ -65,7 +69,8 @@ contract CharmsApply is CharmsStorage {
         }
 
         bytes memory cbor = SpellCodec.encode(s);
-        if (SpellCodec.publicValuesLength(PROGRAM_VKEY, cbor.length) > MAX_PUBLIC_VALUES) {
+        bytes32 spellVk = bytes32(c.proof);
+        if (SpellCodec.publicValuesLength(spellVk, cbor.length) > MAX_PUBLIC_VALUES) {
             revert LimitExceeded();
         }
         txId = CharmsIds.ethTxId(block.chainid, address(this), c.anchor, cbor);
@@ -78,7 +83,7 @@ contract CharmsApply is CharmsStorage {
             if (!proofs) revert ProofsUnsupported();
             if (s.ins.length == 0) revert ProvedSpellWithoutInputs();
             _checkBlobs(s);
-            VERIFIER.verifyProof(PROGRAM_VKEY, SpellCodec.publicValues(PROGRAM_VKEY, cbor), c.proof);
+            _verifyProof(spellVk, cbor, c.proof);
         }
 
         _spendInputs(s, keys, inputKeys, owners);
@@ -318,6 +323,30 @@ contract CharmsApply is CharmsStorage {
 
     function _pinIndex(Pin[] memory pins, bytes32 vk) private pure returns (uint256 k) {
         while (k < pins.length && pins[k].vk != vk) ++k;
+    }
+
+    /// @dev `proof` is `spellVk || r || s || falconProof`. `ETH_VERIFIER_VK` signs only when
+    /// `spellVk` is `SPELL_VK` and `falconProof` verifies, so neither is checked here.
+    function _verifyProof(bytes32 spellVk, bytes memory cbor, bytes memory proof) private view {
+        if (proof.length != 96 + FALCON_PROOF_LEN) revert InvalidProof();
+        bytes32 r;
+        bytes32 sig;
+        bytes32 falconHash;
+        assembly ("memory-safe") {
+            r := mload(add(proof, 0x40))
+            sig := mload(add(proof, 0x60))
+            falconHash := keccak256(add(proof, 0x80), FALCON_PROOF_LEN)
+        }
+        bytes32 digest = keccak256(
+            abi.encode(
+                ETH_VERIFIER_DOMAIN,
+                block.chainid,
+                address(this),
+                SpellCodec.publicValues(spellVk, cbor),
+                falconHash
+            )
+        );
+        if (!Bip340.verify(ETH_VERIFIER_PUBKEY, digest, r, sig)) revert InvalidProof();
     }
 
     function _checkBlobs(Spell memory s) private pure {
