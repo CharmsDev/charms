@@ -36,12 +36,14 @@ contract DeployTest is Test {
     address internal admin = makeAddr("admin");
     address internal signer = makeAddr("metadataSigner");
     bytes32 internal ethVerifierPubkey;
+    bytes32 internal signerV16;
     Deploy internal script;
 
     function setUp() public {
         vm.etch(FACTORY, FACTORY_CODE);
         script = new Deploy();
         ethVerifierPubkey = Bip340Signer.pubkey(uint256(keccak256("eth verifier key")));
+        signerV16 = Bip340Signer.pubkey(uint256(keccak256("metadata v16 key")));
     }
 
     function test_installsSpellVersion16AtItsCreate2Address() public {
@@ -63,6 +65,8 @@ contract DeployTest is Test {
         assertEq(charms.admin(), admin);
         assertEq(charms.SPELL_VERSION(), 16);
         assertEq(charms.APPLY().ETH_VERIFIER_PUBKEY(), ethVerifierPubkey);
+        assertEq(charms.metadataSigner(), signer);
+        assertEq(charms.metadataSignerV16(), signerV16);
         assertEq(address(charms.APPLY()), _applierAddress());
 
         address forwarder = vm.computeCreateAddress(address(charms), 1);
@@ -75,7 +79,7 @@ contract DeployTest is Test {
             ICharmsTypes.App(uint32(0x74), keccak256("app"), keccak256("vk"));
         assertEq(charms.tokenAddress(app).code.length, 0);
 
-        script.check(charms, admin, signer, ethVerifierPubkey);
+        script.check(charms, admin, signer, ethVerifierPubkey, signerV16);
     }
 
     function test_rerunKeepsTheSameDeployment() public {
@@ -91,7 +95,7 @@ contract DeployTest is Test {
             ICharmsTypes.App(uint32(0x74), keccak256("coin"), keccak256("coin/vk"));
         address clone = charms.ensureToken(coin);
         CharmTokenNext nextToken = new CharmTokenNext(ICharmsLedger(address(charms)));
-        Charms next = new Charms(charms.APPLY(), address(nextToken), signer);
+        Charms next = new Charms(charms.APPLY(), address(nextToken), signer, signerV16);
         vm.prank(admin);
         charms.upgradeToAndCall(address(next), "");
         assertEq(CharmTokenNext(clone).revision(), 2);
@@ -120,16 +124,20 @@ contract DeployTest is Test {
     }
 
     function test_refusesAMissingOrInvalidEthVerifierPubkey() public {
-        bytes32[3] memory bad = [
-            bytes32(0),
-            // Off the curve: BIP-340 test vector 5.
-            0xeefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34,
-            bytes32(type(uint256).max)
-        ];
+        bytes32[3] memory bad = _badPubkeys();
         for (uint256 i; i < bad.length; ++i) {
             vm.expectRevert(bytes("eth verifier pubkey"));
-            script.run(FACTORY, admin, signer, bad[i]);
+            script.run(FACTORY, admin, signer, bad[i], signerV16);
         }
+    }
+
+    function test_refusesAMissingOrInvalidMetadataSignerV16() public {
+        bytes32[3] memory bad = _badPubkeys();
+        for (uint256 i; i < bad.length; ++i) {
+            vm.expectRevert(bytes("metadata signer v16"));
+            script.run(FACTORY, admin, signer, ethVerifierPubkey, bad[i]);
+        }
+        assertEq(_applierAddress().code.length, 0);
     }
 
     function test_checkRefusesAnotherEthVerifierPubkey() public {
@@ -137,7 +145,17 @@ contract DeployTest is Test {
         bytes32 other = Bip340Signer.pubkey(uint256(keccak256("another key")));
 
         vm.expectRevert(bytes("eth verifier pubkey"));
-        script.check(charms, admin, signer, other);
+        script.check(charms, admin, signer, other, signerV16);
+    }
+
+    function test_checkRefusesAnotherMetadataSignerV16() public {
+        Charms charms = _run(admin);
+        bytes32 other = Bip340Signer.pubkey(uint256(keccak256("another key")));
+
+        vm.expectRevert(bytes("metadata signer v16"));
+        script.check(charms, admin, signer, ethVerifierPubkey, other);
+        vm.expectRevert(bytes("metadata signer v16 is zero"));
+        script.check(charms, admin, signer, ethVerifierPubkey, bytes32(0));
     }
 
     function test_nativeWrapNeedsNoProof() public {
@@ -189,7 +207,7 @@ contract DeployTest is Test {
         uint64 nonce = vm.getNonce(address(this));
         address predicted = vm.computeCreateAddress(address(this), nonce + 3);
         CharmToken token = new CharmToken(ICharmsLedger(predicted));
-        Charms impl = new Charms(new CharmsApply(15, bytes32(0)), address(token), signer);
+        Charms impl = new Charms(new CharmsApply(15, bytes32(0)), address(token), signer, signerV16);
         Charms old = Charms(
             payable(address(
                     new CharmsProxy(
@@ -201,11 +219,20 @@ contract DeployTest is Test {
         vm.prank(admin);
         old.upgradeToAndCall(address(impl), "");
         vm.expectRevert(bytes("spell version"));
-        script.check(old, admin, signer, ethVerifierPubkey);
+        script.check(old, admin, signer, ethVerifierPubkey, signerV16);
     }
 
     function _run(address admin_) internal returns (Charms) {
-        return script.run(FACTORY, admin_, signer, ethVerifierPubkey);
+        return script.run(FACTORY, admin_, signer, ethVerifierPubkey, signerV16);
+    }
+
+    /// @dev Zero, off the curve (BIP-340 test vector 5), and above the field.
+    function _badPubkeys() internal pure returns (bytes32[3] memory) {
+        return [
+            bytes32(0),
+            0xeefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34,
+            bytes32(type(uint256).max)
+        ];
     }
 
     function _applierAddress() internal view returns (address) {

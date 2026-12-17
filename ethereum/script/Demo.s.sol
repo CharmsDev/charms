@@ -56,9 +56,9 @@ contract Demo is Script {
 
     address internal constant METADATA_SIGNER = 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC;
 
-    /// @dev x(G), the BIP-340 key of secret 1. The demo's spells are native, so nothing is
-    /// signed under it.
-    bytes32 internal constant ETH_VERIFIER_PUBKEY =
+    /// @dev x(G), the BIP-340 key of secret 1, stands in for both teeVM keys. The demo's spells
+    /// are native and it publishes no metadata, so nothing is signed under it.
+    bytes32 internal constant TEEVM_PUBKEY =
         0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
 
     /// @dev Anvil account #1. Receives the vault charm and unwraps it.
@@ -98,13 +98,17 @@ contract Demo is Script {
 
         console2.log("=== 2. deploy Charms ===");
         console2.log("Charms locks ETH. A native spell carries an empty proof");
-        console2.log("call Deploy.run(factory, admin, metadataSigner, ethVerifierPubkey)");
+        console2.log(
+            "call Deploy.run(factory, admin, metadataSigner, ethVerifierPubkey, metadataSignerV16)"
+        );
         console2.log("  factory", FACTORY);
         console2.log("  admin", HOLDER);
         console2.log("  metadataSigner", METADATA_SIGNER);
-        console2.log("  ethVerifierPubkey", vm.toString(ETH_VERIFIER_PUBKEY));
+        console2.log("  ethVerifierPubkey", vm.toString(TEEVM_PUBKEY));
+        console2.log("  metadataSignerV16", vm.toString(TEEVM_PUBKEY));
         Deploy deployScript = new Deploy();
-        Charms charms = deployScript.run(FACTORY, HOLDER, METADATA_SIGNER, ETH_VERIFIER_PUBKEY);
+        Charms charms =
+            deployScript.run(FACTORY, HOLDER, METADATA_SIGNER, TEEVM_PUBKEY, TEEVM_PUBKEY);
         console2.log("Charms (the proxy you call)", address(charms));
         console2.log("admin", charms.admin());
         console2.log("spell version", uint256(charms.SPELL_VERSION()));

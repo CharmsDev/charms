@@ -25,7 +25,9 @@ contract ShowTokenUpgrade is Script {
         string memory nameBefore = CharmToken(clone).name();
         address logicBefore = charms.tokenImplementation();
         CharmTokenNext nextToken = new CharmTokenNext(ICharmsLedger(proxy));
-        Charms next = new Charms(charms.APPLY(), address(nextToken), charms.metadataSigner());
+        Charms next = new Charms(
+            charms.APPLY(), address(nextToken), charms.metadataSigner(), charms.metadataSignerV16()
+        );
         charms.upgradeToAndCall(address(next), "");
         vm.stopBroadcast();
 

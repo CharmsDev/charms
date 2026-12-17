@@ -14,14 +14,33 @@ import {CharmsInitializer} from "../src/CharmsInitializer.sol";
 import {CharmsProxy} from "../src/CharmsProxy.sol";
 import {ICharmsErrors, ICharmsLedger} from "../src/interfaces/ICharms.sol";
 import {CharmsMetadata} from "../src/libraries/CharmsMetadata.sol";
+import {Bip340Signer} from "./utils/Bip340Signer.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
 
-contract ReportsZeroSigner {
+contract ReportsSigners {
+    address public immutable tokenImplementation;
+    address public immutable metadataSigner;
+    bytes32 public immutable metadataSignerV16;
+
+    constructor(address token, address signer, bytes32 signerV16) {
+        tokenImplementation = token;
+        metadataSigner = signer;
+        metadataSignerV16 = signerV16;
+    }
+
+    function proxiableUUID() external pure returns (bytes32) {
+        return bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
+    }
+}
+
+/// @dev The getters of an implementation from before v16.
+contract ReportsOnlyTheLegacySigner {
     address public immutable tokenImplementation;
     address public immutable metadataSigner;
 
-    constructor(address token) {
+    constructor(address token, address signer) {
         tokenImplementation = token;
+        metadataSigner = signer;
     }
 
     function proxiableUUID() external pure returns (bytes32) {
@@ -32,10 +51,12 @@ contract ReportsZeroSigner {
 contract OtherSlotImplementation {
     address public immutable tokenImplementation;
     address public immutable metadataSigner;
+    bytes32 public immutable metadataSignerV16;
 
-    constructor(address token, address signer) {
+    constructor(address token, address signer, bytes32 signerV16) {
         tokenImplementation = token;
         metadataSigner = signer;
+        metadataSignerV16 = signerV16;
     }
 
     function proxiableUUID() external pure returns (bytes32) {
@@ -112,8 +133,9 @@ contract UpgradeTest is CharmsTestBase {
     }
 
     function test_upgradeToAContractWithAnotherProxiableUuidReverts() public {
-        OtherSlotImplementation other =
-            new OtherSlotImplementation(charms.tokenImplementation(), charms.metadataSigner());
+        OtherSlotImplementation other = new OtherSlotImplementation(
+            charms.tokenImplementation(), charms.metadataSigner(), charms.metadataSignerV16()
+        );
 
         vm.prank(admin);
         vm.expectRevert(
@@ -270,7 +292,10 @@ contract UpgradeTest is CharmsTestBase {
 
         CharmTokenNext nextToken = new CharmTokenNext(ICharmsLedger(address(charms)));
         Charms next = new Charms(
-            new CharmsApply(16, ethVerifierPubkey), address(nextToken), charms.metadataSigner()
+            new CharmsApply(16, ethVerifierPubkey),
+            address(nextToken),
+            charms.metadataSigner(),
+            charms.metadataSignerV16()
         );
         vm.prank(admin);
         charms.upgradeToAndCall(address(next), "");
@@ -284,8 +309,12 @@ contract UpgradeTest is CharmsTestBase {
 
     function test_upgradeRejectsATokenBoundElsewhere() public {
         CharmToken foreign = new CharmToken(ICharmsLedger(address(0xdead)));
-        Charms next =
-            new Charms(new CharmsApply(16, ethVerifierPubkey), address(foreign), metadataSigner);
+        Charms next = new Charms(
+            new CharmsApply(16, ethVerifierPubkey),
+            address(foreign),
+            metadataSigner,
+            metadataSignerV16
+        );
 
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.TokenCharmsMismatch.selector);
@@ -320,15 +349,19 @@ contract UpgradeTest is CharmsTestBase {
         token.permit(holder, carol, 11, deadline, v, r, s);
 
         (address nextSigner, uint256 nextKey) = makeAddrAndKey("next-signer");
+        uint256 nextV16Key = uint256(keccak256("next metadata v16 key"));
+        bytes32 nextV16 = Bip340Signer.pubkey(nextV16Key);
         CharmTokenNext nextToken = new CharmTokenNext(ICharmsLedger(address(charms)));
-        Charms next =
-            new Charms(new CharmsApply(16, ethVerifierPubkey), address(nextToken), nextSigner);
+        Charms next = new Charms(
+            new CharmsApply(16, ethVerifierPubkey), address(nextToken), nextSigner, nextV16
+        );
         vm.prank(admin);
         charms.upgradeToAndCall(address(next), "");
 
         assertEq(charms.tokenAddress(coin), address(token));
         assertEq(charms.tokenImplementation(), address(nextToken));
         assertEq(charms.metadataSigner(), nextSigner);
+        assertEq(charms.metadataSignerV16(), nextV16);
         assertEq(CharmTokenNext(address(token)).revision(), 2);
         assertEq(token.allowance(holder, carol), 11);
         assertEq(token.nonces(holder), 1);
@@ -346,31 +379,68 @@ contract UpgradeTest is CharmsTestBase {
         assertEq(charms.tokenAddress(coin), address(token));
         assertEq(token.allowance(holder, carol), 11);
         assertEq(token.nonces(holder), 1);
+
+        uint64 proven = (uint64(1) << 63) + 900_000;
+        metadata.name = "Proven";
+        bytes32 hash = _metadataHash(metadata);
+        bytes memory stale = _signMetadataV16(METADATA_V16_KEY, coin, proven, hash);
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, proven, stale);
+
+        charms.setMetadata(coin, metadata, proven, _signMetadataV16(nextV16Key, coin, proven, hash));
+        assertEq(token.name(), "Proven");
     }
 
     function test_upgradeRejectsAReportedZeroSigner() public {
-        ReportsZeroSigner hostile = new ReportsZeroSigner(charms.tokenImplementation());
+        ReportsSigners hostile =
+            new ReportsSigners(charms.tokenImplementation(), address(0), metadataSignerV16);
 
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.ZeroMetadataSigner.selector);
         charms.upgradeToAndCall(address(hostile), "");
     }
 
+    function test_upgradeRejectsAReportedZeroV16Signer() public {
+        ReportsSigners hostile =
+            new ReportsSigners(charms.tokenImplementation(), metadataSigner, bytes32(0));
+
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.ZeroMetadataSigner.selector);
+        charms.upgradeToAndCall(address(hostile), "");
+    }
+
+    function test_upgradeRejectsAnImplementationWithoutAV16Signer() public {
+        ReportsOnlyTheLegacySigner old =
+            new ReportsOnlyTheLegacySigner(charms.tokenImplementation(), metadataSigner);
+
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.ZeroMetadataSigner.selector);
+        charms.upgradeToAndCall(address(old), "");
+    }
+
     function test_upgradeRejectsATokenWithNoCode() public {
-        Charms next =
-            new Charms(new CharmsApply(16, ethVerifierPubkey), address(0xBEEF), metadataSigner);
+        Charms next = new Charms(
+            new CharmsApply(16, ethVerifierPubkey),
+            address(0xBEEF),
+            metadataSigner,
+            metadataSignerV16
+        );
 
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.NoTokenImplementation.selector);
         charms.upgradeToAndCall(address(next), "");
     }
 
-    function test_constructorRejectsAZeroMetadataSigner() public {
+    function test_constructorRejectsAZeroOrInvalidMetadataSigner() public {
         CharmsApply applier = new CharmsApply(16, ethVerifierPubkey);
         address token = charms.tokenImplementation();
 
         vm.expectRevert(ICharmsErrors.ZeroMetadataSigner.selector);
-        new Charms(applier, token, address(0));
+        new Charms(applier, token, address(0), metadataSignerV16);
+        vm.expectRevert(ICharmsErrors.ZeroMetadataSigner.selector);
+        new Charms(applier, token, metadataSigner, bytes32(0));
+        vm.expectRevert(ICharmsErrors.InvalidPubkey.selector);
+        new Charms(applier, token, metadataSigner, bytes32(type(uint256).max));
     }
 
     function _metadata() internal pure returns (Metadata memory) {
@@ -390,18 +460,7 @@ contract UpgradeTest is CharmsTestBase {
         pure
         returns (bytes memory)
     {
-        bytes32 metadataHash = keccak256(
-            abi.encode(
-                metadata.name,
-                metadata.symbol,
-                metadata.decimals,
-                metadata.description,
-                metadata.url,
-                metadata.image,
-                metadata.imageHash
-            )
-        );
-        bytes32 digest = CharmsMetadata.digest(_key(app), version, metadataHash);
+        bytes32 digest = CharmsMetadata.digest(_key(app), version, _metadataHash(metadata));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -427,7 +486,8 @@ contract UpgradeTest is CharmsTestBase {
         return new Charms(
             new CharmsApply(16, ethVerifierPubkey),
             charms.tokenImplementation(),
-            charms.metadataSigner()
+            charms.metadataSigner(),
+            charms.metadataSignerV16()
         );
     }
 

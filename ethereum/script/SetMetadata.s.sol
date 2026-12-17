@@ -46,7 +46,8 @@ contract SetMetadata is Script, ICharmsTypes {
         return message;
     }
 
-    /// @notice Publish the file. `signature` is 65 bytes, `r ‖ s ‖ v`, over `digest`.
+    /// @notice Publish the file. `signature` is the legacy signer's 65-byte `r ‖ s ‖ v` over
+    /// `digest`, or the 64-byte BIP-340 signature `METADATA_VK` returned with its `version`.
     function run(string memory path, address charms, uint64 version, bytes memory signature)
         external
     {

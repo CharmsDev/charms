@@ -15,6 +15,9 @@ import {CharmsMetadata} from "../src/libraries/CharmsMetadata.sol";
 /// @notice Anvil walk of tag-`t` `setMetadata`. Spell version stays 16.
 contract ShowMetadata is Script, ICharmsTypes {
     uint32 internal constant TAG_T = 0x74;
+    /// @dev x(G), the BIP-340 key of secret 1. This walk publishes only legacy versions.
+    bytes32 internal constant METADATA_SIGNER_V16 =
+        0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
 
     function run() external {
         uint256 deployerKey = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -38,7 +41,7 @@ contract ShowMetadata is Script, ICharmsTypes {
         CharmsInitializer initializer = new CharmsInitializer();
         address predicted = vm.computeCreateAddress(deployer, nonce + 4);
         CharmToken implementation = new CharmToken(ICharmsLedger(predicted));
-        Charms logic = new Charms(applier, address(implementation), signer);
+        Charms logic = new Charms(applier, address(implementation), signer, METADATA_SIGNER_V16);
         CharmsProxy proxy = new CharmsProxy(
             address(initializer), abi.encodeCall(CharmsInitializer.initialize, (deployer))
         );

@@ -8,6 +8,7 @@ import {CharmToken} from "../src/CharmToken.sol";
 import {Charms} from "../src/Charms.sol";
 import {ICharmToken, ICharms, ICharmsErrors} from "../src/interfaces/ICharms.sol";
 import {CharmsMetadata} from "../src/libraries/CharmsMetadata.sol";
+import {Bip340Signer} from "./utils/Bip340Signer.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
 
 contract MetadataTest is CharmsTestBase {
@@ -16,6 +17,7 @@ contract MetadataTest is CharmsTestBase {
     uint256 internal metadataKey;
 
     bytes32 internal constant IMAGE_HASH = bytes32(uint256(1));
+    uint64 internal constant V16 = uint64(1) << 63;
 
     string internal constant DEFAULT_URI =
         "data:application/json,%7B%22name%22%3A%22Charm%22%2C%22symbol%22%3A%22CHARM%22%2C%22decimals%22%3A0%7D";
@@ -40,7 +42,7 @@ contract MetadataTest is CharmsTestBase {
     function test_setMetadataPublishesFieldsAndContractUri() public {
         App memory coin = _app(T, "coin");
         Metadata memory metadata = _example();
-        bytes32 hash = _hash(metadata);
+        bytes32 hash = _metadataHash(metadata);
         CharmToken token = CharmToken(charms.ensureToken(coin));
 
         vm.expectEmit(true, false, false, true, address(charms));
@@ -251,7 +253,7 @@ contract MetadataTest is CharmsTestBase {
         assertEq(json, _json(charms.contractURI(coin)));
     }
 
-    function test_signatureIsValidOnAnotherChain() public {
+    function test_aLegacySignatureIsValidOnAnotherChain() public {
         App memory coin = _app(T, "coin");
         Metadata memory metadata = _example();
 
@@ -262,7 +264,7 @@ contract MetadataTest is CharmsTestBase {
         assertEq(charms.metadataVersion(coin), 1);
     }
 
-    function test_signatureIsValidOnAnotherProxy() public {
+    function test_aLegacySignatureIsValidOnAnotherProxy() public {
         App memory coin = _app(T, "coin");
         Metadata memory metadata = _example();
         bytes memory sig = _sign(coin, metadata, 1);
@@ -305,7 +307,7 @@ contract MetadataTest is CharmsTestBase {
     function test_eip191PrefixIsRejected() public {
         App memory coin = _app(T, "coin");
         Metadata memory metadata = _example();
-        bytes32 digest = CharmsMetadata.digest(_key(coin), 1, _hash(metadata));
+        bytes32 digest = CharmsMetadata.digest(_key(coin), 1, _metadataHash(metadata));
         bytes32 prefixed = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", digest));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(metadataKey, prefixed);
 
@@ -363,7 +365,7 @@ contract MetadataTest is CharmsTestBase {
     function test_setMetadataWithoutACloneEmitsOnlyFromTheProxy() public {
         App memory coin = _app(T, "coin");
         Metadata memory metadata = _example();
-        bytes32 hash = _hash(metadata);
+        bytes32 hash = _metadataHash(metadata);
 
         vm.recordLogs();
         charms.setMetadata(coin, metadata, 1, _sign(coin, metadata, 1));
@@ -428,6 +430,204 @@ contract MetadataTest is CharmsTestBase {
         assertEq(token.allowance(alice, address(0xBEEF)), 1);
     }
 
+    function test_aV16SignatureAtAProvenHeightPublishes() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 version = V16 + 900_000;
+        CharmToken token = CharmToken(charms.ensureToken(coin));
+        assertEq(charms.metadataSignerV16(), metadataSignerV16);
+
+        vm.expectEmit(true, false, false, true, address(charms));
+        emit ICharms.MetadataSet(_key(coin), version, _metadataHash(metadata));
+        charms.setMetadata(coin, metadata, version, _signV16(coin, metadata, version));
+
+        assertEq(token.name(), "Example");
+        assertEq(token.decimals(), 8);
+        assertEq(token.contractURI(), EXAMPLE_URI);
+        assertEq(charms.metadataVersion(coin), version);
+    }
+
+    function test_theVersionBitSplitsTheSigners() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+
+        charms.setMetadata(coin, metadata, V16 - 1, _sign(coin, metadata, V16 - 1));
+        assertEq(charms.metadataVersion(coin), V16 - 1);
+        charms.setMetadata(coin, metadata, V16, _signV16(coin, metadata, V16));
+        assertEq(charms.metadataVersion(coin), V16);
+    }
+
+    function test_v16FollowsLegacyAndNothingLowerFollowsV16() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        CharmToken token = CharmToken(charms.ensureToken(coin));
+        uint64 legacy = 1_767_225_600;
+        charms.setMetadata(coin, metadata, legacy, _sign(coin, metadata, legacy));
+
+        uint64 proven = V16 + 900_000;
+        metadata.name = "Proven";
+        charms.setMetadata(coin, metadata, proven, _signV16(coin, metadata, proven));
+        assertEq(charms.metadataVersion(coin), proven);
+
+        metadata.name = "Older";
+        bytes memory lower = _signV16(coin, metadata, proven - 1);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, metadata, proven - 1, lower);
+
+        bytes memory latestLegacy = _sign(coin, metadata, V16 - 1);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, metadata, V16 - 1, latestLegacy);
+
+        assertEq(token.name(), "Proven");
+        assertEq(charms.metadataVersion(coin), proven);
+    }
+
+    function test_aLegacySignatureCannotTakeAV16Version() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64[3] memory versions = [V16, V16 + 900_000, type(uint64).max];
+
+        for (uint256 i; i < versions.length; ++i) {
+            bytes memory sig = _sign(coin, metadata, versions[i]);
+            vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+            charms.setMetadata(coin, metadata, versions[i], sig);
+        }
+        assertEq(charms.metadataVersion(coin), 0);
+    }
+
+    function test_aV16SignatureCannotTakeALegacyVersion() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64[3] memory versions = [uint64(1), 1_767_225_600, V16 - 1];
+
+        for (uint256 i; i < versions.length; ++i) {
+            bytes memory sig = _signV16(coin, metadata, versions[i]);
+            vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+            charms.setMetadata(coin, metadata, versions[i], sig);
+        }
+        assertEq(charms.metadataVersion(coin), 0);
+    }
+
+    function test_aSignatureRecoveringNoSignerIsRejected() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        bytes memory legacy = abi.encodePacked(bytes32(0), bytes32(uint256(1)), uint8(27));
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, 1, legacy);
+
+        uint64 version = V16 + 1;
+        bytes32 digest = _metadataV16Digest(
+            coin, version, _metadataHash(metadata), block.chainid, address(charms)
+        );
+        (bytes32 r, bytes32 s) =
+            Bip340Signer.signAtInfinity(METADATA_V16_KEY, abi.encodePacked(digest));
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, version, bytes.concat(r, s));
+        assertEq(charms.metadataVersion(coin), 0);
+    }
+
+    function test_aV16SignatureIsRejectedOnAnotherChain() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 version = V16 + 1;
+        bytes memory sig = _signV16(coin, metadata, version);
+
+        vm.chainId(block.chainid + 1);
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, version, sig);
+
+        bytes memory forThisChain = _signV16(coin, metadata, version);
+        charms.setMetadata(coin, metadata, version, forThisChain);
+        assertEq(charms.metadataVersion(coin), version);
+    }
+
+    function test_aV16SignatureIsRejectedOnAnotherProxy() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 version = V16 + 1;
+        bytes memory sig = _signV16(coin, metadata, version);
+        Charms other = _deploy(16, ethVerifierPubkey);
+
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        other.setMetadata(coin, metadata, version, sig);
+        assertEq(other.metadataVersion(coin), 0);
+
+        charms.setMetadata(coin, metadata, version, sig);
+        assertEq(charms.metadataVersion(coin), version);
+    }
+
+    function test_aV16SignatureBindsTheSignerTheAppTheVersionAndTheMetadata() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 version = V16 + 1;
+        bytes memory sig = _signV16(coin, metadata, version);
+        bytes memory byAnotherKey = _signMetadataV16(
+            uint256(keccak256("another key")), coin, version, _metadataHash(metadata)
+        );
+        Metadata memory tampered = _example();
+        tampered.name = "Tampered";
+
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, version, byAnotherKey);
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(_app(T, "other"), metadata, version, sig);
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, version + 1, sig);
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, tampered, version, sig);
+
+        charms.setMetadata(coin, metadata, version, sig);
+        assertEq(charms.metadataVersion(coin), version);
+    }
+
+    function testFuzz_anyFlippedV16SignatureByteIsRejected(uint256 index, uint8 mask) public {
+        index = bound(index, 0, 63);
+        mask = uint8(bound(mask, 1, 255));
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 version = V16 + 1;
+        bytes memory sig = _signV16(coin, metadata, version);
+        sig[index] ^= bytes1(mask);
+
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, version, sig);
+    }
+
+    function test_aSignatureOfAnyOtherLengthIsRejected() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 proven = V16 + 1;
+        bytes memory legacy = _sign(coin, metadata, 1);
+        (, bytes32 r, bytes32 s) =
+            vm.sign(metadataKey, CharmsMetadata.digest(_key(coin), 1, _metadataHash(metadata)));
+
+        _expectInvalid(coin, metadata, 1, "");
+        _expectInvalid(coin, metadata, 1, bytes.concat(r, s));
+        _expectInvalid(coin, metadata, 1, bytes.concat(legacy, hex"00"));
+        _expectInvalid(coin, metadata, proven, "");
+        _expectInvalid(
+            coin, metadata, proven, bytes.concat(_signV16(coin, metadata, proven), hex"1b")
+        );
+        assertEq(charms.metadataVersion(coin), 0);
+    }
+
+    function _expectInvalid(
+        App memory app,
+        Metadata memory metadata,
+        uint64 version,
+        bytes memory sig
+    ) internal {
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(app, metadata, version, sig);
+    }
+
+    function _signV16(App memory app, Metadata memory metadata, uint64 version)
+        internal
+        returns (bytes memory)
+    {
+        return _signMetadataV16(METADATA_V16_KEY, app, version, _metadataHash(metadata));
+    }
+
     function _example() internal pure returns (Metadata memory) {
         return Metadata({
             name: "Example",
@@ -438,20 +638,6 @@ contract MetadataTest is CharmsTestBase {
             image: "ipfs://bafyexample",
             imageHash: IMAGE_HASH
         });
-    }
-
-    function _hash(Metadata memory metadata) internal pure returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                metadata.name,
-                metadata.symbol,
-                metadata.decimals,
-                metadata.description,
-                metadata.url,
-                metadata.image,
-                metadata.imageHash
-            )
-        );
     }
 
     function _json(string memory uri) internal pure returns (bytes memory) {
@@ -571,7 +757,7 @@ contract MetadataTest is CharmsTestBase {
         view
         returns (bytes memory)
     {
-        bytes32 digest = CharmsMetadata.digest(_key(app), version, _hash(metadata));
+        bytes32 digest = CharmsMetadata.digest(_key(app), version, _metadataHash(metadata));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(metadataKey, digest);
         return abi.encodePacked(r, s, v);
     }

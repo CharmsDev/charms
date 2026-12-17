@@ -19,7 +19,7 @@ abstract contract CharmsAuth is CharmsStorage, Initializable, UUPSUpgradeable, I
         super.upgradeToAndCall(newImplementation, data);
     }
 
-    function _authorizeUpgrade(address next) internal view override {
+    function _authorizeUpgrade(address next) internal view virtual override {
         if (msg.sender != admin) revert NotAdmin();
         address impl = _staticAddress(next, ICharms.tokenImplementation.selector);
         if (impl.code.length == 0) revert NoTokenImplementation();
