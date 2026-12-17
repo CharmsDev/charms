@@ -5,28 +5,22 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {console} from "forge-std/console.sol";
 
 import {CharmToken} from "../src/CharmToken.sol";
-import {CharmsApply} from "../src/CharmsApply.sol";
-import {CharmsInitializer} from "../src/CharmsInitializer.sol";
-import {ICharmsLedger} from "../src/interfaces/ICharms.sol";
 import {UtxoBody} from "../src/libraries/UtxoBody.sol";
 import {CharmsHarness} from "./invariant/CharmsHarness.sol";
 import {ACTORS, FIRST_VAULT, Handler, OPS, TOKENS, UNIT, VAULTS} from "./invariant/Handler.sol";
-import {Bip340Signer} from "./utils/Bip340Signer.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
 
 /// @notice CHIP-0020's phase-1 invariants for the supply, balance, and locked tables.
 contract InvariantsTest is CharmsTestBase {
+    bytes32 internal constant IMPLEMENTATION_SLOT =
+        bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
+
     CharmsHarness internal harness;
     Handler internal handler;
 
     function setUp() public override {
-        ethVerifierPubkey = Bip340Signer.pubkey(ETH_VERIFIER_KEY);
-        CharmsApply applier = new CharmsApply(16, ethVerifierPubkey);
-        (CharmsInitializer initializer, address predicted) = _beginBoot();
-        CharmToken token = new CharmToken(ICharmsLedger(predicted));
-        CharmsHarness impl = new CharmsHarness(applier, address(token), metadataSigner);
-        charms = _finishBoot(initializer, predicted, address(impl));
-        harness = CharmsHarness(payable(address(charms)));
+        super.setUp();
+        harness = new CharmsHarness();
         handler = new Handler(charms);
 
         bytes4[] memory ops = new bytes4[](OPS);
@@ -43,14 +37,16 @@ contract InvariantsTest is CharmsTestBase {
         targetSelector(FuzzSelector(address(handler), ops));
     }
 
-    function invariant_balanceOfIsTheSumOverLiveUtxos() public view {
+    function invariant_balanceOfIsTheSumOverLiveUtxos() public {
         uint256[TOKENS][ACTORS] memory ghost = handler.balances();
         for (uint256 a; a < ACTORS; ++a) {
             address owner = handler.actors(a);
             for (uint256 t; t < TOKENS; ++t) {
                 bytes32 key = _key(handler.tokenApp(t));
                 uint256 cached = charms.balanceOf(key, owner);
-                assertEq(cached, harness.utxoBalance(key, owner), "balanceOf is the UTXO records");
+                uint256 records =
+                    _readThroughHarness(abi.encodeCall(CharmsHarness.utxoBalance, (key, owner)));
+                assertEq(cached, records, "balanceOf is the UTXO records");
                 assertEq(cached, ghost[a][t], "balanceOf is the handler's live UTXOs");
             }
         }
@@ -127,11 +123,25 @@ contract InvariantsTest is CharmsTestBase {
         }
     }
 
-    function invariant_emptyUtxosListTheLivePlaceholders() public view {
+    function invariant_emptyUtxosListTheLivePlaceholders() public {
         uint256[ACTORS] memory ghost = handler.emptyCounts();
         for (uint256 a; a < ACTORS; ++a) {
-            assertEq(harness.emptyUtxoCount(handler.actors(a)), ghost[a], "live placeholders");
+            bytes memory call = abi.encodeCall(CharmsHarness.emptyUtxoCount, (handler.actors(a)));
+            assertEq(_readThroughHarness(call), ghost[a], "live placeholders");
         }
+    }
+
+    function _readThroughHarness(bytes memory call) internal returns (uint256) {
+        bytes32 implementation = vm.load(address(charms), IMPLEMENTATION_SLOT);
+        vm.store(address(charms), IMPLEMENTATION_SLOT, bytes32(uint256(uint160(address(harness)))));
+        (bool ok, bytes memory result) = address(charms).staticcall(call);
+        vm.store(address(charms), IMPLEMENTATION_SLOT, implementation);
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(result, 0x20), mload(result))
+            }
+        }
+        return abi.decode(result, (uint256));
     }
 
     function afterInvariant() public view {

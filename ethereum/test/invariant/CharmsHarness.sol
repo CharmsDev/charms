@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.37;
 
-import {Charms} from "../../src/Charms.sol";
-import {CharmsApply} from "../../src/CharmsApply.sol";
+import {CharmsStorage} from "../../src/CharmsStorage.sol";
 import {appKey} from "../../src/libraries/CharmTokenClone.sol";
 import {UtxoBody} from "../../src/libraries/UtxoBody.sol";
 import {UtxoList} from "../../src/libraries/UtxoList.sol";
 
-/// @notice `Charms` plus the views CHIP-0020 names for the invariant tests. A proxy over this
-/// contract runs them on the storage `_apply` writes, without reading the `balance` cache.
-contract CharmsHarness is Charms {
-    constructor(CharmsApply applier, address tokenImplementation_, address metadataSigner_)
-        Charms(applier, tokenImplementation_, metadataSigner_)
-    {}
-
+/// @notice The views CHIP-0020 names for the invariant tests, over the `Charms` storage layout.
+/// Behind the proxy they run on the storage `_apply` writes, without reading the `balance` cache.
+/// @dev `Charms` and these views together exceed EIP-170, so the test swaps this contract in for
+/// each read.
+contract CharmsHarness is CharmsStorage {
     function utxoBalance(bytes32 key, address owner) external view returns (uint256 sum) {
         UtxoList.List storage list = utxos[owner][key];
         bytes32 prev;
