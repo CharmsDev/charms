@@ -1,0 +1,20 @@
+name = "charms/cardano"
+version = "16.0.0"
+compiler = "v1.1.24"
+plutus = "v3"
+license = "MIT"
+description = "Charms v16 Plutus V3 validators for Cardano CNTs, Scrolls spends, and pre-v16 migration retirement"
+
+[repository]
+user = "CharmsDev"
+project = "charms"
+platform = "github"
+
+[[dependencies]]
+name = "aiken-lang/stdlib"
+version = "v4.0.0"
+source = "github"
+
+[config.default]
+# Unfinalized placeholder for local checks. U4 step 5 compiles with the revealed CARDANO_VKEY_HASH.
+cardano_vkey_hash = { bytes = "00000000000000000000000000000000000000000000000000000000", encoding = "hex" }
