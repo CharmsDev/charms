@@ -1,0 +1,195 @@
+type Signed = record {
+  // At least 1 on first deploy. On update, not lower than the stored version.
+  // An equal version replaces the module. 0xffffffff freezes the module.
+  version : nat32;
+  // Verifying scheme for `public_key`. Immutable for this VK.
+  signature_scheme : SignatureScheme;
+  // Verifying key for `signature_scheme`. Immutable for this VK.
+  public_key : blob;
+  // null on the first deploy. Some is BLAKE3 of the Wasm stored at `vk` on a replacement.
+  // A replacement that omits this is rejected before charging.
+  // null means the signature is BLAKE3(u32be(version) || new_hash). Some appends this hash.
+  previous_hash : opt blob;
+  // Developer signature of that message. fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and
+  // fn_dsa::DOMAIN_NONE (b"").
+  signature : blob;
+};
+type DeployRequest = record {
+  // WASI preview 1 command module, raw or gzipped (magic 0x1f 0x8b, up to 10 MiB decompressed).
+  wasm_module : blob;
+  // 32-byte module identifier: BLAKE3(decompressed wasm) when immutable, or
+  // BLAKE3(scheme_id || public_key) when updatable.
+  vk : blob;
+  // null deploys an immutable module. Some deploys or updates a developer-signed updatable module.
+  signed : opt Signed;
+};
+type DeployResponse = record {
+  // 32-byte module VK.
+  vk : blob;
+};
+type ModuleMetadata = variant {
+  Immutable;
+  Updatable : record {
+    version : nat32;
+    signature_scheme : SignatureScheme;
+    public_key : blob;
+    // BLAKE3 of the Wasm this signature replaced. null on a first deploy.
+    // null means the signature covers the version and the program hash.
+    previous_hash : opt blob;
+    signature : blob;
+  };
+};
+type ModuleMetadataRequest = record { vk : blob };
+type ModuleMetadataResult = variant { Ok : ModuleMetadata; Err : Error };
+type PublicKeyRequest = record {
+  vk : blob;
+  // 32-byte public label mixed into each scheme's signing-key derivation.
+  signing_nonce : blob;
+  // Non-empty set of signature schemes to derive public keys for (duplicates deduplicate).
+  schemes : vec SignatureScheme;
+};
+type PublicKeyResponse = record {
+  // Requested scheme public keys, ordered by ascending UTF-8 byte order of `scheme_id`.
+  keys : vec record { SignatureScheme; blob };
+  // 1280-byte Falcon-1024 signature from the canister attestation key (context
+  // `teevm/v0/public-keys`, HASH_ID_RAW) over the canonical `(vk, signing_nonce, canister_id, keys)`
+  // encoding.
+  attestation : blob;
+};
+type Error = variant {
+  InvalidModule : text;
+  ModuleNotFound;
+  KeyDerivationFailed : text;
+  // A key this call needs is still being fetched, or the operator has not provisioned the hedge
+  // secret yet; retry shortly.
+  NotReady;
+  GuestFailed : text;
+  InvalidArgument : text;
+  // The guest's stdout does not meet a requested scheme's requirement (e.g. ECDSA requires
+  // exactly 32 bytes).
+  InvalidOutput : text;
+  OutputTooLarge;
+  // The private input did not decrypt for this caller, VK, and nonce. `run` charges the
+  // reservation first and credits back the unused part, so the caller pays the base fee plus the
+  // instructions used. `provision` returns it when the sealed hedge secret does not open.
+  DecryptionFailed;
+  // Paid methods refuse the anonymous principal. The hedge methods refuse every non-controller.
+  Unauthorized : text;
+  // The ledger has no account for the caller. The caller must buy credits or be granted them.
+  NoCreditAccount;
+  // Ledger charge failed or reservation exceeded available balance or i64 limits.
+  BillingFailed : text;
+};
+type InitArgs = record {
+  // vetKD master key name: `key_1` in production, `test_key_1` for testing.
+  vetkd_key_name : text;
+};
+type PrepareError = record {
+  error : Error;
+  // Still set when the only problem is that the module is not deployed yet.
+  encryption_key : opt blob;
+};
+type PrepareRequest = record { vk : blob; nonce : blob };
+type PrepareResponse = record {
+  // HPKE (MLKEM1024-P384 hybrid, HKDF-SHA256, ChaCha20-Poly1305) public key, 1665 bytes.
+  encryption_key : blob;
+};
+type HedgeState = variant {
+  // The provisioning key is still being drawn; retry shortly.
+  WaitingForProvisioningKey;
+  // `provisioning_key` returns the key to seal S to.
+  AwaitingSecret;
+  // S is set. Rotating it requires a reinstall.
+  Ready;
+};
+type HedgeStatus = record {
+  state : HedgeState;
+  // `BLAKE3-KDF("teevm/v0/hedge-check", S)`, set when `state` is `Ready`.
+  check_value : opt blob;
+};
+// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and IC certificate.
+type AttestationKeyResponse = record {
+  // 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key.
+  public_key : blob;
+  // CBOR-encoded IC state-tree certificate binding `/canister/<canister_id>/certified_data` to
+  // `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+  certificate : blob;
+};
+type AttestationKeyResult = variant { Ok : AttestationKeyResponse; Err : Error };
+type DeployResult = variant { Ok : DeployResponse; Err : Error };
+// The 1665-byte MLKEM1024-P384 public key to seal S to.
+type ProvisioningKeyResult = variant { Ok : blob; Err : Error };
+type ProvisionResult = variant { Ok : HedgeStatus; Err : Error };
+type HedgeStatusResult = variant { Ok : HedgeStatus; Err : Error };
+type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
+type PublicKeyResult = variant { Ok : PublicKeyResponse; Err : Error };
+type RunResult = variant { Ok : RunResponse; Err : Error };
+type RunRequest = record {
+  vk : blob;
+  // 32-byte prepare nonce selecting the HPKE input key.
+  nonce : blob;
+  // Private input sealed to the `prepare` key for `(vk, nonce)` with the caller principal in `info`.
+  encrypted_input : blob;
+  // Non-empty set of signature schemes to sign stdout with (duplicates deduplicate).
+  schemes : vec SignatureScheme;
+  // 32-byte public label mixed into each scheme's signing-key derivation.
+  signing_nonce : blob;
+  // Optional expected stdout. Required (32 bytes, non-zero mod secp256k1 order) when `schemes`
+  // includes `Ecdsa_Secp256k1`. When present, stdout must match these exact bytes to be signed.
+  committed : opt blob;
+};
+// What each paid method costs, in microcents ($10⁻⁸). Only a new build changes them.
+type Prices = record {
+  deploy_base : nat64;
+  // Per byte of raw Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
+  deploy_per_byte : nat64;
+  prepare : nat64;
+  public_key : nat64;
+  run_base : nat64;
+  // The term is ceil(instructions * numerator / denominator), added to run_base.
+  run_instruction_numerator : nat64;
+  // 1,000,000 instructions, one megacycle.
+  run_instruction_denominator : nat64;
+};
+type RunResponse = record {
+  // Map from each requested scheme to its signature over `committed`, ordered by ascending UTF-8
+  // byte order of `scheme_id` (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`,
+  // `schnorr-secp256k1`).
+  signatures : vec record { SignatureScheme; blob };
+  // The guest's raw stdout, which is the signed message.
+  committed : blob;
+};
+type SignatureScheme = variant {
+  // fn-dsa-1024-v0-4-0: fn-dsa 0.4.0, degree 1024, domain fn_dsa::DOMAIN_NONE (b"").
+  // Run stdout and signed programs both use that domain. public_keys attestations
+  // use teevm/v0/public-keys.
+  // Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
+  // separate scheme with separate keys.
+  Fn_Dsa_1024_V0_4_0;
+  Ed25519;
+  // Raw 32-byte prehash (no extra SHA-256). Verifiers must check against a digest they computed themselves.
+  Ecdsa_Secp256k1;
+  // BIP-340.
+  Schnorr_Secp256k1;
+};
+service : (InitArgs) -> {
+  // Canister-wide Falcon-1024 attestation verifying key and IC state-tree certificate.
+  attestation_key : () -> (AttestationKeyResult) query;
+  // Deploys an immutable module (`signed` null), or deploys or updates a developer-signed module.
+  deploy : (DeployRequest) -> (DeployResult);
+  // Uncertified query reporting whether `vk` is immutable or updatable.
+  module_metadata : (ModuleMetadataRequest) -> (ModuleMetadataResult) query;
+  // Controller-only and uncharged.
+  hedge_status : () -> (HedgeStatusResult);
+  prepare : (PrepareRequest) -> (PrepareResult);
+  prices : () -> (Prices) query;
+  // Sets S from `sealed`, S sealed to the provisioning key for this canister. Controller-only and
+  // uncharged. S is write-once: provisioning the same S again returns `Ok` with the check value,
+  // and a different S is refused.
+  provision : (blob) -> (ProvisionResult);
+  // The key to seal S to. Controller-only and uncharged. The client verifies the certificate on
+  // this update's reply before it seals S.
+  provisioning_key : () -> (ProvisioningKeyResult);
+  public_keys : (PublicKeyRequest) -> (PublicKeyResult);
+  run : (RunRequest) -> (RunResult);
+}
