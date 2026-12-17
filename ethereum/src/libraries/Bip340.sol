@@ -4,6 +4,7 @@ pragma solidity 0.8.37;
 /// @notice BIP-340 Schnorr verification over secp256k1.
 /// @dev `ecrecover(-s*x(P), 27, x(P), -e*x(P))` recovers the address of `s*G - e*P`, with `P` the
 /// even-y point of the key. The signature holds when that is the address of `(r, even y)`.
+/// `ecrecover` fails for a key that `isValidPubkey` refuses, so `verify` needs no key check.
 library Bip340 {
     uint256 internal constant P =
         0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
@@ -18,7 +19,8 @@ library Bip340 {
         view
         returns (bool)
     {
-        return verifyBytes(pubkeyX, abi.encodePacked(message), r, s);
+        bytes32 challenge = sha256(abi.encode(CHALLENGE_TAG, CHALLENGE_TAG, r, pubkeyX, message));
+        return _verify(pubkeyX, challenge, r, s);
     }
 
     function verifyBytes(bytes32 pubkeyX, bytes memory message, bytes32 r, bytes32 s)
@@ -26,13 +28,21 @@ library Bip340 {
         view
         returns (bool)
     {
-        if (uint256(s) >= N || !isValidPubkey(pubkeyX)) return false;
+        bytes32 challenge =
+            sha256(abi.encodePacked(CHALLENGE_TAG, CHALLENGE_TAG, r, pubkeyX, message));
+        return _verify(pubkeyX, challenge, r, s);
+    }
+
+    function _verify(bytes32 pubkeyX, bytes32 challenge, bytes32 r, bytes32 s)
+        private
+        view
+        returns (bool)
+    {
+        if (uint256(s) >= N) return false;
         (bool onCurve, uint256 ry) = _liftX(uint256(r));
         if (!onCurve) return false;
         uint256 px = uint256(pubkeyX);
-        uint256 e = uint256(
-            sha256(abi.encodePacked(CHALLENGE_TAG, CHALLENGE_TAG, r, pubkeyX, message))
-        ) % N;
+        uint256 e = uint256(challenge) % N;
         address recovered = ecrecover(
             bytes32(mulmod(N - uint256(s), px, N)), 27, pubkeyX, bytes32(mulmod(N - e, px, N))
         );
