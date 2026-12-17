@@ -11,7 +11,7 @@ execution: code
 
 ## Goal capsule
 
-- **Objective.** Version 16 certifies spells with six WASI (`wasm32-wasip1`) teeVM guests: an immutable spell-checker (`SPELL_VK`, one immutable module per version) and five developer-signed updatable chain guests (Bitcoin Scrolls `SCROLLS_BITCOIN_VK`, Litecoin Scrolls `SCROLLS_LITECOIN_VK`, Cardano `CARDANO_VK` paired with one immutable repo-hosted Aiken validator `V16_CARDANO_SCRIPT`, Ethereum verifier `ETH_VERIFIER_VK`, and Ethereum metadata `METADATA_VK`). One client library (`charms`) calls teeVM directly as an authenticated ICP principal from Rust, a browser, Node, Bun, or a WASI CLI. Pre-v16 Groth16 proofs remain verifiable in `charms-spell-checker` and pre-v16 Cardano spends stay unchanged.
+- **Objective.** Version 16 certifies spells with six WASI (`wasm32-wasip1`) teeVM guests: an immutable spell-checker (`SPELL_VK`, one immutable module per version) and five developer-signed updatable chain guests (Bitcoin Scrolls `SCROLLS_BITCOIN_VK`, Litecoin Scrolls `SCROLLS_LITECOIN_VK`, Cardano `CARDANO_VK` paired with one immutable repo-hosted Aiken validator `V16_CARDANO_SCRIPT`, Ethereum verifier `ETH_VERIFIER_VK`, and Ethereum metadata `METADATA_VK`). One client library (`charms`) calls teeVM directly as an authenticated ICP principal from Rust, a browser, Node, Bun, or a WASI CLI. Proofs from v15 (the latest release) and all earlier released versions (v0 through v15 Groth16) remain recognized and verifiable in `charms-spell-checker`, and pre-v16 Cardano spends stay unchanged.
 - **Target runtime.** `teevm/teevm` main `b86b027cda6114fe59963fe49247d9cebde2b90b`.
 - **Stop conditions.** Stop if any guest exceeds teeVM's 40B instruction cap (covering pre-v16 Groth16, `public_keys` attestation, and Mithril verification in `charms-spell-checker`, plus Falcon-1024 verification in each chain guest). Do not invent teeVM APIs absent from the pinned runtime. Do not delete or upgrade canisters holding keys for pre-v16 outputs.
 - **Execution.** Design document only. Implementation lands in follow-up pull requests, and deployment follows U4.
@@ -29,7 +29,7 @@ Later sections refer to these values by name instead of restating them.
 | `SignatureScheme::Fn_Dsa_1024_V0_4_0` | `scheme_id = "fn-dsa-1024-v0-4-0"`, `fn-dsa = "=0.4.0"`, `HASH_ID_RAW`, `fn_dsa::DOMAIN_NONE` (`b""`), 1793 B pubkey, 1280 B sig, hedged via `raw_rand` | Sole scheme on `SPELL_VK`, developer deploys, `attestation_key` |
 | `SignatureScheme::Schnorr_Secp256k1` | `scheme_id = "schnorr-secp256k1"`, 32 B x-only BIP-340 pubkey, 64 B raw sig (`k256::schnorr::SigningKey::sign_raw`), hedged via `raw_rand`, `committed` enforced | `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `ETH_VERIFIER_VK`, `METADATA_VK` |
 | `SignatureScheme::Ed25519` | `scheme_id = "ed25519"`, 32 B pubkey, 64 B RFC 8032 sig over raw stdout, `committed` enforced | `CARDANO_VK` only |
-| `SPELL_VK` | 32 B, `BLAKE3(decompressed wasm)` (`signed: None`), one immutable module per spell-checker version. Replaces SP1 key `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9` in place. | `charms-lib/src/lib.rs`, `src/cli/spell.rs`, `charms-client`, current pin in all five chain guests |
+| `SPELL_VK` | 32 B, `BLAKE3(decompressed wasm)` (`signed: None`), one immutable module per spell-checker version | `charms-lib/src/lib.rs`, `src/cli/spell.rs`, `charms-client`, current pin in all five chain guests |
 | Developer deploy digest | First deploy (`previous_hash: None`) signs `BLAKE3(u32be(version) \|\| new_hash)` where `new_hash = BLAKE3(decompressed wasm)`. Any replacement (including `CARDANO_VK`'s bootstrap-to-production deploy) requires `previous_hash: Some(BLAKE3(stored_wasm))` and signs `BLAKE3(u32be(version) \|\| new_hash \|\| previous_hash)`. Omitting `previous_hash` on a replacement is rejected before charging. Signed under `Fn_Dsa_1024_V0_4_0`. Replacements permit `version >= stored.version` (an equal version replaces the module, bound to `previous_hash`, and only `< stored.version` is rejected). `version = 0xffffffff` (`u32::MAX`) freezes permanently against every later deploy, including another at `0xffffffff`. | `SCROLLS_BITCOIN_VK`, `SCROLLS_LITECOIN_VK`, `CARDANO_VK`, `ETH_VERIFIER_VK`, `METADATA_VK` |
 | `V16_FALCON_PUBKEY` | 1793 B key per spell-checker version from `public_keys(spell_vk, [0u8; 32], {Fn_Dsa_1024_V0_4_0})` (a new immutable `spell_vk` yields a new key) | Current pin in all five chain guests, accepted earlier pairs in later spell-checkers, and `charms` |
 | `attestation_key` | 1793 B key from `attestation_key()`, bound by CBOR tag 55799 IC `Certificate` over `/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" \|\| public_key)` | Verifies `public_keys` attestations (`DomainContext(b"teevm/v0/public-keys")`) |
@@ -56,7 +56,7 @@ teeVM deploys immutable and developer-signed updatable modules via `deploy(Deplo
 
 ### Spell-checker guest (`SPELL_VK`)
 
-Protocol version stays 16. Version 16 replaces the SP1 key on `main` (`charms-lib/src/lib.rs`) in place and rejects it.
+Protocol version is 16 (`CURRENT_VERSION = 16`), succeeding v15 (the latest release) while recognizing v15 and all earlier released versions (v0 through v15).
 
 - **Compiled pins (single normative list).** Each immutable `charms-spell-checker` binary compiles these constants into Wasm (keys supplied via stdin require a valid `attestation_key` signature):
   - Accepted earlier v16 `(spell_vk, falcon_pubkey)` pairs (empty on the initial v16 deploy; later versions embed the earlier versions they accept and omit revoked ones)
@@ -65,7 +65,7 @@ Protocol version stays 16. Version 16 replaces the SP1 key on `main` (`charms-li
   - `MITHRIL_NETWORK` and `MITHRIL_GENESIS_VK`
   - Bitcoin and Litecoin SPV checkpoints
   - teeVM canister ID and authenticated `attestation_key`
-- **Verification and stdout.** Accept `input.self_spell_vk` as the passed-through current VK. For v16 `prev_txs`, verify earlier accepted versions against their compiled `(spell_vk, falcon_pubkey)` pairs; when a previous proof's committed spell-checker VK equals `input.self_spell_vk`, `SpellProverInput` supplies that Falcon public key with its teeVM `public_keys(self_spell_vk, [0u8; 32], {Fn_Dsa_1024_V0_4_0})` attestation, and the guest verifies the attestation under the pinned `attestation_key` (binding the key to `self_spell_vk`, `[0u8; 32]`, and the pinned teeVM canister ID). Verify versions 0 through 15 under frozen Groth16 keys. Apply the Cardano virtual-spell rule (Cardano model), Mithril finality for Cardano beams, checkpoint-anchored SPV finality for Bitcoin and Litecoin beams, and creation-time `tx.scrolls` enforcement (Scrolls guest). After copying inputs and coins back, write deterministic CBOR `(input.self_spell_vk, spell)` matching `charms_lib::SPELL_VK`, `charms_client::tx::to_serialized_pv`, and Ethereum `SpellCodec.publicValues(spellVk, spellCbor)`.
+- **Verification and stdout.** Accept `input.self_spell_vk` as the passed-through current VK. For v16 `prev_txs`, verify earlier accepted versions against their compiled `(spell_vk, falcon_pubkey)` pairs; when a previous proof's committed spell-checker VK equals `input.self_spell_vk`, `SpellProverInput` supplies that Falcon public key with its teeVM `public_keys(self_spell_vk, [0u8; 32], {Fn_Dsa_1024_V0_4_0})` attestation, and the guest verifies the attestation under the pinned `attestation_key` (binding the key to `self_spell_vk`, `[0u8; 32]`, and the pinned teeVM canister ID). Verify released versions 0 through 15 under frozen Groth16 keys. Apply the Cardano virtual-spell rule (Cardano model), Mithril finality for Cardano beams, checkpoint-anchored SPV finality for Bitcoin and Litecoin beams, and creation-time `tx.scrolls` enforcement (Scrolls guest). After copying inputs and coins back, write deterministic CBOR `(input.self_spell_vk, spell)` matching `charms_lib::SPELL_VK`, `charms_client::tx::to_serialized_pv`, and Ethereum `SpellCodec.publicValues(spellVk, spellCbor)`.
 - **Signing call.** One `run` on the target spell-checker `SPELL_VK` with `schemes: {Fn_Dsa_1024_V0_4_0}`, `signing_nonce: [0u8; 32]`, and `committed: None` returns the Falcon-1024 proof in `response.signatures[&Fn_Dsa_1024_V0_4_0]`.
 
 ### Scrolls guest (Bitcoin)
@@ -168,7 +168,7 @@ One crate, `charms`, targets Rust, a Wasm module or component (browser, Node, Bu
 
 ### Pre-v16 proofs
 
-- `charms-spell-checker` links `verify_snark_proof` (guest builds only) with frozen Groth16 keys for versions 0 through 15.
+- `charms-spell-checker` links `verify_snark_proof` (guest builds only) with frozen Groth16 keys, recognizing and verifying proofs from v15 (the latest release) and all earlier released versions (v0 through v15).
 - Local parsing in `charms` handles display only, while `charms-spell-checker` verifies pre-v16 proofs cryptographically when spent or referenced by v16.
 - Pre-v16 Scrolls canisters stay untouched for pre-v16 spends. Pre-v16 Cardano spends stay unchanged (`CHARMS_APP_PROXY_SCRIPT`, `V15_NFT_TX_HASH:0`, `SCROLLS_WITHDRAW_SCRIPT_HASH`, `scrolls_cardano.sign`, permutation in withdraw-0 redeemer).
 - Pre-v16 Cardano CNTs migrate in one transaction (Cardano model). `Charms.setMetadata` keeps legacy ECDSA recovery ordered via `version > rec.version` (Ethereum model).
@@ -300,7 +300,7 @@ Out of scope:
   10. Paste the finalized production keys into `charms`, `CharmsApply` (`ETH_VERIFIER_PUBKEY`), and `Charms.setMetadata` (`METADATA_SIGNER_V16_PUBKEY`), then call `upgradeToAndCall` on the Ethereum proxy.
   11. Leave pre-v16 Scrolls canisters untouched.
   12. For a later `charms-spell-checker` version, deploy a new immutable module (`signed: None`, embedding accepted earlier `(spell_vk, falcon_pubkey)` pairs and omitting any revoked earlier version), read its Falcon public key via `public_keys`, and update the five chain guests via F6 to pin the new current `(SPELL_VK, V16_FALCON_PUBKEY)`; updates to chain-guest spell extraction also run F6.
-- **Verification.** Search for the replaced SP1 v16 key `0x00764be8...` finds no remaining references.
+- **Verification.** Docs and runbook match the six-guest v16 architecture, finalized production keys, and deploy sequence.
 
 ## Verification contract
 
@@ -310,6 +310,6 @@ Implementation pull requests run `cargo test` for workspace and guests, Wasm and
 
 - U1 through U4 are landed.
 - AE1 through AE10 pass.
-- Versions 0 through 15 still verify in `charms-spell-checker`. Version 16 rejects the SP1 key `0x00764be8...` currently on `main`.
+- Proofs from v15 (the latest release) and all earlier released versions (v0 through v15) verify in `charms-spell-checker` under frozen Groth16 keys, and version 16 verifies under the deployed teeVM `SPELL_VK` and Falcon-1024 keys.
 - No implementation diff deploys a canister or contract, commits a secret, or guesses an unfinalized production key.
 - The runbook is written and unrun unless executed outside these pull requests.
