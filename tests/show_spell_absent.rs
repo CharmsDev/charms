@@ -30,9 +30,21 @@ fn wasmtime(args: &[&str]) -> Command {
     let mut cmd = Command::new(wasmtime);
     cmd.arg("run")
         .arg("-S")
-        .arg("cli,http,p3,inherit-env=y")
+        .arg("cli,http,p3")
         .arg(&component);
     cmd.args(args);
+    // A runner proxy would send the loopback probe somewhere else.
+    for name in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("NO_PROXY", "127.0.0.1,localhost");
     cmd
 }
 
@@ -156,7 +168,9 @@ fn the_component_posts_cbor_over_wasi_http() {
             match listener.accept() {
                 Ok(conn) => break conn,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if start.elapsed() > std::time::Duration::from_secs(10) {
+                    // The debug component is large, so CI can spend most of this
+                    // window loading it before the HTTP client connects.
+                    if start.elapsed() > std::time::Duration::from_secs(60) {
                         return String::from("timed out waiting for the component");
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
