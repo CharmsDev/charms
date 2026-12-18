@@ -44,6 +44,7 @@ fn show_spell(chain: &str, tx: &str, json: bool) -> Output {
     wasmtime(&args).output().expect("run charms")
 }
 
+#[cfg(unix)]
 #[test]
 fn the_host_program_writes_a_private_app_key() {
     use std::os::unix::fs::PermissionsExt;
@@ -148,8 +149,23 @@ fn a_piped_spell_is_read_from_stdin() {
 fn the_component_posts_cbor_over_wasi_http() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
+        let start = std::time::Instant::now();
+        let (mut sock, _) = loop {
+            match listener.accept() {
+                Ok(conn) => break conn,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > std::time::Duration::from_secs(10) {
+                        return String::from("timed out waiting for the component");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return format!("accept failed: {error}"),
+            }
+        };
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
         let mut buf = vec![0; 8192];
         let n = sock.read(&mut buf).unwrap_or(0);
         let req = String::from_utf8_lossy(&buf[..n]).to_string();

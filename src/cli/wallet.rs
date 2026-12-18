@@ -1,11 +1,20 @@
-use crate::{cli::WalletListParams, tx};
-use anyhow::{Result, ensure};
+use crate::cli::WalletListParams;
+#[cfg(not(target_os = "wasi"))]
+use crate::tx;
+use anyhow::Result;
+#[cfg(not(target_os = "wasi"))]
+use anyhow::ensure;
+#[cfg(not(target_os = "wasi"))]
 use bitcoin::Transaction;
+#[cfg(not(target_os = "wasi"))]
 use charms_client::{NormalizedCharms, bitcoin_tx::BitcoinTx, tx::Tx};
+#[cfg(not(target_os = "wasi"))]
 use charms_data::{App, Data, TxId, UtxoId};
+#[cfg(not(target_os = "wasi"))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_os = "wasi"))]
 use std::process::Command;
+#[cfg(not(target_os = "wasi"))]
 use std::{collections::BTreeMap, str::FromStr};
 
 pub trait List {
@@ -14,6 +23,7 @@ pub trait List {
 
 pub struct WalletCli {}
 
+#[cfg(not(target_os = "wasi"))]
 #[derive(Debug, Deserialize)]
 struct BListUnspentItem {
     txid: String,
@@ -23,6 +33,7 @@ struct BListUnspentItem {
     solvable: bool,
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[derive(Debug, Serialize)]
 struct OutputWithCharms {
     utxo_id: UtxoId,
@@ -31,6 +42,7 @@ struct OutputWithCharms {
     charms: BTreeMap<String, Data>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 type ParsedCharms = BTreeMap<App, Data>;
 
 impl List for WalletCli {
@@ -115,6 +127,7 @@ impl List for WalletCli {
 
 /// Convert NormalizedCharms (u32-indexed) to ParsedCharms (App-keyed)
 /// by looking up each app index in the sorted app list.
+#[cfg(not(target_os = "wasi"))]
 fn parsed_charms(n_charms: &NormalizedCharms, apps: &[App]) -> ParsedCharms {
     n_charms
         .iter()
@@ -122,26 +135,19 @@ fn parsed_charms(n_charms: &NormalizedCharms, apps: &[App]) -> ParsedCharms {
         .collect()
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn get_tx(txid: &str) -> Result<Transaction> {
-    #[cfg(target_os = "wasi")]
-    {
-        let _ = txid;
-        anyhow::bail!("`wallet list` starts bitcoin-cli on the host");
-    }
-    #[cfg(not(target_os = "wasi"))]
-    {
-        let output = Command::new("bitcoin-cli")
-            .args(&["getrawtransaction", txid])
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "bitcoin-cli getrawtransaction failed"
-        );
-        let tx_hex = String::from_utf8(output.stdout)?;
-        let tx_hex = tx_hex.trim();
-        let tx = bitcoin::consensus::encode::deserialize_hex(&(tx_hex))?;
-        Ok(tx)
-    }
+    let output = Command::new("bitcoin-cli")
+        .args(&["getrawtransaction", txid])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "bitcoin-cli getrawtransaction failed"
+    );
+    let tx_hex = String::from_utf8(output.stdout)?;
+    let tx_hex = tx_hex.trim();
+    let tx = bitcoin::consensus::encode::deserialize_hex(&(tx_hex))?;
+    Ok(tx)
 }
 
 pub const MIN_SATS: u64 = 1000;

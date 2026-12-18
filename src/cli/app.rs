@@ -4,12 +4,15 @@ use charms_data::{AppSignature, B32};
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(not(target_os = "wasi"))]
-use std::process::{Command, Stdio};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
+};
+#[cfg(not(target_os = "wasi"))]
+use std::{
+    io,
+    process::{Command, Stdio},
 };
 
 const APP_KEY_FILE: &str = ".charms/app-key.json";

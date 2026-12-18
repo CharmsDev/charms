@@ -8,7 +8,8 @@
 use anyhow::{Context, Result, bail};
 use std::{
     env,
-    path::PathBuf,
+    ffi::OsString,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -34,12 +35,13 @@ fn dispatch() -> Result<i32> {
             }
         };
     }
-    let status = Command::new(wasmtime())
-        .arg("run")
-        .arg("-S")
-        .arg("cli,http,p3,inherit-env=y")
-        .arg("--dir")
-        .arg("/")
+    let mut command = Command::new(wasmtime());
+    command.arg("run").arg("-S").arg("cli,http,p3");
+    command.args(guest_env());
+    for dir in preopen_dirs(&args) {
+        command.arg("--dir").arg(dir);
+    }
+    let status = command
         .arg(component()?)
         .args(&args)
         .stdin(Stdio::inherit())
@@ -61,6 +63,48 @@ fn runs_on_the_host(args: &[String]) -> bool {
         (Some("wallet"), _) => true,
         _ => false,
     }
+}
+
+/// The working directory, plus the parent of each absolute path argument.
+/// The component does not receive the rest of the filesystem.
+fn preopen_dirs(args: &[String]) -> Vec<PathBuf> {
+    let mut dirs = vec![env::current_dir().unwrap_or_else(|_| PathBuf::from("."))];
+    for arg in args {
+        let path = Path::new(arg);
+        if !path.is_absolute() {
+            continue;
+        }
+        let dir = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent().unwrap_or(Path::new("")).to_path_buf()
+        };
+        if dir.as_os_str().is_empty() || dir == Path::new("/") {
+            continue;
+        }
+        if dir.is_dir() {
+            dirs.push(dir);
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// Environment the component reads. Other host variables stay outside the sandbox.
+fn guest_env() -> Vec<OsString> {
+    const NAMES: &[&str] = &["CHARMS_ICP_IDENTITY", "RUST_LOG", "RUST_LOGGER"];
+    let mut args = Vec::new();
+    for (key, value) in env::vars() {
+        if NAMES.contains(&key.as_str()) || key.starts_with("CHARMS_V16_") {
+            args.push(OsString::from("--env"));
+            let mut pair = OsString::from(key);
+            pair.push("=");
+            pair.push(value);
+            args.push(pair);
+        }
+    }
+    args
 }
 
 fn wasmtime() -> String {

@@ -84,10 +84,12 @@ impl SpellCli {
         } else {
             None
         };
+        // Read once. Ethereum checks the same spell again, and stdin cannot be read twice.
+        let spell_bytes = read_spell(&params.spell)?;
         if params.chain == Chain::Ethereum {
-            let spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&params.spell)?)?;
+            let spell: NormalizedSpell = serde_yaml::from_slice(&spell_bytes)?;
             if spell.tx.ins.as_ref().is_none_or(|ins| ins.is_empty()) {
-                println!("{}", ethereum_placeholder_json(&params)?);
+                println!("{}", ethereum_placeholder_from(&params, &spell_bytes)?);
                 return Ok(None);
             }
             ensure!(
@@ -150,7 +152,6 @@ impl SpellCli {
         }
 
         let SpellProveParams {
-            spell,
             payload,
             output: format,
             private_inputs,
@@ -175,7 +176,7 @@ impl SpellCli {
             .map(|utxo| UtxoId::from_str(&utxo))
             .transpose()?;
 
-        let norm_spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&spell)?)?;
+        let norm_spell: NormalizedSpell = serde_yaml::from_slice(&spell_bytes)?;
 
         let app_private_inputs = private_inputs
             .map(|p| read_private_inputs(&p))
@@ -533,7 +534,12 @@ fn format_ethereum_txs(txs: &[Tx], fee: Option<&Eip1559Fee>) -> Result<String> {
     Ok(format!("0x{}", hex::encode(raw)))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ethereum_placeholder_json(params: &SpellProveParams) -> Result<String> {
+    ethereum_placeholder_from(params, &read_spell(&params.spell)?)
+}
+
+fn ethereum_placeholder_from(params: &SpellProveParams, spell_bytes: &[u8]) -> Result<String> {
     ensure!(
         params.change_address.is_none(),
         "--change-address is not used for an Ethereum placeholder"
@@ -589,7 +595,7 @@ pub(crate) fn ethereum_placeholder_json(params: &SpellProveParams) -> Result<Str
             .as_deref()
             .context("--charms is required for --chain ethereum")?,
     )?;
-    let spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&params.spell)?)?;
+    let spell: NormalizedSpell = serde_yaml::from_slice(spell_bytes)?;
     let plan = charms_client::ethereum_tx::plan_placeholder(
         &spell,
         &charms_client::ethereum_tx::PlaceholderRequest {
