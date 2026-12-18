@@ -1615,8 +1615,6 @@ dependencies = [
  "pallas-addresses 1.4.0",
  "pallas-codec 1.4.0",
  "pallas-crypto 1.4.0",
- "pallas-primitives 1.4.0",
- "pallas-txbuilder",
  "proptest",
  "proptest-derive",
  "rand_chacha 0.10.0",
@@ -4698,19 +4696,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pallas-primitives"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd1f296363961ee9e62a0979ee03d425aae8247d54705dc5efe07a4e06c11aa4"
-dependencies = [
- "hex",
- "pallas-codec 1.4.0",
- "pallas-crypto 1.4.0",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "pallas-traverse"
 version = "0.35.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4721,44 +4706,10 @@ dependencies = [
  "pallas-addresses 0.35.1",
  "pallas-codec 0.35.1",
  "pallas-crypto 0.35.1",
- "pallas-primitives 0.35.1",
+ "pallas-primitives",
  "paste",
  "serde",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "pallas-traverse"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbb8352327793e8f6d614b3026a9de6bbc2f6bf0ecbf236f2fcf9ef8a4aafc12"
-dependencies = [
- "hex",
- "itertools 0.14.0",
- "pallas-addresses 1.4.0",
- "pallas-codec 1.4.0",
- "pallas-crypto 1.4.0",
- "pallas-primitives 1.4.0",
- "paste",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "pallas-txbuilder"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad0b77784383398d2ba3c4467884ce8599dadffc15da1402e70e98a663441b66"
-dependencies = [
- "hex",
- "pallas-addresses 1.4.0",
- "pallas-codec 1.4.0",
- "pallas-crypto 1.4.0",
- "pallas-primitives 1.4.0",
- "pallas-traverse 1.4.0",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7085,8 +7036,8 @@ dependencies = [
  "pallas-addresses 0.35.1",
  "pallas-codec 0.35.1",
  "pallas-crypto 0.35.1",
- "pallas-primitives 0.35.1",
- "pallas-traverse 0.35.1",
+ "pallas-primitives",
+ "pallas-traverse",
  "peg",
  "pretty 0.11.3",
  "secp256k1 0.26.0",
