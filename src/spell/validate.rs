@@ -267,6 +267,7 @@ fn read_pre_v16_spells_unverified(
     for tx in prev_txs {
         if let Ok(mut spell) = extract_spell_for_display(tx)
             && spell.version < CURRENT_VERSION
+            && outputs_reference_listed_apps(&spell)
         {
             spell.tx.coins = Some(tx.all_coin_outs(&spell)?);
             plain_cardano.remove(&tx.tx_id());
@@ -274,6 +275,15 @@ fn read_pre_v16_spells_unverified(
         }
     }
     Ok(())
+}
+
+fn outputs_reference_listed_apps(spell: &NormalizedSpell) -> bool {
+    let apps = spell.app_public_inputs.len() as u32;
+    spell
+        .tx
+        .outs
+        .iter()
+        .all(|charms| charms.keys().all(|&index| index < apps))
 }
 
 /// Cheap structural checks that need no teeVM calls. Run before any paid `public_keys` lookup so
@@ -823,6 +833,78 @@ app_public_inputs: {}
             prev_spells[&id].0.tx.outs[0],
             extract_spell_for_display(&v12).unwrap().tx.outs[0]
         );
+    }
+
+    #[test]
+    fn an_unverified_legacy_spell_with_an_unknown_app_index_stays_charmless() {
+        let mut carried = NormalizedSpell::default();
+        carried.version = 12;
+        carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&1u64))])];
+        let payload = util::write(&(&carried, Vec::<u8>::new())).unwrap();
+        let tx = Tx::Bitcoin(BitcoinTx::Simple(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x61; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: mainnet_p2wpkh(),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: crate::tx::bitcoin_tx::spell_op_return(&payload).unwrap(),
+                },
+            ],
+        }));
+        let shown = extract_spell_for_display(&tx).unwrap();
+        assert_eq!(shown.version, 12);
+        assert!(shown.app_public_inputs.is_empty());
+        assert!(shown.tx.outs[0].contains_key(&0));
+
+        let mut prev_spells = charms_client::prev_spells(
+            std::slice::from_ref(&tx),
+            &charms_lib::SPELL_VK,
+            &NormalizedSpell::default(),
+            &charms_lib::compiled_pins(),
+        )
+        .unwrap();
+        let mut plain_cardano = BTreeSet::new();
+        read_pre_v16_spells_unverified(
+            std::slice::from_ref(&tx),
+            &mut prev_spells,
+            &mut plain_cardano,
+        )
+        .unwrap();
+        assert!(
+            prev_spells[&tx.tx_id()]
+                .0
+                .tx
+                .outs
+                .iter()
+                .all(|charms| charms.is_empty())
+        );
+
+        let mut spend = NormalizedSpell::default();
+        spend.tx.ins = Some(vec![UtxoId(tx.tx_id(), 0)]);
+        spend.tx.outs = vec![NormalizedCharms::new()];
+        spend.tx.coins = Some(vec![NativeOutput {
+            amount: 1_000,
+            dest: vec![0x51],
+            content: None,
+        }]);
+        let built = charms_client::to_tx(
+            &spend,
+            &prev_spells,
+            &BTreeMap::new(),
+            std::slice::from_ref(&tx),
+        );
+        assert!(built.ins[0].1.is_empty());
+        assert_eq!(built.coin_ins.unwrap()[0].amount, 10_000);
     }
 
     fn funding_tx(seed: u8) -> Tx {
