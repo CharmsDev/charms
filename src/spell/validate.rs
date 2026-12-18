@@ -777,9 +777,9 @@ app_public_inputs: {}
         validate(&mut request).unwrap();
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "pre-v16-groth16")]
     #[test]
-    fn a_native_build_verifies_v12_proofs() {
+    fn a_build_with_groth16_verifies_v12_proofs() {
         let v12 = v12_tx();
         let request = v12_transfer(&v12);
         let prev_spells = charms_client::prev_spells(

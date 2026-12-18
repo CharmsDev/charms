@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 struct AppPrivateInputs(#[serde_as(as = "BTreeMap<DisplayFromStr, _>")] BTreeMap<App, Data>);
 
 pub fn read_private_inputs(path: &std::path::Path) -> anyhow::Result<BTreeMap<App, Data>> {
-    let data = std::fs::read(path)?;
+    let data = std::fs::read(crate::utils::open_path(path))?;
     let inputs: AppPrivateInputs = serde_yaml::from_slice(&data)?;
     Ok(inputs.0)
 }

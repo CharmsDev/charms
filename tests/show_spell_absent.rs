@@ -1,16 +1,93 @@
-use std::process::{Command, Output};
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
 
 const NO_SPELL: &str = "No spell found in the transaction";
 
 const BITCOIN_TX: &str = "0100000001c997a5e56e104102fa209c6a852dd90660a20b2d9c352423edce25857fcd3704000000004847304402204e45e16932b8af514961a1d3a1a25fdf3f4f7732e9d624c6c61548ab5fb8cd410220181522ec8eca07de4860a4acdd12909d831cc56cbbac4622082221a8768d1d0901ffffffff0200ca9a3b00000000434104ae1a62fe09c5f51b13905f07f06b99a2f7159b2225f374cd378d71302fa28414e7aab37397f554a7df5f142c21c1b7303b8a0626f1baded5c72a704f7e6cd84cac00286bee0000000043410411db93e1dcdb8a016b49840f8c53bc1eb68a382e97b1482ecad7b148a6909a5cb2e0eaddfb84ccf9744464f82e160bfa9b8b64f9d4c03f999b8643f656b412a3ac00000000";
 
-fn show_spell(chain: &str, tx: &str, json: bool) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_charms"));
-    cmd.args(["tx", "show-spell", "--chain", chain, "--tx", tx]);
-    if json {
-        cmd.arg("--json");
+fn component() -> PathBuf {
+    if let Ok(path) = std::env::var("CHARMS_COMPONENT") {
+        return PathBuf::from(path);
     }
-    cmd.output().expect("run charms")
+    let target = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    target.join("wasm32-wasip3/debug/examples/charms.wasm")
+}
+
+fn wasmtime(args: &[&str]) -> Command {
+    let component = component();
+    assert!(
+        component.is_file(),
+        "missing {}: cargo build --target wasm32-wasip3 --no-default-features --features component --example charms",
+        component.display()
+    );
+    let wasmtime = std::env::var("WASMTIME").unwrap_or_else(|_| "wasmtime".to_string());
+    let mut cmd = Command::new(wasmtime);
+    cmd.arg("run")
+        .arg("-S")
+        .arg("cli,http,p3")
+        .arg(&component);
+    cmd.args(args);
+    // A runner proxy would send the loopback probe somewhere else.
+    for name in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("NO_PROXY", "127.0.0.1,localhost");
+    cmd
+}
+
+fn show_spell(chain: &str, tx: &str, json: bool) -> Output {
+    let mut args = vec!["tx", "show-spell", "--chain", chain, "--tx", tx];
+    if json {
+        args.push("--json");
+    }
+    wasmtime(&args).output().expect("run charms")
+}
+
+#[cfg(unix)]
+#[test]
+fn the_host_program_writes_a_private_app_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("charms-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("key.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_charms"))
+        .args(["app", "keygen", "--out"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "mode {mode:o}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_host_program_starts_bitcoin_cli() {
+    let out = Command::new(env!("CARGO_BIN_EXE_charms"))
+        .args(["wallet", "list"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("operation not supported"), "{err}");
 }
 
 fn charm_token_transfer() -> String {
@@ -21,7 +98,10 @@ fn charm_token_transfer() -> String {
     .expect("transfer fixture")
 }
 
+/// The CLI is the wasip3 component, not a Cargo bin. `cargo test --workspace` skips this.
+/// CI builds the example, then runs `cargo test --test show_spell_absent -- --ignored`.
 #[test]
+#[ignore = "needs target/wasm32-wasip3/debug/examples/charms.wasm"]
 fn a_charm_token_transfer_matches_a_bitcoin_transaction_with_no_spell() {
     let transfer = charm_token_transfer();
     for json in [false, true] {
@@ -51,4 +131,75 @@ fn a_charm_token_transfer_matches_a_bitcoin_transaction_with_no_spell() {
         );
         assert_eq!(bitcoin.stderr, ethereum.stderr, "stderr {json}");
     }
+}
+
+/// The CLI is the wasip3 component. `cargo test --workspace` skips these.
+/// CI builds the example, then runs `cargo test --test show_spell_absent -- --ignored`.
+#[test]
+#[ignore = "needs the wasip3 component"]
+fn a_piped_spell_is_read_from_stdin() {
+    let mut child = wasmtime(&["spell", "check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"version: 16\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("/dev/stdin"), "{err}");
+    assert!(!err.to_ascii_lowercase().contains("no such file"), "{err}");
+}
+
+#[test]
+#[ignore = "needs the wasip3 component"]
+fn the_component_posts_cbor_over_wasi_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let (mut sock, _) = loop {
+            match listener.accept() {
+                Ok(conn) => break conn,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // The debug component is large, so CI can spend most of this
+                    // window loading it before the HTTP client connects.
+                    if start.elapsed() > std::time::Duration::from_secs(60) {
+                        return String::from("timed out waiting for the component");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return format!("accept failed: {error}"),
+            }
+        };
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        let mut buf = vec![0; 8192];
+        let n = sock.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let _ =
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        req
+    });
+    let url = format!("http://127.0.0.1:{port}/probe");
+    let out = wasmtime(&["util", "http-probe", "--url", &url])
+        .output()
+        .unwrap();
+    let req = server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("200 "), "{stdout}");
+    let req_lower = req.to_ascii_lowercase();
+    assert!(req_lower.contains("post "), "{req}");
+    assert!(req_lower.contains("application/cbor"), "{req}");
 }

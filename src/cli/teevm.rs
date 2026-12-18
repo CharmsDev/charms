@@ -38,7 +38,7 @@ pub struct DeveloperKey {
 }
 
 pub fn keygen(out: &Path) -> Result<()> {
-    let (secret_key, public_key) = keygen_falcon_1024(&mut bitcoin::secp256k1::rand::thread_rng());
+    let (secret_key, public_key) = keygen_falcon_1024(&mut crate::utils::os_rng()?);
     let key = DeveloperKey {
         scheme: SignatureScheme::Fn_Dsa_1024_V0_4_0,
         public_key: hex::encode(&public_key),
@@ -117,7 +117,7 @@ pub fn sign_deploy(
                 version,
                 &wasm_module,
                 previous_hash,
-                &mut bitcoin::secp256k1::rand::thread_rng(),
+                &mut crate::utils::os_rng()?,
             )?;
             (signed.vk(), Some(signed))
         }
@@ -135,7 +135,8 @@ pub fn sign_deploy(
          that relays it to teeVM by inter-canister call",
         encoded.len()
     );
-    fs::write(out, encoded).with_context(|| format!("failed to write {}", out.display()))?;
+    fs::write(crate::utils::open_path(out), encoded)
+        .with_context(|| format!("failed to write {}", out.display()))?;
     Ok(vk)
 }
 
@@ -151,7 +152,8 @@ fn smaller_encoding(wasm_module: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 fn read_wasm(path: &Path) -> Result<Vec<u8>> {
-    let wasm = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let wasm = fs::read(crate::utils::open_path(path))
+        .with_context(|| format!("failed to read {}", path.display()))?;
     ensure!(
         wasm.starts_with(WASM_MAGIC),
         "{} is not a decompressed Wasm module",
@@ -162,7 +164,8 @@ fn read_wasm(path: &Path) -> Result<Vec<u8>> {
 
 fn read_key(path: &Path) -> Result<DeveloperKey> {
     let key: DeveloperKey = serde_json::from_slice(
-        &fs::read(path).with_context(|| format!("failed to read {}", path.display()))?,
+        &fs::read(crate::utils::open_path(path))
+            .with_context(|| format!("failed to read {}", path.display()))?,
     )
     .with_context(|| format!("{} is not a teeVM developer key", path.display()))?;
     ensure!(
@@ -175,8 +178,8 @@ fn read_key(path: &Path) -> Result<DeveloperKey> {
 
 /// A developer key file or a hex Falcon-1024 public key.
 fn read_public_key(path: &Path) -> Result<Vec<u8>> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let text = fs::read_to_string(crate::utils::open_path(path))
+        .with_context(|| format!("failed to read {}", path.display()))?;
     let hex_key = match serde_json::from_str::<DeveloperKey>(&text) {
         Ok(key) => key.public_key,
         Err(_) => text.trim().to_string(),

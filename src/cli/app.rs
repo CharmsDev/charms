@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use charms_app_runner::AppRunner;
 use charms_data::{AppSignature, B32};
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr};
@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
+};
+#[cfg(not(target_os = "wasi"))]
+use std::{
+    io,
     process::{Command, Stdio},
 };
 
@@ -24,52 +28,144 @@ fn signatures_path_for_wasm(wasm_path: impl AsRef<Path>) -> PathBuf {
 }
 
 pub fn new(name: &str) -> Result<()> {
-    if !Command::new("which")
-        .args(&["cargo-generate"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?
-        .success()
+    #[cfg(target_os = "wasi")]
     {
-        Command::new("cargo")
-            .args(&["install", "cargo-generate"])
-            .stdout(Stdio::null())
-            .status()?;
+        let _ = name;
+        anyhow::bail!(
+            "`app new` starts cargo on the host. Run the host `charms` program, not the component"
+        );
     }
-    let status = Command::new("cargo")
-        .args(&[
-            "generate",
-            "--git=https://github.com/CharmsDev/charms-app",
-            "--name",
-            name,
-        ])
-        .status()?;
-    ensure!(status.success());
-    Ok(())
+    #[cfg(not(target_os = "wasi"))]
+    {
+        if !Command::new("which")
+            .args(&["cargo-generate"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            Command::new("cargo")
+                .args(&["install", "cargo-generate"])
+                .stdout(Stdio::null())
+                .status()?;
+        }
+        let status = Command::new("cargo")
+            .args(&[
+                "generate",
+                "--git=https://github.com/CharmsDev/charms-app",
+                "--name",
+                name,
+            ])
+            .status()?;
+        ensure!(status.success());
+        Ok(())
+    }
 }
 
 fn do_build() -> Result<String> {
-    let mut child = Command::new("cargo")
-        .args(&["build", "--locked", "--release", "--target=wasm32-wasip1"])
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().expect("Failed to open stdout");
-    io::copy(&mut io::BufReader::new(stdout), &mut io::stderr())?;
-    let status = child.wait()?;
-    ensure!(status.success());
-    Ok(wasm_path()?)
+    #[cfg(target_os = "wasi")]
+    {
+        anyhow::bail!(
+            "`app build` starts cargo on the host. Run the host `charms` program, not the component"
+        );
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let mut child = Command::new("cargo")
+            .args(&["build", "--locked", "--release", "--target=wasm32-wasip1"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("Failed to open stdout");
+        io::copy(&mut io::BufReader::new(stdout), &mut io::stderr())?;
+        let status = child.wait()?;
+        ensure!(status.success());
+        Ok(wasm_path()?)
+    }
 }
 
 fn wasm_path() -> Result<String> {
-    let cargo_toml_contents = fs::read("./Cargo.toml")?;
-    let toml_value: toml::Value = toml::from_slice(&cargo_toml_contents)?;
-    let name = toml_value
+    #[cfg(target_os = "wasi")]
+    {
+        let path = std::env::var("CHARMS_WASM_PATH")
+            .context("the host did not supply the app wasm path")?;
+        if path.is_empty() {
+            bail!("the host did not supply the app wasm path");
+        }
+        return Ok(path);
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let name = package_name(&fs::read("./Cargo.toml")?)?;
+        let prefix = workspace_target_prefix()?;
+        Ok(format!("{prefix}target/wasm32-wasip1/release/{name}.wasm"))
+    }
+}
+
+fn package_name(cargo_toml: &[u8]) -> Result<String> {
+    let toml_value: toml::Value = toml::from_slice(cargo_toml)?;
+    toml_value
         .get("package")
         .and_then(|package| package.get("name"))
         .and_then(|name| name.as_str())
-        .ok_or_else(|| anyhow!("Cargo.toml should set a package name"))?;
-    let prefix = workspace_target_prefix()?;
-    Ok(format!("{prefix}target/wasm32-wasip1/release/{name}.wasm"))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("Cargo.toml should set a package name"))
+}
+
+/// Wasm path `app sign` and `app verify` open when `--bin` is omitted.
+/// The host reads the manifests. The component receives only this path.
+/// `CARGO_TARGET_DIR` replaces the workspace `target` directory.
+pub fn component_wasm_path(start: &Path) -> Option<PathBuf> {
+    component_wasm_path_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+pub fn component_wasm_path_with(
+    start: &Path,
+    cargo_target_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let name = package_name(&fs::read(start.join("Cargo.toml")).ok()?).ok()?;
+    let target = target_dir_path(start, cargo_target_dir)?;
+    Some(
+        target
+            .join("wasm32-wasip1/release")
+            .join(format!("{name}.wasm")),
+    )
+}
+
+/// The shared `target` directory, not the workspace root.
+/// `CARGO_TARGET_DIR`, when set, is that directory.
+pub fn workspace_target_dir(start: &Path) -> Option<PathBuf> {
+    workspace_target_dir_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+pub fn workspace_target_dir_with(
+    start: &Path,
+    cargo_target_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let target = target_dir_path(start, cargo_target_dir)?;
+    target.is_dir().then_some(target)
+}
+
+fn target_dir_path(start: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(raw) = cargo_target_dir.filter(|raw| !raw.is_empty()) {
+        let path = PathBuf::from(raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().ok()?.join(path)
+        };
+        let path = crate::utils::resolve_user_path(&path);
+        if path.as_os_str().is_empty() || path == Path::new("/") {
+            return None;
+        }
+        return Some(path);
+    }
+    let root = find_workspace_root(&crate::utils::resolve_user_path(start)).ok()?;
+    let target = root.join("target");
+    if target.as_os_str().is_empty() || target == Path::new("/") {
+        None
+    } else {
+        Some(target)
+    }
 }
 
 /// Relative path prefix from the current crate directory to the workspace root,
@@ -175,7 +271,7 @@ fn resolve_app_vk(path: Option<PathBuf>, pubkey: Option<PathBuf>) -> Result<B32>
         }
         None => match path {
             Some(path) => {
-                let binary = fs::read(path)?;
+                let binary = fs::read(crate::utils::open_path(&path))?;
                 Ok(B32(Sha256::digest(&binary).into()))
             }
             None => app_vk_from_key_or_wasm(&default_app_key_path()),
@@ -207,7 +303,7 @@ pub fn binaries_by_vk(
     let binaries: BTreeMap<B32, Vec<u8>> = app_bins
         .iter()
         .map(|path| {
-            let binary = std::fs::read(path)?;
+            let binary = std::fs::read(crate::utils::open_path(path))?;
             let vk = app_runner.vk(&binary);
             Ok((vk, binary))
         })
@@ -236,7 +332,7 @@ pub struct AppKeypair {
 pub fn keygen(out: Option<PathBuf>) -> Result<()> {
     let secp = Secp256k1::new();
     let (secret_key, public_key_bytes) = loop {
-        let seed: [u8; 32] = bitcoin::secp256k1::rand::random();
+        let seed: [u8; 32] = crate::utils::random_bytes()?;
         let Ok(sk) = SecretKey::from_slice(&seed) else {
             continue;
         };
@@ -268,16 +364,24 @@ pub fn keygen(out: Option<PathBuf>) -> Result<()> {
 }
 
 pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::io::Write as _;
+    #[cfg(not(unix))]
+    {
+        let _ = (path, contents);
+        anyhow::bail!(
+            "a private key is written by the host `charms` program, which keeps the file mode 0600"
+        );
+    }
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
 
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
 
-    let mut file = opts.open(path).map_err(|e| {
+        let mut file = opts.open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
             anyhow!(
                 "refusing to overwrite existing keypair at {}; delete it first or pass --out <path>",
@@ -287,9 +391,10 @@ pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
             e.into()
         }
     })?;
-    file.write_all(contents)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+        file.write_all(contents)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(())
+    }
 }
 
 fn resolve_wasm_path(bin: Option<PathBuf>) -> Result<PathBuf> {
@@ -311,13 +416,14 @@ pub fn sign(key: PathBuf, bin: Option<PathBuf>, out: Option<PathBuf>) -> Result<
     let (vk, app_sig) = sign_wasm_at(&key, &wasm_path)?;
     match out {
         Some(p) => {
+            let dest = crate::utils::open_path(&p);
             if p.extension()
                 .is_some_and(|ext| ext == "yaml" || ext == "yml")
             {
-                write_signed_wasm(&p, vk, app_sig)?;
+                write_signed_wasm(&dest, vk, app_sig)?;
             } else {
                 let s = serde_json::to_string_pretty(&app_sig)?;
-                fs::write(&p, s.as_bytes())
+                fs::write(&dest, s.as_bytes())
                     .with_context(|| format!("failed to write {}", p.display()))?;
             }
         }
@@ -339,7 +445,7 @@ pub fn verify(bin: Option<PathBuf>, sig: Option<PathBuf>) -> Result<()> {
 }
 
 fn verify_wasm_at(wasm_path: &Path, sig_path: &Path) -> Result<()> {
-    let binary = fs::read(wasm_path)
+    let binary = fs::read(crate::utils::open_path(wasm_path))
         .with_context(|| format!("failed to read wasm binary: {}", wasm_path.display()))?;
     let binary_hash: [u8; 32] = Sha256::digest(&binary).into();
     let msg = Message::from_digest(binary_hash);
@@ -381,14 +487,14 @@ fn sign_wasm_at(key_path: &Path, wasm_path: &Path) -> Result<(B32, AppSignature)
     let (keypair, vk) = load_keypair(&secp, key_path)?;
     let (xonly_pk, _parity) = keypair.x_only_public_key();
 
-    let binary = fs::read(wasm_path)
+    let binary = fs::read(crate::utils::open_path(wasm_path))
         .with_context(|| format!("failed to read wasm binary: {}", wasm_path.display()))?;
     let binary_hash: [u8; 32] = Sha256::digest(&binary).into();
     let msg = Message::from_digest(binary_hash);
 
     // BIP-340 recommends fresh auxiliary randomness for each signature to defend
     // against fault attacks; pull 32 bytes from the OS.
-    let aux_rand: [u8; 32] = bitcoin::secp256k1::rand::random();
+    let aux_rand: [u8; 32] = crate::utils::random_bytes()?;
     let signature = secp.sign_schnorr_with_aux_rand(&msg, &keypair, &aux_rand);
 
     let app_sig = AppSignature {
@@ -412,7 +518,7 @@ fn write_app_signatures(path: &Path, entries: &[(B32, AppSignature)]) -> Result<
 }
 
 fn read_app_keypair(path: &Path) -> Result<AppKeypair> {
-    let s = fs::read_to_string(path)
+    let s = fs::read_to_string(crate::utils::open_path(path))
         .with_context(|| format!("failed to read keypair file: {}", path.display()))?;
     serde_json::from_str(&s)
         .with_context(|| format!("failed to parse keypair JSON: {}", path.display()))
@@ -459,7 +565,7 @@ fn load_keypair<C: secp256k1::Signing>(secp: &Secp256k1<C>, path: &Path) -> Resu
 /// Raw binary input is rejected to avoid ambiguity (a 32-byte file could plausibly be a
 /// raw key, a hex string of a 16-byte key, or truncated text).
 fn read_public_key(path: &Path) -> Result<[u8; 32]> {
-    let s = fs::read_to_string(path)
+    let s = fs::read_to_string(crate::utils::open_path(path))
         .with_context(|| format!("failed to read public key file: {}", path.display()))?;
     let s = s.trim();
     let pk_hex = if s.starts_with('{') {
@@ -475,7 +581,7 @@ fn read_public_key(path: &Path) -> Result<[u8; 32]> {
 }
 
 fn read_signature_entries(path: &Path) -> Result<BTreeMap<B32, AppSignature>> {
-    let bytes = fs::read(path)
+    let bytes = fs::read(crate::utils::open_path(path))
         .with_context(|| format!("failed to read signature file: {}", path.display()))?;
     if path.extension().is_some_and(|ext| ext == "json") {
         let app_sig: AppSignature = serde_json::from_slice(&bytes)
