@@ -84,10 +84,18 @@ impl SpellCli {
         } else {
             None
         };
-        // Read once. Ethereum checks the same spell again, and stdin cannot be read twice.
-        let spell_bytes = read_spell(&params.spell)?;
+        // Ethereum reads the spell twice. Stdin can only be read once, so keep those bytes.
+        // Other chains still reject flags before opening the spell file.
+        let ethereum_spell = if params.chain == Chain::Ethereum {
+            Some(read_spell(&params.spell)?)
+        } else {
+            reject_ethereum_only_options(&params)?;
+            ensure!(params.fee_rate >= 1.0, "fee rate must be >= 1.0");
+            None
+        };
         if params.chain == Chain::Ethereum {
-            let spell: NormalizedSpell = serde_yaml::from_slice(&spell_bytes)?;
+            let spell_bytes = ethereum_spell.as_deref().expect("ethereum spell bytes");
+            let spell: NormalizedSpell = serde_yaml::from_slice(spell_bytes)?;
             if spell.tx.ins.as_ref().is_none_or(|ins| ins.is_empty()) {
                 println!("{}", ethereum_placeholder_from(&params, &spell_bytes)?);
                 return Ok(None);
@@ -146,12 +154,10 @@ impl SpellCli {
                     }
                 }
             }
-        } else {
-            reject_ethereum_only_options(&params)?;
-            ensure!(params.fee_rate >= 1.0, "fee rate must be >= 1.0");
         }
 
         let SpellProveParams {
+            spell,
             payload,
             output: format,
             private_inputs,
@@ -176,6 +182,10 @@ impl SpellCli {
             .map(|utxo| UtxoId::from_str(&utxo))
             .transpose()?;
 
+        let spell_bytes = match ethereum_spell {
+            Some(bytes) => bytes,
+            None => read_spell(&spell)?,
+        };
         let norm_spell: NormalizedSpell = serde_yaml::from_slice(&spell_bytes)?;
 
         let app_private_inputs = private_inputs
