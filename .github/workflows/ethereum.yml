@@ -8,6 +8,8 @@ on:
       - 'charms-client/**'
       - 'charms-lib/**'
       - 'charms-app-runner/**'
+      - 'charms-teevm/**'
+      - 'test-vectors/**'
       - 'rust-toolchain.toml'
       - '.github/workflows/ethereum.yml'
   push:
@@ -18,6 +20,8 @@ on:
       - 'charms-client/**'
       - 'charms-lib/**'
       - 'charms-app-runner/**'
+      - 'charms-teevm/**'
+      - 'test-vectors/**'
       - 'rust-toolchain.toml'
       - '.github/workflows/ethereum.yml'
 

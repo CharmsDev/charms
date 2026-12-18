@@ -3,21 +3,22 @@ name: Guest artifacts
 on:
   pull_request:
     paths:
-      - 'src/bin/charms-spell-checker'
-      - 'src/bin/charms-proof-wrapper'
-      - 'src/bin/charms-spell-checker-vk.bin'
-      - 'src/bin/charms-proof-wrapper-vk.bin'
       - 'charms-spell-checker/**'
+      - 'charms-scrolls-guest-common/**'
+      - 'charms-scrolls-bitcoin-guest/**'
+      - 'charms-scrolls-litecoin-guest/**'
+      - 'charms-cardano-guest/**'
+      - 'charms-eth-verifier-guest/**'
+      - 'charms-metadata-guest/**'
+      - 'charms-teevm/**'
       - 'charms-client/**'
       - 'charms-data/**'
       - 'charms-app-runner/**'
-      - 'charms-lib/src/lib.rs'
-      - 'charms-proof-wrapper/src/**'
-      - 'charms-proof-wrapper/Cargo.toml'
+      - 'charms-lib/**'
+      - 'test-vectors/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - '.dockerignore'
       - '.github/workflows/guests.yml'
   push:
     branches: ['main']
@@ -35,12 +36,47 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install file
+      # secp256k1-sys compiles C for wasm32-wasip1 against the wasi-libc sysroot.
+      - name: Install clang and wasi-libc
         run: |
-          if ! command -v file >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install --yes file
-          fi
+          sudo apt-get update
+          sudo apt-get install --yes clang wasi-libc
+          # Ubuntu's wasi-libc ships a wasm32-wasi sysroot. Clang looks for wasm32-wasip1.
+          for dir in /usr/include /usr/lib; do
+            if [ ! -e "$dir/wasm32-wasip1" ]; then
+              sudo ln -s wasm32-wasi "$dir/wasm32-wasip1"
+            fi
+          done
 
-      - name: Rebuild the guests and fail on byte drift
-        run: charms-spell-checker/check-guests.sh
+      - uses: actions-rust-lang/setup-rust-toolchain@1fbea72663f6d4c03efaab13560c8a24cfd2a7cc # v1.9.0
+        with:
+          cache-workspaces: |
+            charms-spell-checker
+            charms-scrolls-guest-common
+            charms-scrolls-bitcoin-guest
+            charms-scrolls-litecoin-guest
+            charms-cardano-guest
+            charms-eth-verifier-guest
+            charms-metadata-guest
+          target: wasm32-wasip1
+          # The action default exports RUSTFLAGS=-D warnings. Leave it unset.
+          rustflags: ''
+
+      # Each guest crate is its own Cargo workspace with its own lockfile.
+      - name: Test the guest crates
+        run: |
+          for crate in \
+            charms-spell-checker \
+            charms-scrolls-guest-common \
+            charms-scrolls-bitcoin-guest \
+            charms-scrolls-litecoin-guest \
+            charms-cardano-guest \
+            charms-eth-verifier-guest \
+            charms-metadata-guest
+          do
+            cargo test --locked --manifest-path "$crate/Cargo.toml"
+          done
+
+      # build-guests.sh fails when a module is over teeVM's 10 MiB cap.
+      - name: Build the teeVM guest modules
+        run: charms-spell-checker/build-guests.sh

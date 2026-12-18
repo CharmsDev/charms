@@ -1,4 +1,6 @@
-# scrolls_litecoin
+# scrolls_litecoin (pre-v16 only)
+
+> **v16 notice:** `ya3wx-vqaaa-aaaak-qzmja-cai` holds keys for pre-v16 Litecoin Scrolls outputs. Do not delete or upgrade this canister for v16. For v16 Litecoin Scrolls (`SCROLLS_LITECOIN_VK`) and finality (`finality_litecoin`), follow `scrolls/BITCOIN-V16.md`.
 
 `scrolls_litecoin` is the existing canister `ya3wx-vqaaa-aaaak-qzmja-cai`. Upgrade that canister from this tree. The id is already recorded as `scrolls_litecoin` in `.icp/data/mappings/ic.ids.json` and in `canister_ids.json`. These commands install the `scrolls_litecoin` wasm on that id.
 

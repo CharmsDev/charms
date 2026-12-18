@@ -1,66 +1,109 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file guides coding agents that work in this repository.
 
 ## Build Commands
 
 ```bash
-# Build the main CLI (without prover)
+# Build the native CLI
 cargo build --profile=test
-
-# Build with prover feature (real SP1 proving; produces the `charms-prover` binary)
-cargo build --profile=test --features prover
 
 # Install the CLI locally
 cargo install --profile=test --path . --locked
 
-# Install the prover server locally (run `charms-prover server` rather than `cargo run`)
-cargo install --path . --locked --bin charms-prover --features prover
-
-# Run tests
-cargo test
+# Run the workspace tests
+cargo test --locked --workspace
 
 # Run a single test
 cargo test <test_name>
+
+# Test the pre-v16 Groth16 and proof-of-work finality paths in charms-client
+cargo test --locked -p charms-client --features pre-v16-groth16,spv
+
+# Check the Wasm module (browser, Node, Bun)
+cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
+cargo check --locked --target wasm32-unknown-unknown --no-default-features --features wasm
+
+# Build the WASI CLI and run it under Wasmtime
+cargo build --locked --target wasm32-wasip1 --no-default-features --features cli
+wasmtime run target/wasm32-wasip1/debug/charms.wasm --help
+
+# Build the seven teeVM guest modules into target/teevm-guests/ (fails over the 10 MiB cap)
+charms-spell-checker/build-guests.sh
+
+# Test one guest crate (each guest crate is its own Cargo workspace)
+cargo test --locked --manifest-path charms-cardano-guest/Cargo.toml
+
+# Test the finality canisters
+cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_bitcoin -p finality_litecoin -p finality_cardano
+
+# Check and build the Cardano validators
+(cd cardano && aiken fmt --check && aiken check && aiken build)
+
+# Test the Ethereum contracts
+(cd ethereum && forge test)
 
 # Build an app to WASM
 charms app build
 ```
 
+`wasm32-wasip1` builds of `secp256k1-sys` need `clang` and a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/wasm32-wasip1` and `/usr/lib/wasm32-wasip1` to the `wasm32-wasi` directories next to them.
+
 ## Project Overview
 
-Charms is a Rust framework for programmable assets on Bitcoin and Cardano using zero-knowledge proofs. Users create "spells" (transaction metadata) that define creation/transformation of "charms" (bundles of tokens, NFTs, and app state) attached to UTXOs. The current protocol version is **V16**.
+Charms is a Rust framework for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. Users create "spells" (transaction metadata) that define creation and transformation of "charms" (bundles of tokens, NFTs, and app state) attached to UTXOs. The current protocol version is **V16**.
 
-## Binaries
+Version 16 certifies spells with teeVM, a canister on the Internet Computer (ICP) that runs WASI (`wasm32-wasip1`) guest modules and signs their stdout with keys derived from each module's verification key (VK). The production teeVM canister is `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. A v16 spell proof is a 1280-byte Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) signature by the immutable spell-checker module. There is no SP1 prover, no Groth16 wrapper, no mock proving, and no Charms fee output in version 16.
 
-Both binaries are built from the same root `charms` crate (`src/main.rs`):
+The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md`. The deploy runbook is `scrolls/BITCOIN-V16.md`.
 
-- **`charms`** (default features) — the CLI. `charms spell prove` forwards proving to a hosted Prover API.
-- **`charms-prover`** (`--features prover`) — the proving server with real SP1 proving built in. Run with `charms-prover server`. The `prover` feature also pulls in `redis`/`rslock` for proof caching.
+## Targets
 
-The hosted prover URL is derived from the protocol version: `https://v16.charms.dev/spells/prove` (override with `CHARMS_PROVE_API_URL`).
+The `charms` crate builds for three targets:
+
+- **Native Rust library and CLI.** The default build.
+- **Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. `charms-lib` is the `wasm-bindgen` entry.
+- **WASI CLI** (`wasm32-wasip1`, `--no-default-features --features cli`) that runs under Wasmtime.
+
+Every target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal.
 
 ## Workspace Architecture
 
-The project is organized as a Cargo workspace with these crates:
+The root Cargo workspace has these crates:
 
-- **charms** (root) - Main CLI binary and REST API server. Entry point for spell proving, transaction building, and app management.
+- **charms** (root): CLI binary and client library. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
+- **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
+- **charms-client**: Multi-chain transaction handling and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check, and the frozen verification keys for v0 through v15. Optional features:
+  - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. Guest and canister builds enable it. Wasm client builds leave it out.
+  - `spv` adds proof-of-work header chain checks for the finality canisters and legacy metadata.
+- **charms-teevm**: teeVM v0 protocol types and cryptography. It covers Falcon-1024 and `public_keys` attestation verification, module VK derivation, developer deploy signing, MLKEM1024-P384 HPKE input sealing (`hpke` feature), and the authenticated `TeeVmClient` (`client` feature). `pins.rs` loads `V16DeploymentPins`.
+- **charms-lib**: Library (`cdylib` + `rlib`) with optional WASM bindings for JavaScript via `wasm-bindgen`. Exposes `extractAndVerifySpell`, `SPELL_VK`, and `V16_FALCON_PUBKEY`. `build.rs` compiles the deployment pins in.
+- **charms-sdk**: Minimal SDK for app developers. Provides the `main!` and `app_version!` macros and re-exports `charms_data` as `charms_sdk::data`.
+- **charms-app-runner**: WASM execution environment using wasmi. Runs apps compiled to `wasm32-wasip1` with a minimal WASI shim, meters cycles via fuel, and verifies versioned-app signatures.
 
-- **charms-data** - Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp`/`AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
+The teeVM guest crates sit outside the root workspace. Each one has its own `Cargo.lock` and builds for `wasm32-wasip1`:
 
-- **charms-client** - Client library for multi-chain transaction handling (Bitcoin/Cardano) and spell verification. Defines `NormalizedSpell`/`NormalizedTransaction`, the `ProveRequest` (in `request.rs`), and verification keys for all protocol versions. Depends on `pallas-*`/`cml-*` for Cardano and the `bitcoin` crate for Bitcoin.
+| Crate (binary) | Module VK | Lifecycle | Job |
+| --- | --- | --- | --- |
+| `charms-spell-checker` | `SPELL_VK` | Immutable (`signed: None`), signs with `Fn_Dsa_1024_V0_4_0` | Verifies a spell and its `prev_txs` recursively, then prints CBOR `(spell_vk, spell)` |
+| `charms-scrolls-bitcoin-guest` | `SCROLLS_BITCOIN_VK` | Developer-signed, updatable | Verifies a Bitcoin Scrolls spend and prints the Tapscript sighash |
+| `charms-scrolls-litecoin-guest` | `SCROLLS_LITECOIN_VK` | Developer-signed, updatable | Same as Bitcoin, for Litecoin |
+| `charms-cardano-guest` (`charms-cardano-guest`, `charms-cardano-guest-stub`) | `CARDANO_VK` | Developer-signed, updatable | Verifies a Cardano transaction body and prints its hash. The stub is the trapping version 1 bootstrap |
+| `charms-eth-verifier-guest` | `ETH_VERIFIER_VK` | Developer-signed, updatable | Verifies a v16 proof and prints the `CharmsApply` digest |
+| `charms-metadata-guest` | `METADATA_VK` | Developer-signed, updatable | Verifies a Bitcoin finality certificate and a reference NFT and prints the `Charms.setMetadata` digest |
 
-- **charms-sdk** - Minimal SDK for app developers. Provides the `main!` and `app_version!` macros and re-exports `charms_data` as `charms_sdk::data`.
+`charms-scrolls-guest-common` holds the Scrolls logic that the Bitcoin and Litecoin guests share. Each guest's `build.rs` compiles in only the pins it uses, so a module's VK changes only when one of its own pins changes. An unset pin compiles to a sentinel that the guest rejects.
 
-- **charms-app-runner** - WASM execution environment using wasmi. Runs apps compiled to `wasm32-wasip1` with a minimal WASI shim, meters cycles via fuel, and verifies versioned-app signatures.
+Other directories:
 
-- **charms-spell-checker** (excluded from workspace) - RISC-V binary for the SP1 zkVM that recursively validates spells. Has its own workspace declaration.
-
-- **charms-proof-wrapper** - SP1 program that recursively verifies the spell-checker proof and is itself proven in Groth16 mode.
-
-- **charms-lib** - Library (`cdylib` + `rlib`) with optional WASM bindings for JavaScript integration via `wasm-bindgen`. Exposes `extractAndVerifySpell` and the `SPELL_VK`.
-
-- **scrolls/** - A separate workspace of Internet Computer canisters (`scrolls_bitcoin`, `scrolls_cardano`) that sign Bitcoin/Cardano transactions using ICP threshold cryptography. The v15 Bitcoin canister is `scrolls_bitcoin_v15` (`rpgc6-oqaaa-aaaak-qy3uq-cai`).
+- **cardano/**: Aiken (Plutus V3) project. `v16_charms` is `V16_CARDANO_SCRIPT`: one validator parameterized by `app_vk`, whose `mint` and `spend` handlers only require `CARDANO_VKEY_HASH` in `extra_signatories`. `pre_v16_burn` is an always-fail script with hash `PRE_V16_BURN_SCRIPT_HASH` (`0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313`). `aiken.toml` sets a zero `cardano_vkey_hash` for local checks.
+- **ethereum/**: Foundry project. `CharmsApply` verifies v16 spells with BIP-340 against `ETH_VERIFIER_PUBKEY`. `Charms.setMetadata` verifies v16 metadata with BIP-340 against `metadataSignerV16` and keeps the legacy ECDSA `metadataSigner` path.
+- **scrolls/**: A separate workspace of ICP canisters.
+  - `finality_bitcoin` and `finality_litecoin` verify Merkle inclusion and accumulated header work (SHA256d on Bitcoin, scrypt on Litecoin). They sign `SHA-256("charms/<chain>/finality/v1" || txid || u64_be(block_height))` with Ed25519.
+  - `finality_cardano` verifies a Mithril certificate chain back to the pinned `MITHRIL_GENESIS_VK` and `MITHRIL_NETWORK = "mainnet"`, Merkle inclusion of the transaction, and a depth of at least 180 blocks. It signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)`.
+  - `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) certifies Ethereum beam finality with a beacon light client.
+  - The pre-v16 canisters `scrolls_bitcoin` (`rpgc6-oqaaa-aaaak-qy3uq-cai`), `scrolls_bitcoin_v14` (`lmbwh-3qaaa-aaaak-qunha-cai`), `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`), and `scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) hold keys for pre-v16 outputs. Do not delete or upgrade them.
+- **test-vectors/**: Deterministic CBOR and public-values vectors shared by Rust, Wasm, the guests, and Solidity.
 
 ## Key Concepts
 
@@ -71,57 +114,74 @@ The project is organized as a Cargo workspace with these crates:
 - **Immutable app**: `vk = SHA256(wasm binary)`.
 - **Versioned app**: `vk = SHA256(signing public key)`; each spell carries a BIP-340 `AppSignature` authorizing the binary/version. Managed with `app keygen`/`app sign`/`app verify`; `app build` auto-signs when `.charms/app-key.json` exists.
 
-**Charms**: `BTreeMap<App, Data>` — a bundle of app states attached to a UTXO.
+**Charms**: `BTreeMap<App, Data>`, a bundle of app states attached to a UTXO.
 
 **Data**: CBOR-based dynamic value wrapping `ciborium::Value`.
 
-**Proof Pipeline**: Spells are validated via SP1 zkVM execution (`charms-spell-checker`, Compressed mode), then wrapped into a Groth16 SNARK over BN254 (`charms-proof-wrapper`, Groth16 mode). The proof is recursive (it absorbs prerequisite transactions' proofs). v15 commits public values as CBOR of `([u8; 32] spell_vk, NormalizedSpell)`.
+**teeVM module VKs**:
 
-**Transaction Protocol**:
-- **Bitcoin**: A **single** transaction. The CBOR-encoded `(NormalizedSpell, Proof)` pair is placed in an `OP_RETURN` output (`OP_RETURN "spell" <cbor>`), alongside the coin outputs, an optional Charms-fee output, and change. There is no commit/reveal. See `src/tx/bitcoin_tx.rs`.
-- **Cardano**: A single transaction. The `(spell, proof)` pair is attached as a Plutus inline datum; charms are native assets minted/burned by per-app PlutusV3 policies; requires a `--collateral-utxo`; co-signed by the Scrolls Cardano canister. See `src/tx/cardano_tx/`.
+- An immutable module's VK is `BLAKE3(decompressed wasm)`.
+- A developer-signed module's VK is `BLAKE3(scheme_id || dev_pubkey)`. A replacement signs `BLAKE3(u32be(version) || new_hash || previous_hash)` and keeps the VK and every derived runtime key.
+- The five chain guests use five distinct developer keys, so their VKs differ.
+- Every chain guest pins v16's one `(SPELL_VK, V16_FALCON_PUBKEY)` pair for the life of v16.
 
-**Beaming**: Cross-chain charm movement. The source spell marks an output in `beamed_outs` (hash of the destination UTXO id [+ nonce]); the destination spell claims it via `tx_ins_beamed_source_utxos` (`--beamed-from`). The source tx must be proven final — Bitcoin via a PoW `MerkleBlock` + headers proof, Cardano via a Scrolls Ed25519 finality signature — passed through `--prev-txs`.
+**Proof pipeline**:
 
-**Scrolls**: ICP canisters acting as keyless signers. A Bitcoin output carrying a `SCROLL` charm is pinned to a canister-controlled address; the prover fills these via the canister's `addresses` method while proving, and spending requires the canister's `sign_and_submit` (which enforces a valid spell + fee, then broadcasts).
+1. `charms` seals a `SpellProverInput` to the key from `prepare(SPELL_VK, nonce)`.
+2. `charms` calls `run` on `SPELL_VK` with `schemes = {Fn_Dsa_1024_V0_4_0}`.
+3. `charms-spell-checker` runs the app contracts and checks every `prev_tx`. A v16 `prev_tx` verifies under `V16_FALCON_PUBKEY` with a `public_keys` attestation signed by the teeVM `attestation_key`. A v0 to v15 `prev_tx` verifies with Groth16 over BN254.
+4. The guest prints deterministic CBOR `(spell_vk, spell)`. That is the public values, and teeVM signs it with Falcon-1024.
+
+**Transaction protocol**:
+
+- **Bitcoin and Litecoin**: A single transaction. The CBOR `(NormalizedSpell, Proof)` pair sits in an `OP_RETURN "spell" <cbor>` output next to the coin outputs and change. A bad v16 signature makes the spell an empty virtual spell. See `src/tx/bitcoin_tx.rs` and `charms-client/src/litecoin_tx.rs`.
+- **Cardano**: Charms are plain Cardano native tokens (CNTs), so plain transfers run under ledger rules alone. A mint, burn, or Scrolls spend uses `V16_CARDANO_SCRIPT` applied to the app VK, carries a bytes datum `(spell, falcon_proof, input_permutation)` on one of the last two outputs, and lists `CARDANO_VKEY_HASH` in `required_signers`. `CARDANO_VK` checks the whole body and signs its hash with Ed25519. Pre-v16 tokens migrate by burning them or locking them at `PRE_V16_BURN_SCRIPT_HASH` in the transaction that mints the v16 tokens. Cardano NFT charms are rejected. See `src/tx/cardano_tx/` and `charms-client/src/cardano_tx.rs`.
+- **Ethereum**: `CharmsApply` takes the spell, its `spellVk`, and a 1280-byte Falcon proof plus a BIP-340 signature from `ETH_VERIFIER_VK`. `Charms.setMetadata` takes a BIP-340 signature from `METADATA_VK` with `version = (1 << 63) + proven_block_height`.
+
+**Scrolls**: A v16 Bitcoin or Litecoin Scrolls output is a Taproot output with internal key `NUMS_H` and one leaf `<P> OP_CHECKSIG`. `P` is the `Schnorr_Secp256k1` key that teeVM derives for the chain's Scrolls VK and a 32-byte `signing_nonce`:
+
+- `signing_nonce = SHA-256(anchor_32 || prev_vout_le || vout_le)`, a 40-byte preimage built from the creating transaction's first input.
+- For a non-coinbase creator, `anchor_32` is that input's `prev_txid` in wire byte order.
+- For a coinbase creator, `anchor_32` is the BIP34 block height as 4 little-endian bytes followed by 28 zero bytes, and `prev_vout` is `0xffffffff`.
+
+`charms-spell-checker` checks each listed Scrolls output against a `public_keys` attestation. To spend, `charms` seals a `ScrollsSpendInput`, calls `run` on the Scrolls VK, attaches the witness `[sig, tapscript, control_block]`, and broadcasts. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently.
+
+**Beaming**: Cross-chain charm movement. The source spell marks an output in `beamed_outs` (hash of the destination UTXO id [+ nonce]); the destination spell claims it via `tx_ins_beamed_source_utxos` (`--beamed-from`). The source transaction must carry an Ed25519 finality certificate from its chain's finality canister, passed through `--prev-txs`. `charms-spell-checker` and `METADATA_VK` verify only that signature. They do not check Mithril chains, header chains, or Ethereum light-client proofs.
 
 ## CLI Structure
 
 Main commands in `src/cli/`:
-- `server` - REST API server (`POST /spells/prove`, `GET /ready`; `--ip` default `0.0.0.0`, `--port` default `17784`)
-- `spell check` - Run app contracts locally in WASM (`--spell`, `--app-bins`, `--private-inputs`, `--app-signatures`, `--prev-txs`, `--beamed-from`, `--chain`, `--mock`)
-- `spell prove` - Prove a spell (adds `--change-address`, `--fee-rate`, `--collateral-utxo`, `--payload`, `-o/--output json|cbor`)
-- `spell vk` - Print `{prover, version, vk}` (`--mock` for the mock key)
-- `tx show-spell` - Extract and display a spell from a transaction (`--tx`, `--chain`, `--json`, `--mock`)
+
+- `spell check` - Run app contracts locally in WASM (`--spell`, `--app-bins`, `--private-inputs`, `--app-signatures`, `--prev-txs`, `--beamed-from`, `--chain`)
+- `spell prove` - Prove a spell through teeVM and print the chain transactions (adds `--change-address`, `--fee-rate`, and `--collateral-utxo` for Cardano)
+- `spell vk` - Print the protocol version and `SPELL_VK`
+- `tx show-spell` - Extract and display a spell from a transaction (`--tx`, `--chain`, `--json`)
+- `tx build` - Encode an Ethereum Charms record as `transact` calldata
 - `app new <NAME>` - Create a new app from the `charms-app` template (uses `cargo-generate`)
 - `app build` - Build the app to `wasm32-wasip1` (auto-signs versioned apps)
 - `app vk [PATH] [--pubkey <FILE>]` - Show the verification key (SHA256 of the WASM binary, or of the public key for versioned apps)
 - `app keygen [--out <FILE>]` - Generate a BIP-340 signing key (default `.charms/app-key.json`)
 - `app sign [--key] [--bin] [--out]` - Sign an app binary (default out `<wasm>.sig.yaml`)
 - `app verify [--bin] [--sig]` - Verify an app binary's signature(s)
+- `teevm keygen --out <FILE>` - Generate a Falcon-1024 teeVM developer key
+- `teevm vk (--pubkey <FILE> | --wasm <FILE>)` - Print a developer-signed module VK, or an immutable module VK
+- `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE>]] --out <FILE>` - Write a Candid `DeployRequest` for teeVM `deploy`. Without `--key` it is an immutable deploy
 - `wallet list` - List UTXOs with charms (calls `bitcoin-cli listunspent`)
 - `util dest` - Derive a hex `dest` from an address (`--addr`) or Cardano proxy address (`--apps`)
 - `completions <SHELL>` - Generate shell completion scripts
 
-## Prover Configuration
+## Configuration
 
-The prover mode is controlled by feature flags and environment variables:
-
-- `--features prover` enables real proving; without it the CLI uses the remote API (or the mock prover with `--mock`)
-- `APP_SP1_PROVER` - Backend for app + spell-checker proving (`cpu`, `network`; `cuda` is currently unimplemented)
-- `SPELL_SP1_PROVER` - Backend for the Groth16 wrapper (`app` = reuse the app prover, or `network`)
-- `NETWORK_PRIVATE_KEY` - **Required** when a backend is `network`: the Succinct Prover Network account key
-- `NETWORK_RPC_URL` - Override the SP1 Prover Network RPC (default `https://rpc.mainnet.succinct.xyz`)
-- `SP1_GPU_SERVICE_URL` - GPU service URL (default `http://localhost:3000/twirp/`)
-- `CHARMS_PROVE_API_URL` - Override the remote proving API URL
-- `CHARMS_FEE_SETTINGS` - Path to a YAML fee configuration file
-- `REDIS_URL` - Redis-based proof caching/deduplication (prover feature only)
-- `MOCK=1` or `--mock` flag - Mock proving mode (skips real proof generation)
+- `CHARMS_V16_PINS_FILE` - Path to a JSON `V16DeploymentPins` file (hex values) that `build.rs` in `charms-lib` and in every guest compiles in.
+- `CHARMS_V16_<FIELD>` - Overrides one pin, for example `CHARMS_V16_SPELL_VK`.
+- An unset pin compiles to a fail-closed sentinel. An unset `teevm_canister_id` means the production canister.
 
 ## Testing
 
-Tests use property-based testing with proptest. Mock mode (`--mock` flag or `MOCK=1` env var) skips expensive proof generation for faster testing.
+Tests use property-based testing with proptest. Shared vectors in `test-vectors/` and `ethereum/test/vectors/` keep Rust, Wasm, the guests, and Solidity in agreement.
 
-## Rust Toolchain
+## Toolchains
 
-Uses Rust 1.91 (Edition 2024). See `rust-toolchain.toml`. Apps target `wasm32-wasip1`.
+- Rust 1.96 (Edition 2024). See `rust-toolchain.toml`. Apps and teeVM guests target `wasm32-wasip1`.
+- Foundry v1.8.5 for `ethereum/`.
+- Aiken v1.1.24 for `cardano/`.
