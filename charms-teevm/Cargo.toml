@@ -10,6 +10,7 @@ default = []
 candid = ["dep:candid", "dep:serde_bytes"]
 hpke = ["dep:hpke"]
 client = ["candid", "hpke", "dep:ic-agent"]
+wasm = ["client", "ic-agent/wasm-bindgen"]
 
 [dependencies]
 blake3 = { version = "1.8.9", default-features = false }

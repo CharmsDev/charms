@@ -1425,7 +1425,10 @@ mod tests {
     use crate::bitcoin_tx::BitcoinTx;
     use crate::finality::FinalityVkeys;
     use crate::tx::{Chain, EnchantedTx, Tx, test_falcon};
-    use crate::{BeamSource, NormalizedCharms, SpellProverInput, V14, is_correct_with_pins};
+    use crate::{
+        BeamSource, NormalizedCharms, SpellProverInput, V14, is_correct_with_pins,
+        is_correct_with_trusted_pins,
+    };
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -2090,6 +2093,33 @@ app_public_inputs: {}
         let ok = check(&claim, &vec![Tx::Ethereum(record)], &BTreeMap::new())
             .expect("claim checks the source proof");
         assert_eq!(ok, true);
+    }
+
+    #[test]
+    fn trusted_pins_verify_a_proved_record_without_an_attestation() {
+        let spell = proved_spell();
+        let record = proved_record(&spell, v16_proof(&spell));
+        let mut claim = NormalizedSpell::default();
+        claim.tx.ins = Some(vec![UtxoId(record.tx_id(), 0)]);
+        claim.tx.coins = Some(Vec::new());
+        let input = SpellProverInput {
+            self_spell_vk: [0; 32],
+            prev_txs: vec![Tx::Ethereum(record)],
+            spell: claim,
+            tx_ins_beamed_source_utxos: BTreeMap::new(),
+            app_input: None,
+            v16_pubkey_attestation: None,
+            scroll_attestations: None,
+            scroll_chain: None,
+        };
+        let pins = test_falcon::pins();
+
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
+        let err = is_correct_with_pins(&input, &pins).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no v16 Falcon public key is pinned or attested"
+        );
     }
 
     #[test]

@@ -522,6 +522,27 @@ mod tests {
     }
 
     #[test]
+    fn v0_public_values_are_bincode_of_the_hex_vk_and_spell() {
+        let vk = [7u8; 32];
+        let spell = NormalizedSpell::default();
+        let v0 = to_serialized_pv(V0, &vk, &spell);
+        assert_eq!(v0, bincode::serialize(&(vk_hex(&vk), &spell)).unwrap());
+        assert_eq!(v0[..8], 66u64.to_le_bytes());
+        assert_eq!(&v0[8..74], vk_hex(&vk).as_bytes());
+
+        for version in V1..=V14 {
+            let cbor = to_serialized_pv(version, &vk, &spell);
+            assert_eq!(cbor[..3], [0x82, 0x78, 66], "v{version}");
+            assert_ne!(cbor, v0, "v{version}");
+        }
+        for version in [V15, CURRENT_VERSION] {
+            let cbor = to_serialized_pv(version, &vk, &spell);
+            assert_eq!(cbor[0], 0x82, "v{version}");
+            assert_ne!(cbor, v0, "v{version}");
+        }
+    }
+
+    #[test]
     fn future_versions_are_unsupported() {
         let err = verify_spell_proof(&[], &[], &[0; 32], CURRENT_VERSION + 1, None).unwrap_err();
         assert_eq!(

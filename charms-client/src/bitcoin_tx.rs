@@ -386,7 +386,7 @@ fn is_spell_op_return(out: &&TxOut) -> bool {
 }
 
 /// OP_RETURN (protocol v9+), falling back to the Taproot witness of the last input.
-fn parse_spell_and_proof(tx: &Transaction) -> anyhow::Result<(NormalizedSpell, Proof)> {
+pub(crate) fn parse_spell_and_proof(tx: &Transaction) -> anyhow::Result<(NormalizedSpell, Proof)> {
     match parse_spell_and_proof_from_op_return(tx) {
         Ok(result) => Ok(result),
         Err(_) => {

@@ -183,7 +183,6 @@ pub struct NormalizedTransaction {
 
 impl NormalizedTransaction {
     /// Return a sorted set of transaction IDs of the inputs.
-    /// Including source tx_ids for beamed inputs.
     pub fn prev_txids(&self) -> Option<BTreeSet<&TxId>> {
         self.ins
             .as_ref()
@@ -246,18 +245,51 @@ pub fn prev_spells(
     norm_spell: &NormalizedSpell,
     pins: &VerificationPins,
 ) -> anyhow::Result<BTreeMap<TxId, (NormalizedSpell, usize)>> {
+    Ok(prev_spells_and_plain_cardano_txids(prev_txs, spell_vk, norm_spell, pins)?.0)
+}
+
+/// IDs of the Cardano transactions in `prev_txs` that carry no valid spell. Such a plain CNT
+/// transfer contributes only its ledger `TOKEN` charms to [`prev_spells`], with no
+/// `versioned_apps`.
+pub fn plain_cardano_prev_txids(
+    prev_txs: &[Tx],
+    spell_vk: &[u8; 32],
+    pins: &VerificationPins,
+) -> BTreeSet<TxId> {
     prev_txs
         .iter()
-        .map(|tx| {
-            Ok((
-                tx.tx_id(),
-                (
-                    extended_normalized_spell(spell_vk, norm_spell, tx, pins)?,
-                    tx.tx_outs_len(),
-                ),
-            ))
+        .filter(|tx| {
+            matches!(tx, Tx::Cardano(cardano)
+                if cardano.extract_and_verify_spell_with_pins(spell_vk, pins).is_err())
         })
+        .map(Tx::tx_id)
         .collect()
+}
+
+/// [`prev_spells`] and [`plain_cardano_prev_txids`], verifying each transaction once.
+fn prev_spells_and_plain_cardano_txids(
+    prev_txs: &[Tx],
+    spell_vk: &[u8; 32],
+    norm_spell: &NormalizedSpell,
+    pins: &VerificationPins,
+) -> anyhow::Result<(BTreeMap<TxId, (NormalizedSpell, usize)>, BTreeSet<TxId>)> {
+    let mut spells = BTreeMap::new();
+    let mut plain_cardano_txids = BTreeSet::new();
+    for tx in prev_txs {
+        let spell = match tx {
+            Tx::Cardano(cardano) => {
+                let (spell, plain) =
+                    cardano.virtual_spell_and_is_plain(spell_vk, norm_spell, pins)?;
+                if plain {
+                    plain_cardano_txids.insert(tx.tx_id());
+                }
+                spell
+            }
+            _ => extended_normalized_spell(spell_vk, norm_spell, tx, pins)?,
+        };
+        spells.insert(tx.tx_id(), (spell, tx.tx_outs_len()));
+    }
+    Ok((spells, plain_cardano_txids))
 }
 
 /// Check if the spell is well-formed.
@@ -492,9 +524,30 @@ fn ensure_unique_prev_txids(prev_txs: &[Tx]) -> anyhow::Result<()> {
 }
 
 /// Check if the spell is correct. `Ok(false)` means the Scrolls outputs are not bound yet.
+///
+/// v16 previous proofs verify only under the `V16_FALCON_PUBKEY` attested in
+/// `input.v16_pubkey_attestation`: without an attestation, `pins.v16_falcon_pubkey` is ignored.
 pub fn is_correct_with_pins(
     input: &SpellProverInput,
     pins: &VerificationPins,
+) -> anyhow::Result<bool> {
+    is_correct_inner(input, pins, false)
+}
+
+/// [`is_correct_with_pins`] for an offline host check whose `pins` come from its own build:
+/// without `input.v16_pubkey_attestation`, v16 previous proofs verify under
+/// `pins.v16_falcon_pubkey`. An attestation, when present, is still verified.
+pub fn is_correct_with_trusted_pins(
+    input: &SpellProverInput,
+    pins: &VerificationPins,
+) -> anyhow::Result<bool> {
+    is_correct_inner(input, pins, true)
+}
+
+fn is_correct_inner(
+    input: &SpellProverInput,
+    pins: &VerificationPins,
+    trust_pinned_falcon_key: bool,
 ) -> anyhow::Result<bool> {
     let SpellProverInput {
         self_spell_vk: spell_vk,
@@ -508,7 +561,10 @@ pub fn is_correct_with_pins(
     } = input;
 
     ensure_unique_prev_txids(prev_txs)?;
-    let pins = &attested_pins(pins, spell_vk, v16_pubkey_attestation.as_ref())?;
+    let pins = &match v16_pubkey_attestation {
+        None if trust_pinned_falcon_key => pins.clone(),
+        attestation => attested_pins(pins, spell_vk, attestation.as_ref())?,
+    };
     let prev_owned = bind_prev_txs(spell, tx_ins_beamed_source_utxos, prev_txs)?;
     let prev_txs = &prev_owned;
     ensure_unique_prev_txids(prev_txs)?;
@@ -523,20 +579,17 @@ pub fn is_correct_with_pins(
         pins
     ));
 
-    let prev_spells = prev_spells(prev_txs, spell_vk, spell, pins)?;
+    let (prev_spells, plain_cardano_txids) =
+        prev_spells_and_plain_cardano_txids(prev_txs, spell_vk, spell, pins)?;
 
     ensure!(well_formed(spell, &prev_spells, tx_ins_beamed_source_utxos));
 
-    let Some(prev_txids) = spell.tx.prev_txids() else {
-        unreachable!("the spell is well formed: tx.ins MUST be Some");
-    };
-    let coinbase_hosted = is_coinbase_hosted_spell(spell);
-    let all_prev_txids: BTreeSet<_> = tx_ins_beamed_source_utxos
-        .values()
-        .map(|bs| &(bs.0).0)
-        .chain(prev_txids.into_iter().filter(|_| !coinbase_hosted))
-        .collect();
-    ensure!(all_prev_txids == prev_spells.keys().collect());
+    ensure!(
+        direct_prev_txids(spell, tx_ins_beamed_source_utxos)
+            == prev_spells.keys().copied().collect(),
+        "prev_txs must be exactly the transactions creating the spell's inputs and references \
+         and its beam sources"
+    );
 
     ensure_no_orphan_versioned_apps(spell)?;
     check_input_apps_are_referenced(spell, &prev_spells, tx_ins_beamed_source_utxos)?;
@@ -554,13 +607,22 @@ pub fn is_correct_with_pins(
     let apps = apps(spell);
     let charms_tx = to_tx(spell, &prev_spells, tx_ins_beamed_source_utxos, prev_txs);
 
-    check_app_version_continuity(spell, &prev_spells, tx_ins_beamed_source_utxos)?;
+    check_app_version_continuity_with_plain_cardano(
+        spell,
+        &prev_spells,
+        tx_ins_beamed_source_utxos,
+        &plain_cardano_txids,
+    )?;
 
     // Apps whose version changes between any spent charm's prev spell and this spell.
     // Whenever the version changes, the new contract must actually run to authorize the
     // transition -- the previous spell only signed off on `(vk, prev_version, prev_wasm)`.
-    let version_changed_apps =
-        collect_version_changed_apps(spell, &prev_spells, tx_ins_beamed_source_utxos);
+    let version_changed_apps = collect_version_changed_apps_with_plain_cardano(
+        spell,
+        &prev_spells,
+        tx_ins_beamed_source_utxos,
+        &plain_cardano_txids,
+    );
 
     authorize_version_changes(spell, &version_changed_apps, app_input.as_ref())?;
 
@@ -643,11 +705,29 @@ fn authorize_version_changes(
 
 /// Collect the set of apps whose version differs between a spent charm's source spell and
 /// the spending spell. Beamed inputs are resolved to their beam-source spell, the same way
-/// [`check_app_version_continuity`] does.
+/// [`check_app_version_continuity`] does. Every source is treated as a verified spell; see
+/// [`collect_version_changed_apps_with_plain_cardano`].
 pub fn collect_version_changed_apps(
     spell: &NormalizedSpell,
     prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
+) -> BTreeSet<App> {
+    collect_version_changed_apps_with_plain_cardano(
+        spell,
+        prev_spells,
+        tx_ins_beamed_source_utxos,
+        &BTreeSet::new(),
+    )
+}
+
+/// [`collect_version_changed_apps`], where a charm spent from a [`plain_cardano_prev_txids`]
+/// transaction has no version to continue: declaring one in `spell.versioned_apps` counts as a
+/// change, so the signed binary must run to authorize it.
+pub fn collect_version_changed_apps_with_plain_cardano(
+    spell: &NormalizedSpell,
+    prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
+    tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
+    plain_cardano_txids: &BTreeSet<TxId>,
 ) -> BTreeSet<App> {
     let Some(tx_ins) = &spell.tx.ins else {
         return BTreeSet::new();
@@ -665,13 +745,15 @@ pub fn collect_version_changed_apps(
             continue;
         };
         for app in prev_charms.keys() {
-            if let (Some(prev_va), Some(cur_va)) = (
-                source_spell.versioned_apps.get(&app.vk),
-                spell.versioned_apps.get(&app.vk),
-            ) {
-                if prev_va.version != cur_va.version {
-                    changed.insert(app.clone());
-                }
+            let Some(cur_va) = spell.versioned_apps.get(&app.vk) else {
+                continue;
+            };
+            let version_changed = match source_spell.versioned_apps.get(&app.vk) {
+                Some(prev_va) => prev_va.version != cur_va.version,
+                None => plain_cardano_txids.contains(&source_utxo_id.0),
+            };
+            if version_changed {
+                changed.insert(app.clone());
             }
         }
     }
@@ -822,10 +904,29 @@ pub fn check_prev_versioned_apps_consistency(
 ///   situation is independently rejected earlier by [`check_input_apps_are_referenced`], because
 ///   allowing it would let an app's contract be bypassed entirely. Keeping the local tolerance here
 ///   makes this function a pure per-input rule that can be reasoned about in isolation.
+/// - Every source is treated as a verified spell; see
+///   [`check_app_version_continuity_with_plain_cardano`].
 pub fn check_app_version_continuity(
     spell: &NormalizedSpell,
     prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
+) -> anyhow::Result<()> {
+    check_app_version_continuity_with_plain_cardano(
+        spell,
+        prev_spells,
+        tx_ins_beamed_source_utxos,
+        &BTreeSet::new(),
+    )
+}
+
+/// [`check_app_version_continuity`], where a charm spent from a [`plain_cardano_prev_txids`]
+/// transaction has no version to continue: the spending spell may declare one, and
+/// [`collect_version_changed_apps_with_plain_cardano`] then requires its signed binary to run.
+pub fn check_app_version_continuity_with_plain_cardano(
+    spell: &NormalizedSpell,
+    prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
+    tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
+    plain_cardano_txids: &BTreeSet<TxId>,
 ) -> anyhow::Result<()> {
     let Some(tx_ins) = &spell.tx.ins else {
         unreachable!("called after well_formed");
@@ -873,8 +974,11 @@ pub fn check_app_version_continuity(
                 // it as simple; introducing a `versioned_apps` entry here would silently
                 // re-anchor the charm to an arbitrary `(version, wasm_hash)` that nobody
                 // ever signed (the simple-transfer path would skip the signature check).
+                // A plain Cardano transfer carries no spell, so it lost the version rather
+                // than declaring the app simple; there the declaration is a version change.
                 ensure!(
-                    !spell.versioned_apps.contains_key(&app.vk),
+                    plain_cardano_txids.contains(&source_utxo_id.0)
+                        || !spell.versioned_apps.contains_key(&app.vk),
                     "input #{} ({}), app {}: the spent charm is from a previous spell that \
                      treated this app as simple (no `versioned_apps` entry); the spending \
                      spell cannot retroactively declare it versioned",
@@ -1003,19 +1107,17 @@ fn hosting_ethereum_record<'a>(
     })
 }
 
+/// The transactions creating the spell's inputs and references, and its beam sources. The
+/// synthetic input of a coinbase-hosted spell has no creating transaction.
 fn direct_prev_txids(
     spell: &NormalizedSpell,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
 ) -> BTreeSet<TxId> {
-    let mut direct = BTreeSet::new();
-    if let Some(ins) = &spell.tx.ins {
-        direct.extend(ins.iter().map(|utxo| utxo.0));
-    }
-    if let Some(refs) = &spell.tx.refs {
-        direct.extend(refs.iter().map(|utxo| utxo.0));
-    }
-    direct.extend(tx_ins_beamed_source_utxos.values().map(|source| source.0.0));
-    direct
+    let ins = (spell.tx.ins.iter().flatten()).filter(|_| !is_coinbase_hosted_spell(spell));
+    ins.chain(spell.tx.refs.iter().flatten())
+        .map(|utxo| utxo.0)
+        .chain(tx_ins_beamed_source_utxos.values().map(|source| source.0.0))
+        .collect()
 }
 
 fn spell_input_and_ref_txids(spell: &NormalizedSpell) -> BTreeSet<TxId> {
@@ -1239,15 +1341,19 @@ pub fn beamed_out_to_hash(spell: &NormalizedSpell, i: u32) -> Option<&B32> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::bitcoin_tx::LitecoinTx;
+    use crate::bitcoin_tx::{
+        BitcoinTx, LitecoinTx,
+        test_support::{proven_v16_tx, spending},
+    };
+    use crate::cardano_tx::test_support::plain_token_transfer;
     use crate::scrolls::coinbase_utxo_id;
     use crate::tx::{
         EnchantedTx,
         test_falcon::{self, attest},
     };
     use crate::{BeamSource, NormalizedSpell};
-    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
-    use charms_data::{App, Data, NativeOutput, TxId, UtxoId, VersionedApp, util};
+    use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+    use charms_data::{App, AppSignature, Data, NativeOutput, TxId, UtxoId, VersionedApp, util};
     use std::str::FromStr;
     use test_strategy::proptest;
 
@@ -2261,5 +2367,266 @@ app_public_inputs: {}
             hosting_tx(&spell, &prev_txs),
             Some(Tx::Bitcoin(_))
         ));
+    }
+
+    #[test]
+    fn a_coinbase_hosted_spell_needs_exactly_the_prev_txs_of_its_references() {
+        let ref_tx = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let unrelated = Tx::try_from(SAMPLE_CARDANO_TX_HEX).unwrap();
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![coinbase_utxo_id(840_000)]);
+        spell.tx.refs = Some(vec![UtxoId(ref_tx.tx_id(), 0)]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        let pins = VerificationPins::default();
+        let check = |spell: &NormalizedSpell, prev_txs: &[&Tx]| {
+            let prev_txs = prev_txs.iter().map(|&tx| tx.clone()).collect();
+            is_correct_with_pins(&prover_input(spell.clone(), prev_txs), &pins)
+        };
+
+        assert!(check(&spell, &[&ref_tx]).unwrap());
+        assert!(check(&spell, &[]).is_err());
+        let mut without_refs = spell.clone();
+        without_refs.tx.refs = None;
+        for (spell, prev_txs) in [
+            (&spell, vec![&ref_tx, &unrelated]),
+            (&without_refs, vec![&ref_tx]),
+        ] {
+            let err = check(spell, &prev_txs).unwrap_err();
+            assert!(
+                err.to_string().contains("prev_txs must be exactly"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_may_come_from_a_transaction_no_input_spends() {
+        let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let ref_tx = Tx::try_from(SAMPLE_CARDANO_TX_HEX).unwrap();
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(host.tx_id(), 0)]);
+        spell.tx.refs = Some(vec![UtxoId(ref_tx.tx_id(), 0)]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        let pins = VerificationPins::default();
+
+        let input = prover_input(spell.clone(), vec![host.clone(), ref_tx]);
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
+        assert!(is_correct_with_pins(&prover_input(spell, vec![host]), &pins).is_err());
+    }
+
+    /// Spends output 0 of `prev`, which holds 100 `app` tokens, into one output.
+    fn token_spend(
+        app: &App,
+        prev: &Tx,
+        version: Option<VersionedApp>,
+        app_input: Option<AppInput>,
+    ) -> SpellProverInput {
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(prev.tx_id(), 0)]);
+        spell.app_public_inputs.insert(app.clone(), Data::empty());
+        spell.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
+        spell
+            .versioned_apps
+            .extend(version.map(|v| (app.vk.clone(), v)));
+        SpellProverInput {
+            app_input,
+            ..prover_input(spell, vec![prev.clone()])
+        }
+    }
+
+    /// A v16 Bitcoin transaction, proven under spell VK `[0; 32]`, whose output 0 holds 100
+    /// `app` tokens and whose spell has no `versioned_apps`.
+    fn v16_bitcoin_tokens(app: &App) -> Tx {
+        let mut carried = NormalizedSpell::default();
+        carried.app_public_inputs.insert(app.clone(), Data::empty());
+        carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
+        let (tx, _) = proven_v16_tx(vec![spending([1; 32], 0)], 1, &[0; 32], &carried);
+        Tx::Bitcoin(BitcoinTx::Simple(tx))
+    }
+
+    #[test]
+    fn trusted_pins_verify_v16_prev_txs_under_the_pinned_key_without_an_attestation() {
+        let input = token_spend(&an_app(), &v16_bitcoin_tokens(&an_app()), None, None);
+        let pins = test_falcon::pins();
+
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
+        let err = is_correct_with_pins(&input, &pins).unwrap_err();
+        assert!(err.to_string().contains("not a simple transfer"), "{err}");
+        assert!(is_correct_with_trusted_pins(&input, &VerificationPins::default()).is_err());
+    }
+
+    #[test]
+    fn trusted_pins_still_verify_a_supplied_attestation() {
+        let mut input = token_spend(&an_app(), &v16_bitcoin_tokens(&an_app()), None, None);
+        let pins = VerificationPins {
+            v16_falcon_pubkey: Some(test_falcon::keypair().1.clone()),
+            ..attesting_pins()
+        };
+
+        input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0; 32]));
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
+
+        input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0x15; 32]));
+        for check in [is_correct_with_pins, is_correct_with_trusted_pins] {
+            let err = check(&input, &pins).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("invalid V16_FALCON_PUBKEY attestation"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A Wasm module whose `_start` accepts every transaction and whose `__app_version` returns
+    /// `version`.
+    fn versioned_wasm(version: u8) -> Vec<u8> {
+        assert!(version < 0x40, "one-byte SLEB128 immediate");
+        [
+            &b"\0asm\x01\0\0\0"[..],
+            &[0x01, 0x08, 0x02, 0x60, 0x00, 0x00, 0x60, 0x00, 0x01, 0x7f],
+            &[0x03, 0x03, 0x02, 0x00, 0x01],
+            &[0x05, 0x03, 0x01, 0x00, 0x01],
+            &[0x07, 0x23, 0x03, 0x06],
+            b"memory",
+            &[0x02, 0x00, 0x06],
+            b"_start",
+            &[0x00, 0x00, 0x0d],
+            b"__app_version",
+            &[0x00, 0x01],
+            &[
+                0x0a, 0x09, 0x02, 0x02, 0x00, 0x0b, 0x04, 0x00, 0x41, version, 0x0b,
+            ],
+        ]
+        .concat()
+    }
+
+    /// A `TOKEN` app whose `vk` hashes the BIP-340 key with secret `[seed; 32]`, its binary at
+    /// `version`, and the `app_input` carrying that binary signed by the key.
+    fn signed_token(seed: u8, version: u8) -> (App, VersionedApp, AppInput) {
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        let public_key = keypair.x_only_public_key().0.serialize();
+        let wasm = versioned_wasm(version);
+        let wasm_hash = B32(Sha256::digest(&wasm).into());
+        let signature = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(wasm_hash.0), &keypair)
+            .serialize();
+        let app = App {
+            tag: TOKEN,
+            identity: B32([0x31; 32]),
+            vk: B32(Sha256::digest(public_key).into()),
+        };
+        let app_input = AppInput {
+            app_binaries: BTreeMap::from([(wasm_hash.clone(), wasm)]),
+            app_private_inputs: BTreeMap::new(),
+            app_signatures: BTreeMap::from([(
+                app.vk.clone(),
+                AppSignature {
+                    public_key: B32(public_key),
+                    signature,
+                },
+            )]),
+        };
+        let version = VersionedApp {
+            version: version.into(),
+            wasm_hash,
+        };
+        (app, version, app_input)
+    }
+
+    #[test]
+    fn tokens_from_a_plain_cardano_transfer_take_a_signed_version() {
+        let (app, version, app_input) = signed_token(0x33, 3);
+        let prev = Tx::Cardano(plain_token_transfer(&app, 100));
+        let pins = VerificationPins::default();
+        assert_eq!(
+            plain_cardano_prev_txids(&[prev.clone()], &[0; 32], &pins),
+            BTreeSet::from([prev.tx_id()])
+        );
+
+        let declared = token_spend(&app, &prev, Some(version), Some(app_input));
+        assert!(is_correct_with_pins(&declared, &pins).unwrap());
+        let simple = token_spend(&app, &prev, None, None);
+        assert!(is_correct_with_pins(&simple, &pins).unwrap());
+    }
+
+    #[test]
+    fn a_version_declared_after_a_plain_cardano_transfer_must_run_its_signed_binary() {
+        let (app, version, app_input) = signed_token(0x33, 3);
+        let prev = Tx::Cardano(plain_token_transfer(&app, 100));
+        let pins = VerificationPins::default();
+        let check = |app_input: Option<AppInput>| {
+            let input = token_spend(&app, &prev, Some(version.clone()), app_input);
+            is_correct_with_pins(&input, &pins).map_err(|e| format!("{e:#}"))
+        };
+
+        let err = check(None).unwrap_err();
+        assert!(err.contains("version changes were declared"), "{err}");
+
+        let unsigned = AppInput {
+            app_signatures: BTreeMap::new(),
+            ..app_input.clone()
+        };
+        let err = check(Some(unsigned)).unwrap_err();
+        assert!(err.contains("missing signature for versioned app"), "{err}");
+
+        let other_key = signed_token(0x34, 3).2.app_signatures.into_values();
+        let wrong_key = AppInput {
+            app_signatures: BTreeMap::from([(app.vk.clone(), other_key.last().unwrap())]),
+            ..app_input.clone()
+        };
+        let err = check(Some(wrong_key)).unwrap_err();
+        assert!(err.contains("public key hash does not match"), "{err}");
+
+        let mut forged = app_input;
+        forged.app_signatures.get_mut(&app.vk).unwrap().signature[0] ^= 1;
+        let err = check(Some(forged)).unwrap_err();
+        assert!(err.contains("BIP-340 Schnorr signature"), "{err}");
+    }
+
+    #[test]
+    fn a_verified_spell_that_kept_the_app_simple_still_rejects_a_version_declaration() {
+        let (app, version, app_input) = signed_token(0x33, 3);
+        let prev = v16_bitcoin_tokens(&app);
+        let pins = attesting_pins();
+        let attested = |mut input: SpellProverInput| {
+            input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0; 32]));
+            is_correct_with_pins(&input, &pins)
+        };
+        assert!(
+            plain_cardano_prev_txids(&[prev.clone()], &[0; 32], &test_falcon::pins()).is_empty()
+        );
+
+        assert!(attested(token_spend(&app, &prev, None, None)).unwrap());
+        let err = attested(token_spend(&app, &prev, Some(version), Some(app_input))).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot retroactively declare it versioned"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_plain_cardano_source_turns_a_version_declaration_into_a_change() {
+        let app = an_app();
+        let (spell, prev_spells) =
+            build_continuity_fixture(app.clone(), None, Some(versioned(2, HASH_A)), true);
+        let plain = prev_spells.keys().copied().collect();
+        let no_beams = BTreeMap::new();
+
+        check_app_version_continuity_with_plain_cardano(&spell, &prev_spells, &no_beams, &plain)
+            .unwrap();
+        assert_eq!(
+            collect_version_changed_apps_with_plain_cardano(
+                &spell,
+                &prev_spells,
+                &no_beams,
+                &plain
+            ),
+            BTreeSet::from([app])
+        );
+        assert!(check_app_version_continuity(&spell, &prev_spells, &no_beams).is_err());
+        assert!(collect_version_changed_apps(&spell, &prev_spells, &no_beams).is_empty());
     }
 }

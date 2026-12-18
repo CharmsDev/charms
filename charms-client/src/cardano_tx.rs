@@ -124,6 +124,23 @@ impl CardanoTx {
         spell.tx.coins = Some(self.all_coin_outs(&spell)?);
         Ok(spell)
     }
+
+    /// [`EnchantedTx::virtual_spell_with_pins`], and whether `self` is a plain CNT transfer:
+    /// a transaction without a valid spell, whose virtual spell is only its ledger `TOKEN` CNTs.
+    pub fn virtual_spell_and_is_plain(
+        &self,
+        spell_vk: &[u8; 32],
+        next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
+    ) -> anyhow::Result<(NormalizedSpell, bool)> {
+        match self.extract_and_verify_spell_with_pins(spell_vk, pins) {
+            Ok(mut spell) => {
+                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
+                Ok((spell, false))
+            }
+            Err(_) => Ok((self.token_virtual_spell(next_spell, pins)?, true)),
+        }
+    }
 }
 
 impl EnchantedTx for CardanoTx {
@@ -162,13 +179,9 @@ impl EnchantedTx for CardanoTx {
         next_spell: &NormalizedSpell,
         pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
-        match self.extract_and_verify_spell_with_pins(spell_vk, pins) {
-            Ok(mut spell) => {
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok(spell)
-            }
-            Err(_) => self.token_virtual_spell(next_spell, pins),
-        }
+        Ok(self
+            .virtual_spell_and_is_plain(spell_vk, next_spell, pins)?
+            .0)
     }
 
     fn tx_outs_len(&self) -> usize {
@@ -251,7 +264,7 @@ type V16Carried = (NormalizedSpell, Proof, Vec<u32>);
 
 /// Decodes `(spell, proof, input_permutation)`. A v16 spell carries its permutation in the
 /// datum; a pre-v16 spell carries it in the withdraw-0 redeemer.
-fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
+pub(crate) fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
     let data = extract_single_bytes_datum(&tx.body.outputs)?;
     if let Ok((spell, proof, permutation)) = util::read::<V16Carried, _>(data.as_slice()) {
         ensure!(
@@ -753,6 +766,34 @@ pub fn tx_hash(tx_id: TxId) -> TransactionHash {
     txid_bytes.reverse(); // Charms use Bitcoin's reverse byte order for txids
     let tx_hash = txid_bytes.into();
     tx_hash
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use cml_chain::{
+        Value,
+        address::EnterpriseAddress,
+        crypto::Ed25519KeyHash,
+        transaction::{TransactionBody, TransactionInput, TransactionWitnessSet},
+    };
+
+    /// A datum-less wallet transfer whose output 0 holds `amount` `app` CNTs.
+    pub fn plain_token_transfer(app: &App, amount: u64) -> CardanoTx {
+        let mut multiasset = MultiAsset::new();
+        multiasset.set(policy_id(app).0, asset_name(app), amount);
+        let key_hash = Ed25519KeyHash::from_raw_bytes(&[0x51; 28]).unwrap();
+        let address = EnterpriseAddress::new(0, Credential::new_pub_key(key_hash)).to_address();
+        let output = TransactionOutput::new(address, Value::new(2_000_000, multiasset), None, None);
+        let input = TransactionInput::new(TransactionHash::from([0x52; 32]), 0);
+        let body = TransactionBody::new(vec![input].into(), vec![output], 200_000);
+        CardanoTx::Simple(Transaction::new(
+            body,
+            TransactionWitnessSet::new(),
+            true,
+            None,
+        ))
+    }
 }
 
 #[cfg(test)]

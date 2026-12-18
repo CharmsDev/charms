@@ -42,7 +42,22 @@ pub fn verify_snark_proof(
         spell_version < CURRENT_VERSION,
         "spell version {spell_version} is not proven with Groth16"
     );
-    let groth16_vk = groth16_vk(spell_version)?;
+    verify_under_vk(
+        groth16_vk(spell_version)?,
+        proof,
+        public_values,
+        sp1_vkey_hash,
+        spell_version,
+    )
+}
+
+fn verify_under_vk(
+    groth16_vk: &[u8],
+    proof: &[u8],
+    public_values: &[u8],
+    sp1_vkey_hash: &[u8; 32],
+    spell_version: u32,
+) -> anyhow::Result<()> {
     ensure!(
         proof.len() >= VK_HASH_PREFIX_LENGTH,
         "could not verify spell proof: invalid proof"
@@ -225,7 +240,16 @@ fn parse_verifying_key(buf: &[u8]) -> anyhow::Result<VerifyingKey<Bn254>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{V0, V1, V4, V12, V14, V15, V16, tx::UnsupportedSpellVersion};
+    use crate::{
+        NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V4, V8, V10, V12, V14, V15, V16,
+        bitcoin_tx, cardano_tx,
+        tx::{
+            EnchantedTx, Tx, UnsupportedSpellVersion, V0_GROTH16_VK_BYTES, VerificationPins,
+            spell_vk, test_falcon, to_serialized_pv, verify_spell_proof,
+        },
+    };
+    use ark_ec::{AffineRepr, CurveGroup};
+    use ark_ff::{BigInteger, Field};
 
     struct Vector {
         program_vk: [u8; 32],
@@ -347,5 +371,263 @@ mod tests {
     #[test]
     fn public_values_hash_is_masked() {
         assert_eq!(hash_public_inputs_bn254(b"")[0] & 0xe0, 0);
+    }
+
+    struct Released {
+        spell: NormalizedSpell,
+        program_vk: [u8; 32],
+        proof: Vec<u8>,
+    }
+
+    impl Released {
+        fn public_values(&self) -> Vec<u8> {
+            to_serialized_pv(self.spell.version, &self.program_vk, &self.spell)
+        }
+    }
+
+    fn released(json: &str) -> (Tx, Released) {
+        let tx: Tx = serde_json::from_str(json).unwrap();
+        let (spell, proof) = match &tx {
+            Tx::Bitcoin(btc) => (
+                bitcoin_tx::spell_for_display(btc.inner()).unwrap(),
+                bitcoin_tx::parse_spell_and_proof(btc.inner()).unwrap().1,
+            ),
+            Tx::Cardano(ada) => (
+                ada.spell_for_display().unwrap(),
+                cardano_tx::decode_carried(ada.inner()).unwrap().1,
+            ),
+            _ => unreachable!(),
+        };
+        let program_vk = *spell_vk(spell.version, &[0; 32]).unwrap();
+        let released = Released {
+            spell,
+            program_vk,
+            proof,
+        };
+        (tx, released)
+    }
+
+    fn released_v8_and_v10() -> [(Tx, Released); 2] {
+        [
+            released(include_str!("../testdata/bitcoin-v8-tx.json")),
+            released(include_str!("../testdata/cardano-v10-tx.json")),
+        ]
+    }
+
+    #[test]
+    fn released_gnark_v5_spells_verify() {
+        for ((tx, r), version) in released_v8_and_v10().into_iter().zip([V8, V10]) {
+            let spell = tx
+                .extract_and_verify_spell_with_pins(&[0; 32], &VerificationPins::default())
+                .unwrap();
+            assert_eq!(spell.version, version);
+            assert_eq!(spell, r.spell);
+            verify_snark_proof(&r.proof, &r.public_values(), &r.program_vk, version).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_flipped_byte_in_a_released_gnark_v5_proof_fails() {
+        for (_, r) in released_v8_and_v10() {
+            let public_values = r.public_values();
+            let a = VK_HASH_PREFIX_LENGTH;
+            for i in [0, a + 31, a + 64 + 100, a + 192 + 10, r.proof.len() - 1] {
+                let mut proof = r.proof.clone();
+                proof[i] ^= 1;
+                assert!(
+                    verify_snark_proof(&proof, &public_values, &r.program_vk, r.spell.version)
+                        .is_err(),
+                    "byte {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn altered_public_values_fail_a_released_gnark_v5_proof() {
+        for (_, r) in released_v8_and_v10() {
+            let version = r.spell.version;
+            let mut flipped = r.public_values();
+            *flipped.last_mut().unwrap() ^= 1;
+            let mut extra_output = r.spell.clone();
+            extra_output.tx.outs.push(Default::default());
+            for public_values in [
+                flipped,
+                to_serialized_pv(version, &r.program_vk, &extra_output),
+                to_serialized_pv(V0, &r.program_vk, &r.spell),
+                to_serialized_pv(V15, &r.program_vk, &r.spell),
+            ] {
+                let err = verify_snark_proof(&r.proof, &public_values, &r.program_vk, version)
+                    .unwrap_err();
+                assert!(err.to_string().contains("pairing check failed"), "{err}");
+            }
+
+            let mut other_program = r.program_vk;
+            other_program[31] ^= 1;
+            assert!(
+                verify_snark_proof(&r.proof, &r.public_values(), &other_program, version).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_released_gnark_v5_proof_is_neither_a_v12_nor_a_v16_proof() {
+        for (_, r) in released_v8_and_v10() {
+            let public_values = r.public_values();
+
+            let err = verify_snark_proof(&r.proof, &public_values, &r.program_vk, V12).unwrap_err();
+            assert!(err.to_string().contains("groth16 vkey hash"), "{err}");
+            let own_vk = groth16_vk(r.spell.version).unwrap();
+            let err =
+                verify_under_vk(own_vk, &r.proof, &public_values, &r.program_vk, V12).unwrap_err();
+            assert!(err.to_string().contains("exit code"), "{err}");
+
+            let err = verify_snark_proof(&r.proof, &public_values, &r.program_vk, V16).unwrap_err();
+            assert!(err.to_string().contains("not proven with Groth16"), "{err}");
+            let falcon = Some(test_falcon::keypair().1.as_slice());
+            let err = verify_spell_proof(&r.proof, &public_values, &r.program_vk, V16, falcon)
+                .unwrap_err();
+            assert!(err.to_string().contains("v16 spell proof must be"), "{err}");
+        }
+    }
+
+    fn fq_bytes(x: Fq) -> Vec<u8> {
+        x.into_bigint().to_bytes_be()
+    }
+
+    fn y_flag(is_smallest: bool) -> u8 {
+        match is_smallest {
+            true => FLAG_SMALLEST_Y,
+            false => FLAG_LARGEST_Y,
+        }
+    }
+
+    fn g1_compressed_bytes(p: G1Affine) -> Vec<u8> {
+        let (smallest, _) = G1Affine::get_ys_from_x_unchecked(p.x).unwrap();
+        let mut bytes = fq_bytes(p.x);
+        bytes[0] |= y_flag(p.y == smallest);
+        bytes
+    }
+
+    fn g2_compressed_bytes(p: G2Affine) -> Vec<u8> {
+        let (smallest, _) = G2Affine::get_ys_from_x_unchecked(p.x).unwrap();
+        let mut bytes = [fq_bytes(p.x.c1), fq_bytes(p.x.c0)].concat();
+        bytes[0] |= y_flag(p.y == smallest);
+        bytes
+    }
+
+    fn g1_uncompressed_bytes(p: G1Affine) -> Vec<u8> {
+        [fq_bytes(p.x), fq_bytes(p.y)].concat()
+    }
+
+    fn g2_uncompressed_bytes(p: G2Affine) -> Vec<u8> {
+        [p.x.c1, p.x.c0, p.y.c1, p.y.c0].map(fq_bytes).concat()
+    }
+
+    /// A two-input gnark v5 VK and a proof of `(sp1_vkey_hash, public_values)` under it, built
+    /// from a known trapdoor.
+    fn synthetic_gnark_v5(sp1_vkey_hash: &[u8; 32], public_values: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let [alpha, beta, gamma, delta, a, b, k0, k1, k2] =
+            [3u64, 5, 7, 11, 13, 17, 19, 23, 29].map(Fr::from);
+        let x0 = scalar(sp1_vkey_hash).unwrap();
+        let x1 = scalar(&hash_public_inputs_bn254(public_values)).unwrap();
+        let ic = k0 + x0 * k1 + x1 * k2;
+        let c = (a * b - alpha * beta - ic * gamma) * delta.inverse().unwrap();
+        let g1 = |s: Fr| (G1Affine::generator() * s).into_affine();
+        let g2 = |s: Fr| (G2Affine::generator() * s).into_affine();
+
+        let vk = [
+            g1_compressed_bytes(g1(alpha)),
+            vec![0; 32],
+            g2_compressed_bytes(g2(beta)),
+            g2_compressed_bytes(g2(gamma)),
+            vec![0; 32],
+            g2_compressed_bytes(g2(delta)),
+            3u32.to_be_bytes().to_vec(),
+            g1_compressed_bytes(g1(k0)),
+            g1_compressed_bytes(g1(k1)),
+            g1_compressed_bytes(g1(k2)),
+        ]
+        .concat();
+        let proof = [
+            Sha256::digest(&vk)[..VK_HASH_PREFIX_LENGTH].to_vec(),
+            g1_uncompressed_bytes(g1(a)),
+            g2_uncompressed_bytes(g2(b)),
+            g1_uncompressed_bytes(g1(c)),
+        ]
+        .concat();
+        (vk, proof)
+    }
+
+    fn v0_public_values() -> Vec<u8> {
+        to_serialized_pv(V0, &V0_SPELL_VK, &NormalizedSpell::default())
+    }
+
+    #[test]
+    fn a_two_input_gnark_v5_proof_verifies_as_v0() {
+        let public_values = v0_public_values();
+        let (vk, proof) = synthetic_gnark_v5(&V0_SPELL_VK, &public_values);
+        verify_under_vk(&vk, &proof, &public_values, &V0_SPELL_VK, V0).unwrap();
+    }
+
+    #[test]
+    fn a_tampered_or_truncated_v0_proof_fails() {
+        let public_values = v0_public_values();
+        let (vk, proof) = synthetic_gnark_v5(&V0_SPELL_VK, &public_values);
+        let verify = |proof: &[u8]| verify_under_vk(&vk, proof, &public_values, &V0_SPELL_VK, V0);
+
+        let a = VK_HASH_PREFIX_LENGTH;
+        for i in [0, a + 31, a + 64 + 127, proof.len() - 1] {
+            let mut tampered = proof.clone();
+            tampered[i] ^= 1;
+            assert!(verify(&tampered).is_err(), "byte {i}");
+        }
+
+        let mut swapped = proof.clone();
+        swapped[a..a + 64].copy_from_slice(&proof[a + 192..]);
+        swapped[a + 192..].copy_from_slice(&proof[a..a + 64]);
+        let err = verify(&swapped).unwrap_err();
+        assert!(err.to_string().contains("pairing check failed"), "{err}");
+
+        for len in [0, a - 1, a, a + 64, proof.len() - 1] {
+            let err = verify(&proof[..len]).unwrap_err();
+            assert!(err.to_string().contains("invalid"), "length {len}: {err}");
+        }
+        let err = verify(&[proof.as_slice(), &[0]].concat()).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid gnark proof length"),
+            "{err}"
+        );
+
+        let mut other_public_values = public_values.clone();
+        other_public_values.push(0);
+        for (public_values, sp1_vkey_hash) in [
+            (&other_public_values, &V0_SPELL_VK),
+            (&public_values, &V1_SPELL_VK),
+        ] {
+            let err = verify_under_vk(&vk, &proof, public_values, sp1_vkey_hash, V0).unwrap_err();
+            assert!(err.to_string().contains("pairing check failed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn v0_proofs_are_checked_against_the_released_v0_vk() {
+        let public_values = v0_public_values();
+        let (_, proof) = synthetic_gnark_v5(&V0_SPELL_VK, &public_values);
+        let verify = |proof: &[u8]| verify_snark_proof(proof, &public_values, &V0_SPELL_VK, V0);
+
+        let err = verify(&proof).unwrap_err();
+        assert!(err.to_string().contains("groth16 vkey hash"), "{err}");
+
+        let mut forged = proof.clone();
+        forged[..VK_HASH_PREFIX_LENGTH]
+            .copy_from_slice(&Sha256::digest(V0_GROTH16_VK_BYTES)[..VK_HASH_PREFIX_LENGTH]);
+        let err = verify(&forged).unwrap_err();
+        assert!(err.to_string().contains("pairing check failed"), "{err}");
+
+        for len in [0, VK_HASH_PREFIX_LENGTH, forged.len() - 1] {
+            let err = verify(&forged[..len]).unwrap_err();
+            assert!(err.to_string().contains("invalid"), "length {len}: {err}");
+        }
     }
 }

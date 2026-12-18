@@ -3,17 +3,22 @@ pub use charms_client::{
     CHARMS_PROVE_API_URL, CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
     NormalizedTransaction, VerificationPins, bitcoin_tx, cardano_tx, request, tx,
 };
-use charms_teevm::pins::V16DeploymentPins;
+pub use charms_teevm::pins::V16DeploymentPins;
 #[cfg(feature = "wasm")]
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 
+/// Every deployment pin this build was compiled with, including those [`VerificationPins`]
+/// does not carry.
+pub fn compiled_deployment_pins() -> V16DeploymentPins {
+    V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON)
+        .expect("build.rs validated the deployment pins")
+}
+
 /// The [`VerificationPins`] this build was compiled with. Unpinned keys fail closed.
 pub fn compiled_pins() -> VerificationPins {
-    let pins = V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON)
-        .expect("build.rs validated the deployment pins");
-    VerificationPins::from_deployment_pins(&pins)
+    VerificationPins::from_deployment_pins(&compiled_deployment_pins())
 }
 
 #[cfg(feature = "wasm")]
@@ -48,8 +53,14 @@ mod tests {
     use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
     #[test]
+    fn the_compiled_deployment_pins_are_the_pins_the_build_environment_set() {
+        let set = V16DeploymentPins::from_env(|name| std::env::var(name).ok()).unwrap();
+        assert_eq!(compiled_deployment_pins(), set);
+    }
+
+    #[test]
     fn the_compiled_constants_match_the_compiled_pins() {
-        let pins = V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).unwrap();
+        let pins = compiled_deployment_pins();
         assert_eq!(SPELL_VK, pins.spell_vk.unwrap_or([0; 32]));
         assert_eq!(V16_FALCON_PUBKEY, pins.v16_falcon_pubkey.as_deref());
         assert_eq!(
