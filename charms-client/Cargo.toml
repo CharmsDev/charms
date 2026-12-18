@@ -32,7 +32,6 @@ charms-data = { path = "../charms-data", version = "16.0.0" }
 charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
 cml-chain = { workspace = true, default-features = false }
 cml-core = { workspace = true, default-features = false }
-const_format = { version = "0.2.37" }
 ed25519-dalek = { workspace = true }
 enum_dispatch = { version = "0.3.13" }
 hex = { workspace = true }

@@ -1,11 +1,11 @@
 ---
 name: verify-charms
-description: "Drive the Charms CLI (charms) the way a user does: build the test-profile binary, run spell, app, tx, and util commands in an isolated terminal, and capture transcripts. Use to prove CLI behavior in this repo. The prover HTTP server and the Ethereum Foundry contracts are separate surfaces and are not what this skill drives."
+description: "Drive the Charms CLI (charms) the way a user does: build the test-profile binary, run spell, app, tx, and util commands in an isolated terminal, and capture transcripts. Use to prove CLI behavior in this repo. The Ethereum Foundry contracts are a separate surface and are not what this skill drives."
 ---
 
 # Verify Charms
 
-Charms is a Rust CLI for programmable assets on Bitcoin, Cardano, and Ethereum. The user-facing surface this skill drives is the `charms` binary. Two other surfaces exist and are out of this harness: the prover HTTP server (`charms server`, `GET /ready`, `POST /spells/prove`) and the Foundry contracts in `ethereum/` (`forge test`). `charms wallet list` shells out to `bitcoin-cli` and is not an isolated check.
+Charms is a Rust CLI for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. The user-facing surface this skill drives is the `charms` binary. The Foundry contracts in `ethereum/` (`forge test`) are out of this harness. `charms wallet list` shells out to `bitcoin-cli` and is not an isolated check.
 
 The CLI is short-lived. Launch builds the binary once. Each drive runs in its own tmux session, with a disposable work directory. Proof transcripts stay under `/tmp/charms-verify-evidence/$CHARMS_VERIFY_RUN_ID/` and cleanup does not delete them.
 
@@ -19,7 +19,7 @@ export CHARMS_VERIFY_REPO="<repository-root>"
 .cursor/skills/verify-charms/scripts/control-charms launch
 ```
 
-`CHARMS_VERIFY_RUN_ID` must match `[A-Za-z0-9._-]+`. `protoc` must be on `PATH` before that build. `sp1-prover-types` compiles protobufs and fails with `Could not find protoc` when it is missing. The image workflow installs protoc 34.x; protoc 3.21 is enough for this crate. Check with `protoc --version`.
+`CHARMS_VERIFY_RUN_ID` must match `[A-Za-z0-9._-]+`.
 
 Launch runs the repo build with `CARGO_TARGET_DIR` set to `<repository-root>/target`:
 
@@ -39,7 +39,7 @@ Those directories, and the parents `/tmp/charms-verify-work`, `/tmp/charms-verif
 
 Do not start a second `cargo build` against the same checkout at the same time. Two runs may share the already-built binary if they use different run ids, work directories, and tmux sessions.
 
-This launch does not pass `--features prover`, so the binary is not an SP1 prover. `charms spell prove` on Bitcoin or Cardano, without `--payload`, posts to `CHARMS_PROVE_API_URL` (default `https://v16.charms.dev/spells/prove`). Building `charms-prover` and proving on the SP1 network is the later path in `features/spell-prove.md`.
+`charms spell prove` calls teeVM from this binary. `--payload` prints the prove request and does not call teeVM. An empty Ethereum UTXO is built locally. A spell that needs a proof requires `--identity` or `CHARMS_ICP_IDENTITY`. This harness does not run that call.
 
 The default logger filter is `off` (`RUST_LOG` unset). Do not wait for an info log line to decide that a command finished. Readiness for a drive is `control-charms doctor`.
 
@@ -72,7 +72,7 @@ evidence: /tmp/charms-verify-evidence/<id>
 ready: yes
 ```
 
-Doctor does not prove that the binary includes uncommitted Rust edits. After changing Rust code, run launch again. Doctor does not print environment variables. `NETWORK_PRIVATE_KEY` stays in the environment and never appears in doctor output, transcripts, the repo, or a pull request.
+Doctor does not prove that the binary includes uncommitted Rust edits. After changing Rust code, run launch again. Doctor does not print environment variables.
 
 `control-charms cli` runs doctor before it drives. If doctor fails, it does not send the command.
 
@@ -84,7 +84,7 @@ Put the harness on `PATH` or call it by the path under `.cursor/skills/verify-ch
 control-charms cli --feature <feature-id> --evidence <name> -- <charms-args>
 ```
 
-The harness starts a tmux session named `charms-verify-$CHARMS_VERIFY_RUN_ID-<name>`, with working directory `/tmp/charms-verify-work/$CHARMS_VERIFY_RUN_ID`, and runs the binary launch recorded with `<charms-args>`. Pass `--bin <path>` to drive a different binary for that command. `--bin` must resolve to an executable file under `<repo>/target/`; `charms-prover` is the network-proof binary. `--version` must print `charms <version>` or `charms-prover <version>`. Setting `CHARMS_BIN` on `doctor` or `cli` does not change the binary. The runner unsets `CHARMS_PROVE_API_URL`, `APP_SP1_PROVER`, `SPELL_SP1_PROVER`, `NETWORK_PRIVATE_KEY`, `NETWORK_RPC_URL`, `RUST_LOG`, and `RUST_LOGGER`, then exports only the ones that are set in the caller. A value left on an existing tmux server is not kept when the caller left the variable unset. The harness never writes `NETWORK_PRIVATE_KEY` into the evidence files or the pane.
+The harness starts a tmux session named `charms-verify-$CHARMS_VERIFY_RUN_ID-<name>`, with working directory `/tmp/charms-verify-work/$CHARMS_VERIFY_RUN_ID`, and runs the binary launch recorded with `<charms-args>`. Pass `--bin <path>` to drive a different binary for that command. `--bin` must resolve to an executable file under `<repo>/target/`. `--version` must print `charms <version>`. Setting `CHARMS_BIN` on `doctor` or `cli` does not change the binary. The runner unsets `RUST_LOG`, `RUST_LOGGER`, and `CHARMS_ICP_IDENTITY`, then exports only the ones that are set in the caller. A value left on an existing tmux server is not kept when the caller left the variable unset. The harness does not copy `CHARMS_ICP_IDENTITY` into the evidence files.
 
 The runner writes the process exit code to a new file in the work directory after the process exits, then prints the captured output into the tmux pane. The harness reads the code from that file. It saves `<name>.pane.txt` only after the pane shows the completion line that follows that output. Text in the pane, including an argument that contains `CHARMS_VERIFY_EXIT:`, is not completion. The same `--evidence` name can be driven again. The new transcript replaces the previous one. The harness exits with the charms process exit code after writing the transcript. A rejection check expects a non-zero exit; the transcript is still written. Default timeout is 60 seconds (`--timeout` seconds). On timeout the harness kills that session, then writes `<name>.txt`, `<name>.stdout`, `<name>.stderr`, `<name>.exit` (`timeout`), and `<name>.pane.txt` from the redirected output. `--cwd` must resolve to the work directory or a subdirectory of it; `app build` uses it so the session is inside the app crate rather than the Charms repository.
 
@@ -99,10 +99,7 @@ Stable command handles, not tab order:
 
 `charms --help` and `<command> --help` are the user-facing flag list. Prefer the flags named in the feature file.
 
-Other surfaces, not driven by `control-charms cli`:
-
-- Prover server: `charms server --ip 127.0.0.1 --port <free-port>`. Ready when `curl -sf http://127.0.0.1:<port>/ready` prints `OK`. The info line `Server running on 127.0.0.1:<port>` is emitted only if that target is enabled in `RUST_LOG`. Record the pid and kill that pid on teardown. Two servers cannot share a port. The default CLI still calls the hosted prove URL unless `CHARMS_PROVE_API_URL` points at this server.
-- Ethereum contracts: from `ethereum/`, `forge test`. That is a chain-contract suite, not a CLI transcript.
+Ethereum contracts are not driven by `control-charms cli`. From `ethereum/`, `forge test` is a chain-contract suite, not a CLI transcript.
 
 ## Evidence
 
@@ -128,8 +125,7 @@ Proof standard:
 - Capture the command and the resulting state. An exit code alone is not enough.
 - Check side effects outside the transcript: files the command writes, and a second CLI view of the same result (for example `app vk` after `app keygen`, or the same `util dest` flags agreeing).
 - Do not copy `secret_key` from an app key file into evidence. Record the verification key printed by `charms app vk --pubkey`.
-- `--mock` skips proof generation. `--payload` prints the prove request and does not submit it. `--chain ethereum` on `spell prove` prints a placeholder whose proof field is empty. None of those are a Groth16 proof. Confirm the skip by the transcript (empty proof, no HTTP dependency), not by the flag name alone.
-- A real SP1 proof is the network path in `features/spell-prove.md`. If `NETWORK_PRIVATE_KEY` is unset, say the proof did not run.
+- `--payload` prints the prove request and does not call teeVM. An empty Ethereum UTXO prints a local record. Neither is a Falcon-1024 proof. Confirm that by the transcript.
 
 ## Cleanup
 

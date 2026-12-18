@@ -74,7 +74,7 @@ app_public_inputs:
   t/0796f63ed48144b4ec69fb794fbc2290ae63acf945fb035d5474648b50ee43b6/fd0cac892e457454be0212fa7d9a0e1517d5bd6a33aa7c66a1f10f55e375c290: ~
 ```
 
-`charms-prover spell prove` with `APP_SP1_PROVER=network` and `SPELL_SP1_PROVER=network` printed the unsigned Bitcoin transaction. The wallet that held the funding output signed and broadcast it.
+`charms spell prove` printed the unsigned Bitcoin transaction. The wallet that held the funding output signed and broadcast it.
 
 | | |
 | --- | --- |
@@ -112,7 +112,7 @@ app_public_inputs:
   t/0796f63ed48144b4ec69fb794fbc2290ae63acf945fb035d5474648b50ee43b6/fd0cac892e457454be0212fa7d9a0e1517d5bd6a33aa7c66a1f10f55e375c290: ~
 ```
 
-`charms-prover spell prove --chain ethereum` again uses `APP_SP1_PROVER=network` and `SPELL_SP1_PROVER=network`. `--prev-txs` is the placeholder record and the Bitcoin finality proof. `--beamed-from` is `{0: ["7762dc7d5afb95c9ee6e5dd5dd0060d06714a76d98b0cd526c13a19ae837ce1b:0"]}`.
+`charms spell prove --chain ethereum` printed the claim record. `--prev-txs` is the placeholder record and the Bitcoin finality proof. `--beamed-from` is `{0: ["7762dc7d5afb95c9ee6e5dd5dd0060d06714a76d98b0cd526c13a19ae837ce1b:0"]}`.
 
 `charms tx build --chain ethereum` prints the `transact` call. The generated `from` is the receiver, `0xcCc6dD3c85DAa7bBB33B5ea22bbFBF28B6fA8Cc8`. Replace that `from` with the placeholder owner's address, `0x0Fec1E72F9702681dFDC30c46530FBD1B9797453`, before sending the claim. Sending the generated call unchanged fails with `BadSignature`, because the claim has to be sent by the placeholder owner, with no extra signature.
 

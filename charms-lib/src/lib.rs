@@ -1,7 +1,7 @@
 use charms_client::tx::Tx;
 pub use charms_client::{
-    CHARMS_PROVE_API_URL, CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
-    NormalizedTransaction, VerificationPins, bitcoin_tx, cardano_tx, request, tx,
+    CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction, VerificationPins,
+    bitcoin_tx, cardano_tx, request, tx,
 };
 pub use charms_teevm::pins::V16DeploymentPins;
 #[cfg(feature = "wasm")]

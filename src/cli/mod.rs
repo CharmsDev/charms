@@ -1,6 +1,4 @@
 pub mod app;
-#[cfg(feature = "native")]
-pub mod server;
 pub mod spell;
 pub mod teevm;
 pub mod tx;
@@ -23,7 +21,7 @@ use charms_data::App;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{CompleteEnv, Shell, generate};
 use serde::Serialize;
-use std::{io, net::IpAddr, path::PathBuf};
+use std::{io, path::PathBuf};
 
 /// Why a build without the `native` feature cannot run a command.
 const NEEDS_ICP: &str = "this command calls teeVM on the Internet Computer, which this build \
@@ -42,20 +40,6 @@ pub struct Cli {
     pub command: Commands,
 }
 
-#[derive(Args)]
-pub struct ServerConfig {
-    /// IP address to listen on.
-    #[arg(long, default_value = "0.0.0.0")]
-    ip: IpAddr,
-
-    /// Port to listen on.
-    #[arg(long, default_value = "17784")]
-    port: u16,
-
-    #[command(flatten)]
-    teevm: TeeVmParams,
-}
-
 /// How to reach teeVM.
 #[derive(Args, Clone, Debug, Default)]
 pub struct TeeVmParams {
@@ -72,9 +56,6 @@ pub struct TeeVmParams {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Start the Charms REST API server (POST /spells/prove, GET /ready).
-    Server(#[command(flatten)] ServerConfig),
-
     /// Create, verify, and prove spells (transaction metadata that defines charm operations).
     Spell {
         #[command(subcommand)]
@@ -170,8 +151,8 @@ pub enum Output {
 
 /// How `spell prove --chain ethereum` prints its result.
 ///
-/// `--output` is the prover payload encoding (`--payload` only). This flag is
-/// the Ethereum transaction encoding and does not replace it.
+/// `--output` is the `--payload` encoding. This flag is the Ethereum transaction
+/// encoding and does not replace it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum EthereumTxFormat {
     /// JSON array of one CHET record hex string.
@@ -188,7 +169,7 @@ pub struct SpellProveParams {
     #[arg(long, default_value = "/dev/stdin")]
     spell: PathBuf,
 
-    /// Output proving API payload instead of calling the API.
+    /// Print the prove request and do not prove.
     #[arg(long, default_value = "false", hide_env = true)]
     payload: bool,
 
@@ -259,7 +240,7 @@ pub struct SpellProveParams {
 
     /// Ethereum prove output. `record` (default) is the CHET envelope.
     /// `unsigned-tx` is one 0x-prefixed unsigned type-2 transaction.
-    /// `--output` selects the prover payload encoding and is a different flag.
+    /// `--output` selects the `--payload` encoding and is a different flag.
     #[arg(long, value_enum, default_value = "record")]
     tx_format: EthereumTxFormat,
 
@@ -402,8 +383,8 @@ pub enum SpellCommands {
     /// `--tx-format unsigned-tx` prints one 0x-prefixed unsigned type-2 transaction instead.
     /// That form needs `--nonce`, `--gas-limit`, `--max-fee-per-gas`, and
     /// `--max-priority-fee-per-gas`. The transaction value is 0.
-    /// `--output` is the prover payload encoding and does not select this format.
-    /// An empty Ethereum UTXO does not call the prover and does not take `--prev-txs`.
+    /// `--output` is the `--payload` encoding and does not select this format.
+    /// An empty Ethereum UTXO is built locally and does not take `--prev-txs`.
     #[command(after_long_help = SPELL_DATA_HELP)]
     Prove(#[command(flatten)] SpellProveParams),
     /// Print the current protocol version and spell verification key (VK) as JSON to stdout.
@@ -665,10 +646,6 @@ fn parse() -> Cli {
 #[cfg(feature = "native")]
 pub async fn run() -> anyhow::Result<()> {
     match parse().command {
-        Commands::Server(server_config) => {
-            let prover = server_config.teevm.prover()?;
-            server::Server::new(server_config, prover).serve().await
-        }
         Commands::Spell {
             command: SpellCommands::Prove(params),
         } => spell_cli().prove(params).await,
@@ -679,7 +656,6 @@ pub async fn run() -> anyhow::Result<()> {
 #[cfg(not(feature = "native"))]
 pub fn run() -> anyhow::Result<()> {
     match parse().command {
-        Commands::Server(_) => bail!(NEEDS_ICP),
         Commands::Spell {
             command: SpellCommands::Prove(params),
         } => match spell_cli().prove_offline(params)? {
@@ -703,8 +679,7 @@ fn prove_without_native(_: spell::PendingProof) -> anyhow::Result<()> {
 /// Commands that do not call ICP.
 fn run_offline(command: Commands) -> anyhow::Result<()> {
     match command {
-        Commands::Server(_)
-        | Commands::Spell {
+        Commands::Spell {
             command: SpellCommands::Prove(_),
         } => bail!(NEEDS_ICP),
         Commands::Spell { command } => {

@@ -1,6 +1,6 @@
 # Build an Ethereum transaction
 
-`charms tx build --chain ethereum` reads the record hex printed by `spell prove` and prints the signable `transact` call. The user sends that call. The command does not call the prover and does not take a spell file.
+`charms tx build --chain ethereum` reads the record hex printed by `spell prove` and prints the signable `transact` call. The user sends that call. The command does not prove a spell and does not take a spell file.
 
 ## Sub-features
 

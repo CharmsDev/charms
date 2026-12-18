@@ -526,7 +526,7 @@ fn ethereum_unsigned_fees(params: &SpellProveParams) -> Result<Option<Eip1559Fee
     }
     ensure!(
         !params.payload,
-        "--payload is the prover API. --tx-format unsigned-tx prints a transaction"
+        "--payload prints the prove request. --tx-format unsigned-tx prints a transaction"
     );
     Ok(Some(Eip1559Fee {
         nonce: params
@@ -567,7 +567,7 @@ pub(crate) fn ethereum_placeholder_json(params: &SpellProveParams) -> Result<Str
     );
     ensure!(
         !params.payload,
-        "--payload is the prover API. An Ethereum placeholder is built locally"
+        "--payload prints the prove request. An Ethereum placeholder is built locally"
     );
     ensure!(
         params.prev_txs.is_empty(),
