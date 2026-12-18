@@ -62,7 +62,8 @@ jobs:
       - name: Install Wasmtime 51.0.2
         run: |
           tarball=wasmtime-v51.0.2-x86_64-linux.tar.xz
-          curl --fail --silent --show-error --location --remote-name \
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 2 \
+            --remote-name \
             "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.2/${tarball}"
           echo "e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe  ${tarball}" | sha256sum --check
           tar -xJf "$tarball"
