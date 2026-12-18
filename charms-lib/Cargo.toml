@@ -21,9 +21,9 @@ spv = ["charms-client/spv"]
 [dependencies]
 charms-client = { path = "../charms-client", version = "16.0.0" }
 charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
-getrandom = { version = "0.4.3", optional = true, features = ["wasm_js"] }
+getrandom = { version = "0.4.4", optional = true, features = ["wasm_js"] }
 serde-wasm-bindgen = { version = "0.6.5", optional = true }
-wasm-bindgen = { version = "0.2.129", optional = true }
+wasm-bindgen = { version = "0.2.130", optional = true }
 
 [build-dependencies]
 charms-teevm = { path = "../charms-teevm", version = "16.0.0" }

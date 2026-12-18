@@ -43,7 +43,7 @@ repository = "https://github.com/CharmsDev/charms"
 homepage = "https://charms.dev"
 
 [workspace.dependencies]
-anyhow = { version = "1.0.104" }
+anyhow = { version = "1.0.105" }
 ark-bn254 = { version = "0.6.0", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.6.0" }
 ark-ff = { version = "0.6.0" }
@@ -58,13 +58,13 @@ cml-chain = { version = "6.2.0", default-features = false }
 cml-core = { version = "6.2.0", default-features = false }
 ed25519-dalek = { version = "2", default-features = false }
 hex = { version = "0.4.3" }
-pallas-addresses = { version = "1.4.0" }
-pallas-codec = { version = "1.4.0" }
-pallas-crypto = { version = "1.4.0" }
+pallas-addresses = { version = "1.5.2" }
+pallas-codec = { version = "1.5.2" }
+pallas-crypto = { version = "1.5.2" }
 proptest = { version = "1.12.0" }
 proptest-derive = { version = "0.8.0" }
 serde = { version = "1.0" }
-serde_json = { version = "1.0.154" }
+serde_json = { version = "1.0.157" }
 serde_yaml = { version = "0.9.34" }
 sha2 = { version = "0.10.9" }
 test-strategy = { version = "0.4.5" }
@@ -111,9 +111,9 @@ component = [
 [dependencies]
 alloy-consensus = { version = "1.8.3", default-features = false, features = ["std"] }
 alloy-eips = { version = "1.8.3", default-features = false, features = ["std"] }
-alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
-alloy-rlp = { version = "0.3.16", default-features = false, features = ["std"] }
-alloy-sol-types = { version = "1.7.3", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["std"] }
+alloy-rlp = { version = "0.3.17", default-features = false, features = ["std"] }
+alloy-sol-types = { version = "1.8.1", default-features = false, features = ["std"] }
 anyhow = { workspace = true }
 base58ck = "0.1.101"
 bech32 = { version = "0.11.1" }
@@ -124,18 +124,18 @@ charms-client = { path = "./charms-client", version = "16.0.0" }
 charms-data = { path = "./charms-data", version = "16.0.0" }
 charms-lib = { path = "./charms-lib", version = "16.0.0" }
 charms-teevm = { path = "./charms-teevm", version = "16.0.0" }
-clap = { version = "4.6.7", features = ["derive", "env"], optional = true }
-clap_complete = { version = "4.6.11", features = ["unstable-dynamic"], optional = true }
+clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"], optional = true }
 cml-chain = { workspace = true }
 cml-core = { workspace = true }
 ed25519-dalek = { workspace = true }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-bytes = { version = "1.10.1", optional = true }
+bytes = { version = "1.12.2", optional = true }
 getrandom = "0.4"
 hex = { workspace = true }
 hex-literal = { version = "1.1.0" }
-http = { version = "1.3.1", optional = true }
-http-body-util = { version = "0.1.3", optional = true }
+http = { version = "1.6.0", optional = true }
+http-body-util = { version = "0.1.5", optional = true }
 ic-certification = { version = "3", optional = true }
 ic-transport-types = { version = "0.49", optional = true }
 ic-verify-bls-signature = { version = "0.6", optional = true }
@@ -150,10 +150,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_bytes = { version = "0.11", optional = true }
 serde_cbor = { version = "0.11", optional = true }
 serde_json = { workspace = true }
-serde_with = { version = "3.24.0", features = ["base64"] }
+serde_with = { version = "3.25.0", features = ["base64"] }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
-toml = { version = "1.1.8", optional = true }
+toml = { version = "1.2.3", optional = true }
 tracing = { workspace = true }
 tracing-forest = { version = "0.3.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }

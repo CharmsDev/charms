@@ -9,12 +9,12 @@ publish = false
 [workspace]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 charms-client = { path = "../charms-client", default-features = false }
 charms-data = { path = "../charms-data" }
 charms-teevm = { path = "../charms-teevm" }
 serde = { version = "1.0", features = ["derive"] }
-serde_with = "3.24.0"
+serde_with = "3.25.0"
 
 [build-dependencies]
 charms-teevm = { path = "../charms-teevm" }
@@ -24,7 +24,7 @@ serde_json = "1.0"
 hex = "0.4.3"
 rand_chacha = "0.3.1"
 serde_json = "1.0"
-sha3 = "0.10.8"
+sha3 = "0.10.9"
 
 [profile.release]
 codegen-units = 1

@@ -18,7 +18,7 @@ blake3 = { version = "1.8.9", default-features = false }
 fn-dsa = "=0.4.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_with = { version = "3.24.0", features = ["hex"] }
+serde_with = { version = "3.25.0", features = ["hex"] }
 sha2 = { version = "0.10.9", default-features = false }
 thiserror = "2"
 zeroize = "1.9"

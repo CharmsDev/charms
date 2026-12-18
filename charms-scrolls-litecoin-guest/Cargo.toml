@@ -9,7 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 charms-scrolls-guest-common = { path = "../charms-scrolls-guest-common" }
 charms-teevm = { path = "../charms-teevm" }
 

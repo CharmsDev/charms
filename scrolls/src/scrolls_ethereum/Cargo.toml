@@ -9,17 +9,17 @@ crate-type = ["cdylib"]
 
 [dependencies]
 alloy = { version = "1.8.3", default-features = false, features = ["consensus", "rlp"] }
-alloy-rlp = "0.3.16"
-alloy-trie = "0.9.8"
-candid = { version = "0.10.39" }
+alloy-rlp = "0.3.17"
+alloy-trie = "0.9.9"
+candid = { version = "0.10.42" }
 ethereum_ssz = "0.9"
 getrandom = { version = "0.2", features = ["custom"] }
 helios-consensus-core = { path = "../../vendor/helios-consensus-core" }
 hex = { version = "0.4.3" }
-ic-cdk = { version = "0.20.3" }
+ic-cdk = { version = "0.20.4" }
 ic-cdk-management-canister = { version = "0.3" }
 ic-cdk-timers = { version = "1.0" }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tree_hash = "0.10.0"

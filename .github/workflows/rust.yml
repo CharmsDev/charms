@@ -16,7 +16,7 @@ jobs:
   workspace:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # bitcoinconsensus compiles C++ against libstdc++ headers.
       # secp256k1-sys for the wasip3 CLI needs clang 23. Ubuntu's clang emits the
@@ -37,12 +37,13 @@ jobs:
             fi
           done
 
-      - uses: actions-rust-lang/setup-rust-toolchain@1fbea72663f6d4c03efaab13560c8a24cfd2a7cc # v1.9.0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache-workspaces: .
           target: wasm32-unknown-unknown,wasm32-wasip3
-          # The action default exports RUSTFLAGS=-D warnings. Leave it unset.
+          # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
+          build-warnings: warn
 
       - name: Test the workspace
         run: cargo test --locked --workspace
@@ -75,14 +76,15 @@ jobs:
   scrolls:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions-rust-lang/setup-rust-toolchain@1fbea72663f6d4c03efaab13560c8a24cfd2a7cc # v1.9.0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache-workspaces: scrolls
           target: wasm32-unknown-unknown
-          # The action default exports RUSTFLAGS=-D warnings. Leave it unset.
+          # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
+          build-warnings: warn
 
       - name: Test charms_metadata, scrolls_ethereum, and the finality canisters
         run: >-
@@ -115,7 +117,7 @@ jobs:
       AIKEN_VERSION: v1.1.24
       AIKEN_SHA256: c378acccdaf9533f3375ea623c948d3dcb21f7e8c5ecbb741162c53653470b13
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Aiken
         working-directory: ${{ runner.temp }}

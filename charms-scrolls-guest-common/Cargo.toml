@@ -14,7 +14,7 @@ publish = false
 test-support = ["dep:rand_chacha"]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 bitcoin = "0.32"
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false }
 charms-data = { path = "../charms-data", version = "16.0.0" }
