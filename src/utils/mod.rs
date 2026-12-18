@@ -1,14 +1,30 @@
 #[cfg(feature = "cli")]
 pub(crate) mod logger;
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+};
 
-/// Path the component opens. A relative path that stays inside the working
-/// directory is unchanged. A symlink is followed before `..`, and that result
-/// is absolute so the host can preopen its real directory.
+/// Environment map from the path the user typed to the file the component opens.
+pub const OPEN_MAP_ENV: &str = "CHARMS_OPEN_MAP";
+
+/// Path the component opens. The host map wins, so a symlink outside the
+/// sandbox is opened at its target. The typed path is left unchanged for
+/// format detection. A relative path inside the working directory stays as typed.
 pub fn open_path(path: &Path) -> PathBuf {
+    let map = std::env::var(OPEN_MAP_ENV)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok());
+    open_path_with(path, map.as_ref())
+}
+
+pub fn open_path_with(path: &Path, map: Option<&BTreeMap<String, String>>) -> PathBuf {
     if path == Path::new("-") || path == Path::new("/dev/stdin") {
         return path.to_path_buf();
+    }
+    if let Some(target) = map.and_then(|map| map.get(&path.display().to_string())) {
+        return PathBuf::from(target);
     }
     let resolved = resolve_user_path(path);
     if path_stays_in_workdir(path, &resolved) {

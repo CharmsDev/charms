@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use charms_app_runner::AppRunner;
 use charms_data::{AppSignature, B32};
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr};
@@ -84,46 +84,52 @@ fn do_build() -> Result<String> {
 }
 
 fn wasm_path() -> Result<String> {
-    let cargo_toml_contents = fs::read("./Cargo.toml")?;
-    let toml_value: toml::Value = toml::from_slice(&cargo_toml_contents)?;
-    let name = toml_value
-        .get("package")
-        .and_then(|package| package.get("name"))
-        .and_then(|name| name.as_str())
-        .ok_or_else(|| anyhow!("Cargo.toml should set a package name"))?;
     #[cfg(target_os = "wasi")]
     {
-        let root = find_workspace_root(&host_start_dir()?)?;
-        return Ok(root
-            .join("target/wasm32-wasip1/release")
-            .join(format!("{name}.wasm"))
-            .display()
-            .to_string());
+        let path = std::env::var("CHARMS_WASM_PATH")
+            .context("the host did not supply the app wasm path")?;
+        if path.is_empty() {
+            bail!("the host did not supply the app wasm path");
+        }
+        return Ok(path);
     }
     #[cfg(not(target_os = "wasi"))]
     {
+        let name = package_name(&fs::read("./Cargo.toml")?)?;
         let prefix = workspace_target_prefix()?;
         Ok(format!("{prefix}target/wasm32-wasip1/release/{name}.wasm"))
     }
 }
 
-/// Directory the host preopens so `app sign` and `app verify` can read the
-/// workspace `Cargo.toml` files and the shared `target` directory.
-pub fn workspace_preopen_dir(start: &Path) -> Option<PathBuf> {
-    let start = crate::utils::resolve_user_path(start);
-    let root = find_workspace_root(&start).ok()?;
-    if root.as_os_str().is_empty() || root == Path::new("/") {
-        None
-    } else {
-        Some(root)
-    }
+fn package_name(cargo_toml: &[u8]) -> Result<String> {
+    let toml_value: toml::Value = toml::from_slice(cargo_toml)?;
+    toml_value
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(|name| name.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("Cargo.toml should set a package name"))
 }
 
-#[cfg(target_os = "wasi")]
-fn host_start_dir() -> Result<PathBuf> {
-    match std::env::var("CHARMS_HOST_CWD") {
-        Ok(cwd) if !cwd.is_empty() => Ok(PathBuf::from(cwd)),
-        _ => std::env::current_dir().context("failed to get current directory"),
+/// Wasm path `app sign` and `app verify` open when `--bin` is omitted.
+/// The host reads the manifests. The component receives only this path.
+pub fn component_wasm_path(start: &Path) -> Option<PathBuf> {
+    let name = package_name(&fs::read(start.join("Cargo.toml")).ok()?).ok()?;
+    let root = find_workspace_root(&crate::utils::resolve_user_path(start)).ok()?;
+    Some(
+        root.join("target/wasm32-wasip1/release")
+            .join(format!("{name}.wasm")),
+    )
+}
+
+/// The shared `target` directory, not the workspace root.
+pub fn workspace_target_dir(start: &Path) -> Option<PathBuf> {
+    let root = find_workspace_root(&crate::utils::resolve_user_path(start)).ok()?;
+    let target = root.join("target");
+    if target.is_dir() && target != Path::new("/") {
+        Some(target)
+    } else {
+        None
     }
 }
 

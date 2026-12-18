@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::CommandFactory;
 use clap_complete::CompleteEnv;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
     path::{Component, Path, PathBuf},
@@ -102,10 +102,19 @@ fn guest_command(args: &[String], env: &[(String, String)]) -> GuestCommand {
             dirs.push(dir);
         }
     }
+    let files = listed_files(&args, parsed.as_ref());
+    let open_map = open_map(&files);
     let workspace = app_needs_workspace(matches);
+    let wasm_path = if workspace {
+        env::current_dir()
+            .ok()
+            .and_then(|cwd| charms::cli::app::component_wasm_path(&cwd))
+    } else {
+        None
+    };
     if workspace {
         if let Ok(cwd) = env::current_dir() {
-            if let Some(dir) = charms::cli::app::workspace_preopen_dir(&cwd) {
+            if let Some(dir) = charms::cli::app::workspace_target_dir(&cwd) {
                 dirs.push(dir);
             }
         }
@@ -113,7 +122,7 @@ fn guest_command(args: &[String], env: &[(String, String)]) -> GuestCommand {
     GuestCommand {
         args,
         dirs: preopen_dirs(dirs),
-        env: guest_env(env, &open_env, workspace),
+        env: guest_env(env, &open_env, &open_map, wasm_path.as_deref()),
     }
 }
 
@@ -138,25 +147,46 @@ fn parse_cli(args: &[String]) -> Option<(clap::Command, clap::ArgMatches)> {
     Some((cmd, matches))
 }
 
-fn file_directories(
+fn listed_files(
     args: &[String],
     parsed: Option<&(clap::Command, clap::ArgMatches)>,
-) -> Vec<PathBuf> {
-    let files = match parsed {
+) -> Vec<(PathBuf, bool)> {
+    match parsed {
         Some((cmd, matches)) => {
             let mut files = Vec::new();
             collect_command_line_files(cmd, matches, &mut files);
             files
         }
         None => flag_files(args),
-    };
+    }
+}
+
+fn file_directories(
+    args: &[String],
+    parsed: Option<&(clap::Command, clap::ArgMatches)>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for (path, output) in files {
+    for (path, output) in listed_files(args, parsed) {
         if let Some(dir) = directory_for(&path, output) {
             dirs.push(dir);
         }
     }
     dirs
+}
+
+/// Typed path to the file the component opens. Argument strings stay as typed.
+fn open_map(files: &[(PathBuf, bool)]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (path, _) in files {
+        if path == Path::new("-") || path == Path::new("/dev/stdin") {
+            continue;
+        }
+        let opened = charms::utils::open_path(path);
+        if opened.as_path() != path.as_path() {
+            map.insert(path.display().to_string(), opened.display().to_string());
+        }
+    }
+    map
 }
 
 /// The directory that holds `path` after symlinks are followed. An output whose
@@ -383,7 +413,8 @@ fn preopen_dirs(mut extra: Vec<PathBuf>) -> Vec<PathBuf> {
 fn guest_env(
     env: &[(String, String)],
     open_files: &BTreeSet<&str>,
-    workspace: bool,
+    open_map: &BTreeMap<String, String>,
+    wasm_path: Option<&Path>,
 ) -> Vec<OsString> {
     const NAMES: &[&str] = &[
         "CHARMS_ICP_IDENTITY",
@@ -414,16 +445,23 @@ fn guest_env(
         pair.push(value);
         args.push(pair);
     }
-    if workspace {
-        if let Ok(cwd) = env::current_dir() {
-            let cwd = charms::utils::resolve_user_path(&cwd);
-            args.push(OsString::from("--env"));
-            let mut pair = OsString::from("CHARMS_HOST_CWD=");
-            pair.push(cwd.as_os_str());
-            args.push(pair);
+    if !open_map.is_empty() {
+        if let Ok(encoded) = serde_json::to_string(open_map) {
+            push_env(&mut args, charms::utils::OPEN_MAP_ENV, &encoded);
         }
     }
+    if let Some(path) = wasm_path {
+        push_env(&mut args, "CHARMS_WASM_PATH", &path.display().to_string());
+    }
     args
+}
+
+fn push_env(args: &mut Vec<OsString>, key: &str, value: &str) {
+    args.push(OsString::from("--env"));
+    let mut pair = OsString::from(key);
+    pair.push("=");
+    pair.push(value);
+    args.push(pair);
 }
 
 fn wasmtime() -> String {
@@ -881,32 +919,90 @@ mod tests {
         );
         assert!(guest.args.iter().any(|arg| arg.ends_with("result.yaml")));
         assert!(!guest.args.iter().any(|arg| arg.ends_with("/bare")));
+        assert_eq!(link.extension(), Some(std::ffi::OsStr::new("yaml")));
+        assert_eq!(
+            open_map_of(&guest).get(&link.display().to_string()),
+            Some(&bare.display().to_string())
+        );
+        assert_eq!(
+            charms::utils::open_path_with(&link, Some(&open_map_of(&guest))),
+            bare
+        );
         assert!(guest.dirs.contains(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_file_named_vk_does_not_replace_the_subcommand() {
-        let link = env::current_dir().unwrap().join("vk");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink("/tmp", &link).unwrap();
+    fn an_external_symlink_opens_its_target() {
+        let root = env::temp_dir().join(format!("charms-extlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let links = root.join("links");
+        let spells = root.join("data/spells");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::create_dir_all(&spells).unwrap();
+        let target = spells.join("spell.yaml");
+        std::fs::write(&target, b"spell").unwrap();
+        let link = links.join("spell.yaml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
         let guest = guest_command(
-            &["app".to_string(), "vk".to_string(), "vk".to_string()],
+            &[
+                "spell".to_string(),
+                "check".to_string(),
+                "--spell".to_string(),
+                link.display().to_string(),
+            ],
             &[],
         );
-        assert_eq!(
-            guest.args,
-            vec!["app".to_string(), "vk".to_string(), "vk".to_string()]
+        assert!(
+            guest
+                .args
+                .iter()
+                .any(|arg| arg == &link.display().to_string())
         );
-        let _ = std::fs::remove_file(&link);
+        assert_eq!(guest.args[1], "check");
+        assert!(guest.dirs.contains(&spells));
+        assert!(!guest.dirs.iter().any(|dir| dir == &links));
+        assert_eq!(
+            charms::utils::open_path_with(&link, Some(&open_map_of(&guest))),
+            target
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_named_vk_does_not_replace_the_subcommand() {
+        let root = env::temp_dir().join(format!("charms-vk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let real = root.join("real.wasm");
+        std::fs::write(&real, b"wasm").unwrap();
+        let link = root.join("vk");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let guest = guest_command(
+            &[
+                "app".to_string(),
+                "vk".to_string(),
+                link.display().to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(guest.args[1], "vk");
+        assert_eq!(guest.args[2], link.display().to_string());
+        assert_eq!(
+            charms::utils::open_path_with(Path::new(&guest.args[2]), Some(&open_map_of(&guest))),
+            real
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn app_sign_without_bin_preopens_the_workspace_root() {
+    fn app_sign_without_bin_preopens_the_target_directory() {
         let root = env::temp_dir().join(format!("charms-ws-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let member = root.join("member");
+        std::fs::create_dir_all(root.join("target")).unwrap();
         std::fs::create_dir_all(&member).unwrap();
         std::fs::write(
             root.join("Cargo.toml"),
@@ -918,15 +1014,22 @@ mod tests {
             "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let dir = charms::cli::app::workspace_preopen_dir(&member).unwrap();
-        assert_eq!(dir, absolute_path(&root));
+        let dir = charms::cli::app::workspace_target_dir(&member).unwrap();
+        assert_eq!(dir, absolute_path(&root.join("target")));
+        assert_ne!(dir, absolute_path(&root));
+        let wasm = charms::cli::app::component_wasm_path(&member).unwrap();
+        assert_eq!(
+            wasm,
+            absolute_path(&root.join("target/wasm32-wasip1/release/member.wasm"))
+        );
         let guest = guest_command(&["app".to_string(), "sign".to_string()], &[]);
-        let here = charms::cli::app::workspace_preopen_dir(&env::current_dir().unwrap()).unwrap();
+        let here = charms::cli::app::workspace_target_dir(&env::current_dir().unwrap()).unwrap();
         assert!(guest.dirs.contains(&here));
+        assert!(!guest.dirs.contains(&here.parent().unwrap().to_path_buf()));
         assert!(
             env_pairs(&guest)
                 .iter()
-                .any(|(key, _)| key == "CHARMS_HOST_CWD")
+                .any(|(key, _)| key == "CHARMS_WASM_PATH")
         );
         let verify = guest_command(&["app".to_string(), "verify".to_string()], &[]);
         assert!(verify.dirs.contains(&here));
@@ -939,9 +1042,19 @@ mod tests {
             ],
             &[],
         );
-        assert!(!env_pairs(&with_bin)
-            .iter()
-            .any(|(key, _)| key == "CHARMS_HOST_CWD"));
+        assert!(
+            !env_pairs(&with_bin)
+                .iter()
+                .any(|(key, _)| key == "CHARMS_WASM_PATH")
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn open_map_of(guest: &GuestCommand) -> BTreeMap<String, String> {
+        env_pairs(guest)
+            .into_iter()
+            .find(|(key, _)| key == charms::utils::OPEN_MAP_ENV)
+            .map(|(_, value)| serde_json::from_str(&value).unwrap())
+            .unwrap_or_default()
     }
 }
