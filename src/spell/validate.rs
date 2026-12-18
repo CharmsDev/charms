@@ -283,23 +283,25 @@ pub fn validate_request_structure(
     pins: &VerificationPins,
 ) -> anyhow::Result<()> {
     let chain = prove_request.chain;
-    let ins_len = prove_request.spell.tx.ins.as_ref().map_or(0, Vec::len);
-    ensure!(
-        ins_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
-        "spell has {ins_len} inputs, exceeding maximum {}",
-        crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
-    );
-    let scrolls_len = prove_request
-        .spell
-        .tx
-        .scrolls
-        .as_ref()
-        .map_or(0, BTreeSet::len);
-    ensure!(
-        scrolls_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
-        "spell has {scrolls_len} Scrolls outputs, exceeding maximum {}",
-        crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
-    );
+    if matches!(chain, Chain::Bitcoin | Chain::Litecoin) {
+        let ins_len = prove_request.spell.tx.ins.as_ref().map_or(0, Vec::len);
+        ensure!(
+            ins_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
+            "spell has {ins_len} inputs, exceeding maximum {}",
+            crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
+        );
+        let scrolls_len = prove_request
+            .spell
+            .tx
+            .scrolls
+            .as_ref()
+            .map_or(0, BTreeSet::len);
+        ensure!(
+            scrolls_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
+            "spell has {scrolls_len} Scrolls outputs, exceeding maximum {}",
+            crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
+        );
+    }
     prove_request.prev_txs = charms_client::bind_prev_txs(
         &prove_request.spell,
         &prove_request.tx_ins_beamed_source_utxos,
@@ -978,5 +980,45 @@ app_public_inputs: {}
         let coin_ins = tx.coin_ins.unwrap();
         assert_eq!(coin_ins.len(), 1);
         assert_eq!(coin_ins[0], prev_coins[change_vout as usize]);
+    }
+
+    #[test]
+    fn cardano_consolidation_accepts_more_than_64_inputs() {
+        let app = token_app();
+        let count = crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS + 1;
+        let key_hash = Ed25519KeyHash::from([7; 28]);
+        let address = EnterpriseAddress::new(0, Credential::new_pub_key(key_hash)).to_address();
+        let outputs: Vec<TransactionOutput> = (0..count)
+            .map(|_| {
+                let mut multiasset = MultiAsset::new();
+                multiasset.set(policy_id(&app).0, asset_name(&app), 1);
+                TransactionOutput::new(
+                    address.clone(),
+                    Value::new(2_000_000, multiasset),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let input = TransactionInput::new(TransactionHash::from([0x63; 32]), 0);
+        let body = TransactionBody::new(vec![input].into(), outputs, 200_000);
+        let prev = Tx::Cardano(CardanoTx::Simple(CardanoTransaction::new(
+            body,
+            TransactionWitnessSet::new(),
+            true,
+            None,
+        )));
+
+        let mut spell = NormalizedSpell::default();
+        spell.app_public_inputs.insert(app, Data::empty());
+        spell.tx.ins = Some((0..count as u32).map(|i| UtxoId(prev.tx_id(), i)).collect());
+        spell.tx.outs = vec![token_output(count as u64)];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 2_000_000,
+            dest: address.to_raw_bytes(),
+            content: None,
+        }]);
+        let mut req = request(spell, vec![prev], Chain::Cardano);
+        validate(&mut req).unwrap();
     }
 }
