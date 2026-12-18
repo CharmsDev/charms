@@ -1,6 +1,4 @@
-#[cfg(feature = "native")]
-use crate::spell::prove::{load_identity, teevm_prover};
-#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
+#[cfg(feature = "component")]
 use crate::spell::{ProveSpellTxImpl, prove::IC_URL};
 use crate::{
     cli,
@@ -13,15 +11,15 @@ use crate::{
         host_prev_spells, read_private_inputs,
     },
 };
-#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+#[cfg(feature = "component")]
 use crate::{
     spell::TeeVmSpellProver,
-    teevm_wasi::{IC_ROOT_KEY, PemIdentity, WasiHttp, WasiTeeVmClient, block_on},
+    teevm_wasi::{IC_ROOT_KEY, PemIdentity, WasiHttp, WasiTeeVmClient},
 };
-#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+#[cfg(feature = "component")]
 use anyhow::anyhow;
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
+#[cfg(feature = "component")]
 use candid::Principal;
 use charms_app_runner::AppRunner;
 use charms_client::{
@@ -30,8 +28,6 @@ use charms_client::{
 };
 use charms_data::{AppSignature, B32, UtxoId, util};
 use charms_lib::SPELL_VK;
-#[cfg(feature = "native")]
-use charms_teevm::client::TeeVmClient;
 use charms_teevm::pins::V16DeploymentPins;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};
@@ -40,7 +36,7 @@ pub trait Check {
     fn check(&self, params: SpellCheckParams) -> Result<()>;
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "component")]
 pub trait Prove {
     fn prove(&self, params: SpellProveParams) -> impl Future<Output = Result<()>>;
 }
@@ -50,6 +46,7 @@ pub struct SpellCli {
 }
 
 /// A `spell prove` request that only teeVM can finish.
+#[derive(Debug)]
 pub struct PendingProof {
     pub request: ProveRequest,
     pub fee: Option<Eip1559Fee>,
@@ -221,7 +218,7 @@ impl SpellCli {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "component")]
 impl Prove for SpellCli {
     async fn prove(&self, params: SpellProveParams) -> Result<()> {
         let Some(PendingProof {
@@ -243,7 +240,7 @@ impl Prove for SpellCli {
 }
 
 /// Bitcoin and Litecoin: a JSON array of transaction hexes. Cardano: a Ledger CDDL envelope.
-#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
+#[cfg(feature = "component")]
 fn format_transactions(
     chain: Chain,
     transactions: &[Tx],
@@ -266,15 +263,17 @@ fn format_transactions(
     }
 }
 
-#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
 impl TeeVmParams {
     /// `--identity`. teeVM refuses the anonymous principal, so proving needs one.
-    fn identity_path(&self) -> Result<&std::path::Path> {
+    pub(crate) fn identity_path(&self) -> Result<&std::path::Path> {
         self.identity.as_deref().context(
             "--identity or CHARMS_ICP_IDENTITY is required: teeVM refuses the anonymous principal",
         )
     }
+}
 
+#[cfg(feature = "component")]
+impl TeeVmParams {
     /// `--teevm-canister`, if set.
     fn canister_override(&self) -> Result<Option<Principal>> {
         (self.teevm_canister.as_deref())
@@ -284,26 +283,9 @@ impl TeeVmParams {
             })
             .transpose()
     }
-}
 
-#[cfg(feature = "native")]
-impl TeeVmParams {
-    /// A prover calling teeVM as `--identity`.
-    pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<TeeVmClient>> {
-        let identity = load_identity(self.identity_path()?)?;
-        teevm_prover(
-            identity,
-            IC_URL,
-            self.canister_override()?,
-            deployment_pins()?,
-        )
-    }
-}
-
-#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
-impl TeeVmParams {
     /// A prover calling teeVM over `wasi:http` as `--identity`.
-    pub(crate) fn wasi_prover(&self) -> Result<ProveSpellTxImpl<WasiTeeVmClient<WasiHttp>>> {
+    pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<WasiTeeVmClient<WasiHttp>>> {
         let path = self.identity_path()?;
         let pem = std::fs::read_to_string(path)
             .with_context(|| format!("reading ICP identity {}", path.display()))?;
@@ -319,26 +301,6 @@ impl TeeVmParams {
             transport, pins,
         )))
     }
-}
-
-/// `spell prove` over `wasi:http`. Every teeVM call blocks, so the proof runs to completion
-/// without an async runtime.
-#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
-pub(crate) fn prove_over_wasi_http(
-    PendingProof {
-        request,
-        fee,
-        teevm,
-    }: PendingProof,
-) -> Result<()> {
-    let chain = request.chain;
-    let prover = teevm.wasi_prover()?;
-    let transactions = block_on(prover.prove_spell_tx(request))?;
-    println!(
-        "{}",
-        format_transactions(chain, &transactions, fee.as_ref())?
-    );
-    Ok(())
 }
 
 impl Check for SpellCli {

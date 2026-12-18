@@ -5,7 +5,7 @@ pub mod tx;
 pub mod util;
 pub mod wallet;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "component")]
 use crate::cli::spell::Prove;
 use crate::{
     cli::{
@@ -24,9 +24,8 @@ use serde::Serialize;
 use std::{io, path::PathBuf};
 
 /// Why a build without the `native` feature cannot run a command.
-const NEEDS_ICP: &str = "this command calls teeVM on the Internet Computer, which this build \
-                         cannot reach; use a native build of charms, or a wasm32-wasip2 build \
-                         with the wasi-http feature for spell prove";
+const NEEDS_ICP: &str = "spell prove calls teeVM from the wasip3 charms component; \
+                         run that component under Wasmtime 51 or jco";
 
 #[derive(Parser)]
 #[command(
@@ -643,7 +642,7 @@ fn parse() -> Cli {
     Cli::parse()
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "component")]
 pub async fn run() -> anyhow::Result<()> {
     match parse().command {
         Commands::Spell {
@@ -653,27 +652,17 @@ pub async fn run() -> anyhow::Result<()> {
     }
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(not(feature = "component"))]
 pub fn run() -> anyhow::Result<()> {
     match parse().command {
         Commands::Spell {
             command: SpellCommands::Prove(params),
         } => match spell_cli().prove_offline(params)? {
-            Some(pending) => prove_without_native(pending),
+            Some(_) => bail!(NEEDS_ICP),
             None => Ok(()),
         },
         command => run_offline(command),
     }
-}
-
-#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
-fn prove_without_native(pending: spell::PendingProof) -> anyhow::Result<()> {
-    spell::prove_over_wasi_http(pending)
-}
-
-#[cfg(not(any(feature = "native", all(feature = "wasi-http", target_os = "wasi"))))]
-fn prove_without_native(_: spell::PendingProof) -> anyhow::Result<()> {
-    bail!(NEEDS_ICP)
 }
 
 /// Commands that do not call ICP.
@@ -1064,8 +1053,8 @@ app_public_inputs: {}
         let _ = fs::remove_file(path);
     }
 
-    #[tokio::test]
-    async fn bitcoin_and_cardano_prove_reject_ethereum_options() {
+    #[test]
+    fn bitcoin_and_cardano_prove_reject_ethereum_options() {
         let cases = [
             ("--caller", "11", "--caller requires --chain ethereum"),
             ("--salt", "00", "--salt requires --chain ethereum"),
@@ -1115,7 +1104,7 @@ app_public_inputs: {}
             else {
                 panic!("spell prove");
             };
-            let err = super::spell_cli().prove(params).await.unwrap_err();
+            let err = super::spell_cli().prove_offline(params).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "--tx-format unsigned-tx requires --chain ethereum",
@@ -1140,14 +1129,14 @@ app_public_inputs: {}
                 else {
                     panic!("spell prove");
                 };
-                let err = super::spell_cli().prove(params).await.unwrap_err();
+                let err = super::spell_cli().prove_offline(params).unwrap_err();
                 assert_eq!(err.to_string(), message, "{chain} {flag}");
             }
         }
     }
 
-    #[tokio::test]
-    async fn bitcoin_prove_still_requires_a_change_address() {
+    #[test]
+    fn bitcoin_prove_still_requires_a_change_address() {
         let cli =
             Cli::try_parse_from(["charms", "spell", "prove", "--spell", "unused.yaml"]).unwrap();
         let Commands::Spell {
@@ -1156,7 +1145,7 @@ app_public_inputs: {}
         else {
             panic!("spell prove");
         };
-        let err = super::spell_cli().prove(params).await.unwrap_err();
+        let err = super::spell_cli().prove_offline(params).unwrap_err();
         assert_eq!(
             err.to_string(),
             "--change-address is required for this chain"
@@ -1328,10 +1317,9 @@ app_public_inputs: {}
         );
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn proving_without_an_identity_is_refused() {
-        let err = TeeVmParams::default().prover().err().unwrap();
+        let err = TeeVmParams::default().identity_path().err().unwrap();
         assert_eq!(
             err.to_string(),
             "--identity or CHARMS_ICP_IDENTITY is required: teeVM refuses the anonymous principal"

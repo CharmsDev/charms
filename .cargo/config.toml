@@ -1,0 +1,4 @@
+# wasm32-wasip3 links only C objects that use the libcall thread-context ABI.
+# Ubuntu's clang still emits the __stack_pointer global. Clang 23 matches rustc.
+[env]
+CC_wasm32_wasip3 = "clang-23"

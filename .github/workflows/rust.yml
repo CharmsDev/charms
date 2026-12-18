@@ -18,27 +18,29 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # The bitcoinconsensus dev-dependency compiles C++ against libstdc++ headers.
-      # secp256k1-sys compiles C for wasm32-wasip1 and wasm32-wasip2 against the wasi-libc
-      # sysroot.
+      # bitcoinconsensus compiles C++ against libstdc++ headers.
+      # secp256k1-sys for the wasip3 CLI needs clang 23. Ubuntu's clang emits the
+      # old __stack_pointer global, which wasm32-wasip3 refuses to link.
       - name: Install the C and C++ toolchains
         run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update
-          sudo apt-get install --yes clang libstdc++-14-dev wasi-libc
-          # Ubuntu's wasi-libc ships a wasm32-wasi sysroot. Clang looks for wasm32-wasip1 and
-          # wasm32-wasip2.
-          for target in wasm32-wasip1 wasm32-wasip2; do
-            for dir in /usr/include /usr/lib; do
-              if [ ! -e "$dir/$target" ]; then
-                sudo ln -s wasm32-wasi "$dir/$target"
-              fi
-            done
+          sudo apt-get install --yes clang-23 libstdc++-14-dev wasi-libc
+          # Ubuntu's wasi-libc ships a wasm32-wasi sysroot. Clang looks for wasm32-wasip3.
+          for dir in /usr/include /usr/lib; do
+            if [ ! -e "$dir/wasm32-wasip3" ]; then
+              sudo ln -s wasm32-wasi "$dir/wasm32-wasip3"
+            fi
           done
 
       - uses: actions-rust-lang/setup-rust-toolchain@1fbea72663f6d4c03efaab13560c8a24cfd2a7cc # v1.9.0
         with:
           cache-workspaces: .
-          target: wasm32-unknown-unknown,wasm32-wasip1,wasm32-wasip2
+          target: wasm32-unknown-unknown,wasm32-wasip3
           # The action default exports RUSTFLAGS=-D warnings. Leave it unset.
           rustflags: ''
 
@@ -54,14 +56,20 @@ jobs:
       - name: Check charms-lib for wasm32-unknown-unknown
         run: cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
 
-      - name: Check charms for wasm32-unknown-unknown
-        run: cargo check --locked --target wasm32-unknown-unknown --no-default-features --features wasm
+      - name: Build the charms CLI component for wasm32-wasip3
+        run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
 
-      - name: Build the charms CLI for wasm32-wasip1
-        run: cargo build --locked --target wasm32-wasip1 --no-default-features --features cli
+      - name: Install Wasmtime 51.0.2
+        run: |
+          tarball=wasmtime-v51.0.2-x86_64-linux.tar.xz
+          curl --fail --silent --show-error --location --remote-name \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.2/${tarball}"
+          echo "e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe  ${tarball}" | sha256sum --check
+          tar -xJf "$tarball"
+          sudo install -m 755 wasmtime-v51.0.2-x86_64-linux/wasmtime /usr/local/bin/wasmtime
 
-      - name: Build the charms CLI for wasm32-wasip2 with teeVM over wasi:http
-        run: cargo build --locked --target wasm32-wasip2 --no-default-features --features cli,wasi-http
+      - name: Show-spell of a spell-less transaction runs in the component
+        run: cargo test --locked --test show_spell_absent -- --ignored
 
   scrolls:
     runs-on: ubuntu-latest

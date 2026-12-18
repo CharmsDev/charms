@@ -36,16 +36,15 @@ Beams between chains need the source transaction to be final. A dedicated finali
 certifies this for each chain: proof-of-work headers for Bitcoin and Litecoin, Mithril certificates for Cardano, and the
 beacon chain for Ethereum. The spell checker verifies the canister's Ed25519 signature.
 
-The `charms` crate builds as a native Rust library and CLI, as a Wasm module for browsers, Node, and Bun, and as a WASI
-CLI for Wasmtime. Every build calls teeVM directly.
+The `charms` CLI is one WASI 0.3.0 component (`wasm32-wasip3`). Wasmtime 51 runs it. jco 1.44 hosts the same file in JavaScript, and `wasi:http` is how `spell prove` reaches teeVM. `charms-lib` is a separate wasm-bindgen module for reading a spell. Apps and teeVM guests stay `wasm32-wasip1`.
 
 ## Get Started
 
-Install Charms CLI:
+Build the CLI (Rust 1.100.1, clang 23, Wasmtime 51; see `CLAUDE.md`):
 
 ```sh
-export CARGO_TARGET_DIR=$(mktemp -d)/target
-cargo install --locked charms
+cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+wasmtime run -S cli,http,p3 target/wasm32-wasip3/debug/examples/charms.wasm --help
 ```
 
 Create your first app (your own token on Bitcoin):

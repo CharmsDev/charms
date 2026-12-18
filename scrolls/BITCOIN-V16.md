@@ -60,8 +60,8 @@ A v16 Scrolls output pays a Taproot output with internal key `NUMS_H` and one le
 
 You need these tools:
 
-- Rust 1.96 with the `wasm32-wasip1` target, `clang`, and a WASI sysroot. See `CLAUDE.md`.
-- The `charms` CLI built from this tree: `cargo install --path . --locked`.
+- Rust 1.100.1 with the `wasm32-wasip1` and `wasm32-wasip3` targets, clang 23, and a WASI sysroot. See `CLAUDE.md`.
+- The `charms` CLI is the `wasm32-wasip3` component from `CLAUDE.md`, run under Wasmtime 51.
 - [icp-cli](https://github.com/dfinity/icp-cli), Aiken v1.1.24, Foundry v1.8.5, Wasmtime, `jq`, `xxd`, and GNU `b2sum`.
 - A checkout of `teevm/teevm` at the pinned commit.
 

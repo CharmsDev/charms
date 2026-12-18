@@ -3,20 +3,14 @@ pub mod cli;
 pub mod ethereum_raw;
 pub mod script;
 pub mod spell;
-#[cfg(any(feature = "wasi-http", test))]
+#[cfg(any(feature = "component", test))]
 pub mod teevm_wasi;
 pub mod tx;
 pub mod utils;
 
-#[cfg(feature = "wasm")]
-use crate::spell::prove::{ProverAuth, ProverOptions, prover_for};
 use crate::spell::{ProveRequest, ProveSpellTxImpl, TeeVmTransport};
 use charms_client::tx::Tx;
 pub use charms_lib::SPELL_VK;
-#[cfg(feature = "wasm")]
-pub use charms_lib::extract_and_verify_spell_js;
-#[cfg(feature = "wasm")]
-use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 /// Prove a spell in teeVM and return the chain-specific transactions, ready to sign and
 /// broadcast.
@@ -31,30 +25,6 @@ pub async fn prove<T: TeeVmTransport>(
     req: ProveRequest,
 ) -> anyhow::Result<Vec<Tx>> {
     prover.prove_spell_tx(req).await
-}
-
-/// [`prove`] from JavaScript, calling teeVM directly through `ic-agent`.
-///
-/// - `request`: a [`ProveRequest`].
-/// - `auth`: `{ pem }`, or `{ sessionKeyPem, delegationChain }` with an `@dfinity/identity`
-///   `DelegationChain.toJSON()`.
-/// - `options`: `{ teevmCanisterId?, icUrl?, pins? }`.
-///
-/// Returns the transactions [`prove`] returns.
-#[cfg(feature = "wasm")]
-#[wasm_bindgen(js_name = "proveSpell")]
-pub async fn prove_spell_js(
-    request: JsValue,
-    auth: JsValue,
-    options: JsValue,
-) -> Result<JsValue, JsValue> {
-    let request: ProveRequest = serde_wasm_bindgen::from_value(request)?;
-    let auth: ProverAuth = serde_wasm_bindgen::from_value(auth)?;
-    let options: Option<ProverOptions> = serde_wasm_bindgen::from_value(options)?;
-    let js_error = |e: anyhow::Error| JsValue::from_str(&format!("{e:#}"));
-    let prover = prover_for(auth, options.unwrap_or_default()).map_err(js_error)?;
-    let transactions = prove(&prover, request).await.map_err(js_error)?;
-    Ok(serde_wasm_bindgen::to_value(&transactions)?)
 }
 
 #[cfg(test)]

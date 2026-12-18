@@ -38,7 +38,7 @@ pub struct DeveloperKey {
 }
 
 pub fn keygen(out: &Path) -> Result<()> {
-    let (secret_key, public_key) = keygen_falcon_1024(&mut bitcoin::secp256k1::rand::thread_rng());
+    let (secret_key, public_key) = keygen_falcon_1024(&mut crate::utils::os_rng()?);
     let key = DeveloperKey {
         scheme: SignatureScheme::Fn_Dsa_1024_V0_4_0,
         public_key: hex::encode(&public_key),
@@ -117,7 +117,7 @@ pub fn sign_deploy(
                 version,
                 &wasm_module,
                 previous_hash,
-                &mut bitcoin::secp256k1::rand::thread_rng(),
+                &mut crate::utils::os_rng()?,
             )?;
             (signed.vk(), Some(signed))
         }

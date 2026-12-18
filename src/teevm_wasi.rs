@@ -1,5 +1,5 @@
-//! teeVM over the IC HTTP interface for `wasm32-wasip2`, where `ic-agent` does not build: PEM
-//! identities, signed CBOR envelopes, `call` and `read_state`, and BLS-verified certificates.
+//! teeVM over `wasi:http/client@0.3.0`: PEM identities, signed CBOR envelopes, `call` and
+//! `read_state`, and BLS-verified certificates.
 
 use crate::spell::prove::{
     MaybeSend, MaybeSync, SealedRun, TEEVM_CALL_FAILED, TeeVmTransport, seeded_rng,
@@ -28,8 +28,6 @@ use serde_bytes::ByteBuf;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
-    pin::pin,
-    task::{Context, Poll, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -45,6 +43,7 @@ const IC_STATE_ROOT_DOMAIN_SEPARATOR: &[u8] = b"\x0dic-state-root";
 
 /// How long a request stays valid, and how old a certificate may be.
 const INGRESS_EXPIRY: Duration = Duration::from_secs(3 * 60);
+#[cfg(all(feature = "component", target_os = "wasi"))]
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -328,7 +327,11 @@ fn now_ns() -> u64 {
 
 /// One blocking HTTP POST of a CBOR body: the response status and body.
 pub trait HttpPost: MaybeSend + MaybeSync {
-    fn post_cbor(&self, url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)>;
+    fn post_cbor(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+    ) -> impl std::future::Future<Output = anyhow::Result<(u16, Vec<u8>)>> + MaybeSend;
 }
 
 /// teeVM calls signed by a PEM identity, with replies taken only from certificates that verify
@@ -366,20 +369,20 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
         )
     }
 
-    fn update<T: CandidType + DeserializeOwned>(
+    async fn update<T: CandidType + DeserializeOwned>(
         &self,
         method: &str,
         arg: Vec<u8>,
     ) -> anyhow::Result<T> {
-        let reply = (self.call_and_wait(method, arg))
+        let reply = (self.call_and_wait(method, arg).await)
             .with_context(|| format!("teeVM `{method}` over the IC HTTP interface"))?;
         decode_one(&reply).with_context(|| format!("decoding the teeVM `{method}` reply"))
     }
 
-    fn call_and_wait(&self, method: &str, arg: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    async fn call_and_wait(&self, method: &str, arg: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         let sender = self.identity.sender()?;
         let mut nonce = vec![0; 16];
-        getrandom::getrandom(&mut nonce).map_err(|e| anyhow!("no platform randomness: {e}"))?;
+        getrandom::fill(&mut nonce).map_err(|e| anyhow!("no platform randomness: {e}"))?;
         let content = call_content(
             sender,
             self.canister_id,
@@ -389,10 +392,12 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
             nonce,
         );
         let request_id = content.to_request_id();
-        let (status, body) = (self.http).post_cbor(
-            &self.endpoint("v4", "call"),
-            signed_envelope(&self.identity, &content)?,
-        )?;
+        let (status, body) = (self.http)
+            .post_cbor(
+                &self.endpoint("v4", "call"),
+                signed_envelope(&self.identity, &content)?,
+            )
+            .await?;
         match status {
             202 => {}
             200 => match serde_cbor::from_slice(&body).context("decoding the call response")? {
@@ -410,10 +415,10 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
             },
             _ => bail!("HTTP {status}: {}", String::from_utf8_lossy(&body)),
         }
-        self.poll(sender, &request_id)
+        self.poll(sender, &request_id).await
     }
 
-    fn poll(&self, sender: Principal, request_id: &RequestId) -> anyhow::Result<Vec<u8>> {
+    async fn poll(&self, sender: Principal, request_id: &RequestId) -> anyhow::Result<Vec<u8>> {
         let deadline = now_ns() + POLL_TIMEOUT.as_nanos() as u64;
         loop {
             let content = read_state_content(
@@ -421,10 +426,12 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
                 request_id,
                 now_ns() + INGRESS_EXPIRY.as_nanos() as u64,
             );
-            let (status, body) = (self.http).post_cbor(
-                &self.endpoint("v3", "read_state"),
-                signed_envelope(&self.identity, &content)?,
-            )?;
+            let (status, body) = (self.http)
+                .post_cbor(
+                    &self.endpoint("v3", "read_state"),
+                    signed_envelope(&self.identity, &content)?,
+                )
+                .await?;
             ensure!(
                 status == 200,
                 "read_state: HTTP {status}: {}",
@@ -440,7 +447,7 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
                 "no reply within {} seconds",
                 POLL_TIMEOUT.as_secs()
             );
-            std::thread::sleep(POLL_INTERVAL);
+            pause().await;
         }
     }
 
@@ -454,17 +461,19 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
         )
     }
 
-    fn prepare(&self, vk: &[u8; 32], nonce: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    async fn prepare(&self, vk: &[u8; 32], nonce: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         let request = PrepareRequest {
             vk: bytes(vk),
             nonce: bytes(nonce),
         };
-        let response = (self.update::<PrepareResult>("prepare", encode_one(request)?)?)
+        let response = (self
+            .update::<PrepareResult>("prepare", encode_one(request)?)
+            .await?)
             .map_err(|e| anyhow!("teeVM `prepare` failed: {:?}", e.error))?;
         Ok(response.encryption_key.into_vec())
     }
 
-    fn run_sealed_blocking(
+    async fn run_sealed_blocking(
         &self,
         vk: &[u8; 32],
         private_input: &[u8],
@@ -475,7 +484,7 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
         let mut rng = seeded_rng()?;
         let mut nonce = [0; 32];
         rng.fill_bytes(&mut nonce);
-        let encryption_key = self.prepare(vk, &nonce)?;
+        let encryption_key = self.prepare(vk, &nonce).await?;
         let caller = self.identity.sender()?;
         let encrypted_input = seal_private_input(
             &encryption_key,
@@ -493,7 +502,9 @@ impl<H: HttpPost> WasiTeeVmClient<H> {
             signing_nonce: bytes(signing_nonce),
             committed: committed.map(ByteBuf::from),
         };
-        let response = (self.update::<RunResult>("run", encode_one(request)?)?)
+        let response = (self
+            .update::<RunResult>("run", encode_one(request)?)
+            .await?)
             .map_err(|e| anyhow!("teeVM `run` failed: {e:?}"))?;
         Ok(SealedRun {
             committed: response.committed.into_vec(),
@@ -520,7 +531,9 @@ impl<H: HttpPost> TeeVmTransport for WasiTeeVmClient<H> {
             signing_nonce: bytes(signing_nonce),
             schemes,
         };
-        let response = (self.update::<PublicKeyResult>("public_keys", encode_one(request)?))
+        let response = (self
+            .update::<PublicKeyResult>("public_keys", encode_one(request)?)
+            .await)
             .and_then(|result| result.map_err(|e| anyhow!("teeVM `public_keys` failed: {e:?}")))
             .context(TEEVM_CALL_FAILED)?;
         Ok(response.into())
@@ -534,90 +547,58 @@ impl<H: HttpPost> TeeVmTransport for WasiTeeVmClient<H> {
         signing_nonce: &[u8; 32],
         committed: Option<Vec<u8>>,
     ) -> anyhow::Result<SealedRun> {
-        (self.run_sealed_blocking(vk, private_input, schemes, signing_nonce, committed))
+        (self
+            .run_sealed_blocking(vk, private_input, schemes, signing_nonce, committed)
+            .await)
             .context(TEEVM_CALL_FAILED)
     }
 }
 
-/// Runs `future` to completion. Over `wasi:http` every teeVM call blocks, so the future never
-/// waits on an event.
-pub fn block_on<T>(future: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => bail!("a teeVM call over wasi:http waited on an event"),
+/// Wait between IC `read_state` polls. The component uses `wasi:clocks`. Host tests do not wait.
+async fn pause() {
+    #[cfg(all(feature = "component", target_os = "wasi"))]
+    {
+        let nanos = u64::try_from(POLL_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+        let _ = wasip3::clocks::monotonic_clock::wait_for(nanos).await;
     }
 }
 
-#[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+#[cfg(all(target_os = "wasi", feature = "component"))]
 mod wasi_http {
     use super::HttpPost;
     use anyhow::{Context as _, anyhow};
-    use std::io::{Read, Write};
-    use wasi::http::{
-        outgoing_handler,
-        types::{Fields, Method, OutgoingBody, OutgoingRequest, Scheme},
-    };
+    use http_body_util::BodyExt;
 
-    /// `wasi:http/outgoing-handler`.
+    /// `wasi:http/client@0.3.0`.
     pub struct WasiHttp;
 
     impl HttpPost for WasiHttp {
-        fn post_cbor(&self, url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
-            let (scheme, rest) = (url.split_once("://")).context("the URL has no scheme")?;
-            let scheme = match scheme {
-                "https" => Scheme::Https,
-                "http" => Scheme::Http,
-                other => Scheme::Other(other.to_string()),
-            };
-            let (authority, path) = match rest.find('/') {
-                Some(slash) => rest.split_at(slash),
-                None => (rest, "/"),
-            };
-            let headers = Fields::from_list(&[
-                ("content-type".to_string(), b"application/cbor".to_vec()),
-                (
-                    "content-length".to_string(),
-                    body.len().to_string().into_bytes(),
-                ),
-            ])
-            .map_err(|e| anyhow!("HTTP headers: {e:?}"))?;
-            let request = OutgoingRequest::new(headers);
-            let invalid = |part: &str| anyhow!("invalid HTTP request {part} for {url}");
-            (request.set_method(&Method::Post)).map_err(|()| invalid("method"))?;
-            (request.set_scheme(Some(&scheme))).map_err(|()| invalid("scheme"))?;
-            (request.set_authority(Some(authority))).map_err(|()| invalid("authority"))?;
-            (request.set_path_with_query(Some(path))).map_err(|()| invalid("path"))?;
-            let outgoing = request.body().map_err(|()| invalid("body"))?;
-            let response = outgoing_handler::handle(request, None)
-                .map_err(|e| anyhow!("POST {url}: {e:?}"))?;
-            {
-                let mut stream = outgoing.write().map_err(|()| invalid("body stream"))?;
-                stream.write_all(&body)?;
-                stream.flush()?;
-            }
-            OutgoingBody::finish(outgoing, None).map_err(|e| anyhow!("POST {url}: {e:?}"))?;
-            let response = loop {
-                match response.get() {
-                    Some(response) => {
-                        break response
-                            .map_err(|()| anyhow!("POST {url}: response already taken"))?
-                            .map_err(|e| anyhow!("POST {url}: {e:?}"))?;
-                    }
-                    None => response.subscribe().block(),
-                }
-            };
-            let status = response.status();
-            let incoming = (response.consume()).map_err(|()| anyhow!("POST {url}: no body"))?;
-            let mut bytes = vec![];
-            (incoming.stream())
-                .map_err(|()| anyhow!("POST {url}: no body stream"))?
-                .read_to_end(&mut bytes)?;
-            Ok((status, bytes))
+        async fn post_cbor(&self, url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
+            let request = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(url)
+                .header(http::header::CONTENT_TYPE, "application/cbor")
+                .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                .with_context(|| format!("building POST {url}"))?;
+            let wasi_request = wasip3::http_compat::http_into_wasi_request(request)
+                .map_err(|error| anyhow!("POST {url}: {error:?}"))?;
+            let response = wasip3::http::client::send(wasi_request)
+                .await
+                .map_err(|error| anyhow!("POST {url}: {error:?}"))?;
+            let response = wasip3::http_compat::http_from_wasi_response(response)
+                .map_err(|error| anyhow!("POST {url}: {error:?}"))?;
+            let status = response.status().as_u16();
+            let collected = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|error| anyhow!("POST {url}: {error:?}"))?;
+            Ok((status, collected.to_bytes().to_vec()))
         }
     }
 }
 
-#[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+#[cfg(all(target_os = "wasi", feature = "component"))]
 pub use wasi_http::WasiHttp;
 
 #[cfg(test)]
@@ -1095,7 +1076,7 @@ mod tests {
     }
 
     impl HttpPost for FakeIc {
-        fn post_cbor(&self, url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
+        async fn post_cbor(&self, url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
             self.urls.lock().unwrap().push(url.to_string());
             let envelope: Envelope = serde_cbor::from_slice(&body)?;
             let request_id = envelope.content.to_request_id();
@@ -1148,20 +1129,24 @@ mod tests {
         WasiTeeVmClient::new(fake, "https://ic.test/", identity, canister(), root_key)
     }
 
-    #[test]
-    fn the_client_seals_the_input_to_its_principal_and_polls_for_the_run() {
+    #[tokio::test]
+    async fn the_client_seals_the_input_to_its_principal_and_polls_for_the_run() {
         let client = client(FakeIc::new(false));
         let schemes = BTreeSet::from([SignatureScheme::Schnorr_Secp256k1]);
-        let attestation =
-            block_on(client.public_keys(&[1; 32], &[2; 32], schemes.clone())).unwrap();
+        let attestation = client
+            .public_keys(&[1; 32], &[2; 32], schemes.clone())
+            .await
+            .unwrap();
         assert_eq!(
             attestation.key(SignatureScheme::Schnorr_Secp256k1),
             Some([1; 32].as_slice())
         );
         assert_eq!(attestation.attestation, vec![2; 32]);
 
-        let run =
-            block_on(client.run_sealed(&[1; 32], b"witness", schemes, &[3; 32], None)).unwrap();
+        let run = client
+            .run_sealed(&[1; 32], b"witness", schemes, &[3; 32], None)
+            .await
+            .unwrap();
         assert_eq!(run.committed, b"witness");
         assert_eq!(
             run.signatures,
@@ -1176,12 +1161,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_canister_error_is_a_teevm_failure() {
+    #[tokio::test]
+    async fn a_canister_error_is_a_teevm_failure() {
         let client = client(FakeIc::new(true));
         let schemes = BTreeSet::from([SignatureScheme::Schnorr_Secp256k1]);
-        let err =
-            block_on(client.run_sealed(&[1; 32], b"witness", schemes, &[3; 32], None)).unwrap_err();
+        let err = client
+            .run_sealed(&[1; 32], b"witness", schemes, &[3; 32], None)
+            .await
+            .unwrap_err();
         assert!(crate::spell::is_teevm_failure(&err), "{err:#}");
         assert!(format!("{err:#}").contains("NotReady"), "{err:#}");
     }

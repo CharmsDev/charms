@@ -1,11 +1,11 @@
 ---
 name: verify-charms
-description: "Drive the Charms CLI (charms) the way a user does: build the test-profile binary, run spell, app, tx, and util commands in an isolated terminal, and capture transcripts. Use to prove CLI behavior in this repo. The Ethereum Foundry contracts are a separate surface and are not what this skill drives."
+description: "Drive the Charms CLI (charms) the way a user does: build the wasm32-wasip3 component, run it under Wasmtime, exercise spell, app, tx, and util commands in an isolated terminal, and capture transcripts. Use to prove CLI behavior in this repo. The Ethereum Foundry contracts are a separate surface and are not what this skill drives."
 ---
 
 # Verify Charms
 
-Charms is a Rust CLI for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. The user-facing surface this skill drives is the `charms` binary. The Foundry contracts in `ethereum/` (`forge test`) are out of this harness. `charms wallet list` shells out to `bitcoin-cli` and is not an isolated check.
+Charms is a Rust CLI for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. The user-facing surface this skill drives is the `wasm32-wasip3` component, wrapped so the harness can execute it as `charms`. The Foundry contracts in `ethereum/` (`forge test`) are out of this harness. `charms wallet list` shells out to `bitcoin-cli` and is not an isolated check.
 
 The CLI is short-lived. Launch builds the binary once. Each drive runs in its own tmux session, with a disposable work directory. Proof transcripts stay under `/tmp/charms-verify-evidence/$CHARMS_VERIFY_RUN_ID/` and cleanup does not delete them.
 
@@ -21,13 +21,13 @@ export CHARMS_VERIFY_REPO="<repository-root>"
 
 `CHARMS_VERIFY_RUN_ID` must match `[A-Za-z0-9._-]+`.
 
-Launch runs the repo build with `CARGO_TARGET_DIR` set to `<repository-root>/target`:
+Launch needs `wasmtime` 51 and `clang-23` on `PATH`. It builds the component with `CARGO_TARGET_DIR` set to `<repository-root>/target`:
 
 ```bash
-cargo build --profile=test --bin charms
+cargo build --profile=test --target wasm32-wasip3 --example charms --no-default-features --features component
 ```
 
-That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). Cargo writes this built-in profile to `target/debug`, not `target/test`. The harness sets `CARGO_TARGET_DIR` on that command, so an ambient `CARGO_TARGET_DIR` cannot send the binary somewhere else. Launch records `<repository-root>/target/debug/charms` and ignores `CHARMS_BIN`. Launch is finished when that command exits 0 and that file is executable. There is no server to wait for.
+That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). Cargo writes this built-in profile to `target/wasm32-wasip3/debug`, not `target/test`. The harness sets `CARGO_TARGET_DIR` on that command, so an ambient `CARGO_TARGET_DIR` cannot send the component somewhere else. Launch writes `<repository-root>/target/debug/charms`, a small executable that runs that component under `wasmtime run -S cli,http,p3`, and records that path. It ignores `CHARMS_BIN`. Launch is finished when the build exits 0 and that file is executable. There is no server to wait for.
 
 Launch also creates:
 
@@ -39,7 +39,7 @@ Those directories, and the parents `/tmp/charms-verify-work`, `/tmp/charms-verif
 
 Do not start a second `cargo build` against the same checkout at the same time. Two runs may share the already-built binary if they use different run ids, work directories, and tmux sessions.
 
-`charms spell prove` calls teeVM from this binary. `--payload` prints the prove request and does not call teeVM. An empty Ethereum UTXO is built locally. A spell that needs a proof requires `--identity` or `CHARMS_ICP_IDENTITY`. This harness does not run that call.
+`charms spell prove` calls teeVM from the component over `wasi:http`. `--payload` prints the prove request and does not call teeVM. An empty Ethereum UTXO is built locally. A spell that needs a proof requires `--identity` or `CHARMS_ICP_IDENTITY`. This harness does not run that call.
 
 The default logger filter is `off` (`RUST_LOG` unset). Do not wait for an info log line to decide that a command finished. Readiness for a drive is `control-charms doctor`.
 

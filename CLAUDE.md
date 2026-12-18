@@ -5,13 +5,7 @@ This file guides coding agents that work in this repository.
 ## Build Commands
 
 ```bash
-# Build the native CLI
-cargo build --profile=test
-
-# Install the CLI locally
-cargo install --profile=test --path . --locked
-
-# Run the workspace tests
+# Run the workspace tests. The host build is a library; the CLI is the component below.
 cargo test --locked --workspace
 
 # Run a single test
@@ -20,17 +14,18 @@ cargo test <test_name>
 # Test the pre-v16 Groth16 and proof-of-work finality paths in charms-client
 cargo test --locked -p charms-client --features pre-v16-groth16,spv
 
-# Check the Wasm module (browser, Node, Bun)
+# Check charms-lib for browsers, Node, and Bun (extractAndVerifySpell)
 cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
-cargo check --locked --target wasm32-unknown-unknown --no-default-features --features wasm
 
-# Build the WASI CLI and run it under Wasmtime
-cargo build --locked --target wasm32-wasip1 --no-default-features --features cli
-wasmtime run target/wasm32-wasip1/debug/charms.wasm --help
+# Build the charms CLI, one wasm32-wasip3 component, and run it under Wasmtime 51.
+# .cargo/config.toml points secp256k1-sys at clang-23. WASI stays at 0.3.0.
+cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+wasmtime run -S cli,http,p3 target/wasm32-wasip3/debug/examples/charms.wasm --version
+wasmtime run -S cli,http,p3,inherit-env=y --dir . target/wasm32-wasip3/debug/examples/charms.wasm spell prove --identity id.pem ...
 
-# Build the WASI CLI that proves over wasi:http, and run it under Wasmtime
-cargo build --locked --target wasm32-wasip2 --no-default-features --features cli,wasi-http
-wasmtime run -S http --dir . target/wasm32-wasip2/debug/charms.wasm spell prove --identity id.pem ...
+# Host that same component in JavaScript. jco 1.44.0 and preview3-shim 0.15.1
+# speak wasi:http@0.3.0. Node 26 provides WebAssembly.Suspending.
+npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/examples/charms.wasm -o dist/charms
 
 # Build the seven teeVM guest modules into target/teevm-guests/ (fails over the 10 MiB cap)
 charms-spell-checker/build-guests.sh
@@ -51,7 +46,7 @@ cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_bitcoin -p fi
 charms app build
 ```
 
-`wasm32-wasip1` and `wasm32-wasip2` builds of `secp256k1-sys` need `clang` and a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/<target>` and `/usr/lib/<target>` to the `wasm32-wasi` directories next to them, for both targets.
+`secp256k1-sys` compiles C against a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/<target>` and `/usr/lib/<target>` to the `wasm32-wasi` directories. Guest builds use `wasm32-wasip1` and Ubuntu's clang. The charms component uses `wasm32-wasip3` and needs clang 23: that target's thread-context ABI uses `__wasm_get_stack_pointer`, and Ubuntu's clang still emits the old `__stack_pointer` global. `apt.llvm.org` packages `clang-23`.
 
 ## Project Overview
 
@@ -65,18 +60,17 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 The `charms` crate builds for these targets:
 
-- **Native Rust library and CLI.** The default build.
-- **Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. `charms-lib` is the `wasm-bindgen` entry. `proveSpell(request, auth, options)` proves through `ic-agent`. `auth` is `{ pem }`, or `{ sessionKeyPem, delegationChain }` with an `@dfinity/identity` `DelegationChain.toJSON()`. `options` is `{ teevmCanisterId?, icUrl?, pins? }`.
-- **WASI CLI** (`wasm32-wasip2`, `--no-default-features --features cli,wasi-http`) that runs under Wasmtime with `-S http`. `spell prove --identity <PEM>` calls teeVM through `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key, because `ic-agent` does not build for WASI.
-- **Offline WASI CLI** (`wasm32-wasip1`, `--no-default-features --features cli`). It cannot reach teeVM, so `spell prove` stops before proving.
+- **Host library.** `cargo test` runs the CLI checks on the host. There is no native `charms` binary.
+- **CLI component** (`wasm32-wasip3`, `--no-default-features --features component`, example `charms`). One component for Wasmtime 51 and for JavaScript. `wasi:cli/run@0.3.0` is the command. `spell prove` calls teeVM through `wasip3` 0.9 (`wasi:http/client@0.3.0`) in `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key. jco 1.44 maps the HTTP import through `@bytecodealliance/preview3-shim` 0.15.1. WASI stays at 0.3.0: Wasmtime 51 and jco 1.44 speak that WIT, not 0.3.2.
+- **`charms-lib` Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. It exposes `extractAndVerifySpell`, `SPELL_VK`, and `V16_FALCON_PUBKEY`. It does not prove.
 
-Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal.
+Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal. Apps and teeVM guests stay `wasm32-wasip1`.
 
 ## Workspace Architecture
 
 The root Cargo workspace has these crates:
 
-- **charms** (root): CLI binary and client library. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
+- **charms** (root): client library and the `wasm32-wasip3` CLI component. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
 - **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
 - **charms-client**: Multi-chain transaction handling and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check, and the frozen verification keys for v0 through v15. Optional features:
   - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. Guest and canister builds enable it. Wasm client builds leave it out.
@@ -187,6 +181,7 @@ Tests use property-based testing with proptest. Shared vectors in `test-vectors/
 
 ## Toolchains
 
-- Rust 1.96 (Edition 2024). See `rust-toolchain.toml`. Apps and teeVM guests target `wasm32-wasip1`.
+- Rust 1.100.1 (Edition 2024). See `rust-toolchain.toml`. It is the first stable release whose prebuilt `wasm32-wasip3` standard library exists. Apps and teeVM guests target `wasm32-wasip1` with that same compiler.
+- Clang 23, Wasmtime 51.0.2, jco 1.44.0, and `@bytecodealliance/preview3-shim` 0.15.1 for the CLI component. `wasip3` stays `=0.9.0` (WASI 0.3.0).
 - Foundry v1.8.5 for `ethereum/`.
 - Aiken v1.1.24 for `cardano/`.
