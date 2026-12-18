@@ -1,16 +1,16 @@
 use crate::{
-    bitcoin_tx::{SCROLLS_ADDRS_PUBKEY, SCROLLS_LITECOIN_ADDRS_PUBKEY},
     ethereum_tx::EthereumTx,
+    scrolls::{is_coinbase_hosted_spell, scrolls_p2tr_script_pubkey, scrolls_signing_nonce},
     tx::{Chain, EnchantedTx, Tx, by_txid, extended_normalized_spell},
 };
-use anyhow::{Context, anyhow, ensure};
-use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey, schnorr::Signature};
+use anyhow::{Context, anyhow, bail, ensure};
+use bitcoin::secp256k1::XOnlyPublicKey;
 use charms_app_runner::AppRunner;
 use charms_data::{
     App, AppInput, B32, Charms, Data, NativeOutput, SCROLL, TOKEN, Transaction, TxId, UtxoId,
-    VersionedApp, check, is_null_outpoint, is_simple_transfer,
-    signed_scroll_script_pubkeys_preimage,
+    VersionedApp, check, is_simple_transfer,
 };
+use charms_teevm::{SignatureScheme, types::PublicKeyAttestation};
 use const_format::formatcp;
 use hex_literal::hex;
 use serde::{Deserialize, Serialize};
@@ -18,17 +18,19 @@ use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub mod ark;
 pub mod bitcoin_tx;
 pub mod cardano_tx;
 pub mod ethereum_tx;
+pub mod finality;
+#[cfg(feature = "pre-v16-groth16")]
+pub mod groth16_bn254;
 pub mod litecoin_tx;
 pub mod request;
+pub mod scrolls;
 pub mod sorted_app_map;
 pub mod tx;
 
-pub const MOCK_SPELL_VK: [u8; 32] =
-    hex!("7c38e8639a2eac0074cee920982b92376513e8940f4a7ca6859f17a728af5b0e");
+pub use tx::{VerificationPins, verify_spell_proof};
 
 /// Verification key for version `0` of the protocol implemented by `charms-spell-checker` binary.
 pub const V0_SPELL_VK: [u8; 32] =
@@ -163,21 +165,15 @@ pub struct NormalizedTransaction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coins: Option<Vec<NativeOutput>>,
 
-    /// Indexes of outputs that MUST be sent to a Scrolls-managed `scriptPubKey` on
-    /// Bitcoin.
+    /// Indexes of outputs that MUST pay a Scrolls Taproot `scriptPubKey` on Bitcoin or
+    /// Litecoin.
     ///
-    /// Clients prepare a spell with these indexes listed and `coins[i].dest = vec![]`
-    /// for each scroll output. The prover server then calls the
-    /// `scrolls_bitcoin_v15` canister's `addresses()` endpoint to obtain a signed
-    /// `output_index -> scriptPubKey` map, writes each `scriptPubKey` into
-    /// `coins[i].dest`, and threads the signed map through to the zkVM as
-    /// [`SpellProverInput::scroll_outputs`]. [`is_correct`] then verifies the
-    /// canister's BIP-340 Schnorr signature, that this set equals the keys of the
-    /// signed map, and that each signed `scriptPubKey` equals `tx.coins[i].dest`.
-    ///
-    /// On the client side (before the server hop), `is_correct` returns `Ok(false)`
-    /// for spells with unbound scroll outputs; callers like `charms spell check` and
-    /// the prove-request preflight tolerate that "not yet" signal.
+    /// Each listed output's key `P` comes from a teeVM `public_keys` attestation for the
+    /// chain's Scrolls VK and [`scrolls::scrolls_signing_nonce`] of the first input and the
+    /// output index, passed as [`SpellProverInput::scroll_attestations`].
+    /// [`is_correct_with_pins`] checks that this set equals the attested indexes and that
+    /// `coins[i].dest` is [`scrolls::scrolls_p2tr_script_pubkey`] of `P`. Without
+    /// attestations it returns `Ok(false)`, the "not yet bound" signal.
     ///
     /// Every spell-output containing a charm whose app has tag [`charms_data::SCROLL`]
     /// MUST have its index listed here.
@@ -215,9 +211,6 @@ pub struct NormalizedSpell {
     /// binary directly.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub versioned_apps: BTreeMap<B32, VersionedApp>,
-    /// Is this a mock spell?
-    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
-    pub mock: bool,
 }
 
 impl Default for NormalizedSpell {
@@ -227,7 +220,6 @@ impl Default for NormalizedSpell {
             tx: Default::default(),
             app_public_inputs: Default::default(),
             versioned_apps: Default::default(),
-            mock: false,
         }
     }
 }
@@ -247,11 +239,12 @@ pub fn utxo_id_hash_with_nonce(utxo_id: &UtxoId, nonce: Option<u64>) -> B32 {
 }
 
 /// Extract spells from previous transactions.
-#[tracing::instrument(level = "debug", skip(prev_txs, spell_vk))]
+#[tracing::instrument(level = "debug", skip(prev_txs, spell_vk, pins))]
 pub fn prev_spells(
     prev_txs: &[Tx],
     spell_vk: &[u8; 32],
     norm_spell: &NormalizedSpell,
+    pins: &VerificationPins,
 ) -> anyhow::Result<BTreeMap<TxId, (NormalizedSpell, usize)>> {
     prev_txs
         .iter()
@@ -259,7 +252,7 @@ pub fn prev_spells(
             Ok((
                 tx.tx_id(),
                 (
-                    extended_normalized_spell(spell_vk, norm_spell, tx)?,
+                    extended_normalized_spell(spell_vk, norm_spell, tx, pins)?,
                     tx.tx_outs_len(),
                 ),
             ))
@@ -296,13 +289,13 @@ pub fn well_formed(
         })
     });
     // check that UTXOs we're spending or referencing in this tx
-    // are created by pre-req transactions
+    // are created by pre-req transactions (a coinbase-hosted spell's only input has none)
     let Some(tx_ins) = &spell.tx.ins else {
         eprintln!("no tx.ins");
         return false;
     };
     check!(
-        tx_ins.iter().all(directly_created_by_prev_txns)
+        (is_coinbase_hosted_spell(spell) || tx_ins.iter().all(directly_created_by_prev_txns))
             && (spell.tx.refs.iter().flatten()).all(directly_created_by_prev_txns)
     );
     let beamed_source_utxos_point_to_placeholder_dest_utxos = tx_ins_beamed_source_utxos
@@ -353,6 +346,7 @@ pub fn to_tx(
     let Some(tx_ins) = &spell.tx.ins else {
         unreachable!("self.tx.ins MUST be Some at this point");
     };
+    let coinbase_hosted = is_coinbase_hosted_spell(spell);
 
     let tx_ins_beamed_source_utxos: BTreeMap<UtxoId, UtxoId> = tx_ins_beamed_source_utxos
         .iter()
@@ -360,6 +354,9 @@ pub fn to_tx(
         .collect();
 
     let from_utxo_id = |utxo_id: &UtxoId| -> (UtxoId, Charms) {
+        if coinbase_hosted && tx_ins.contains(utxo_id) {
+            return (utxo_id.clone(), Charms::default());
+        }
         let (prev_spell, _) = &prev_spells[&utxo_id.0];
         let charms = charms_in_utxo(prev_spell, utxo_id)
             .or_else(|| {
@@ -378,6 +375,13 @@ pub fn to_tx(
         |n_charms: &NormalizedCharms| -> Charms { charms(spell, n_charms) };
 
     let coin_from_input = |utxo_id: &UtxoId| -> NativeOutput {
+        if coinbase_hosted {
+            return NativeOutput {
+                amount: 0,
+                dest: vec![],
+                content: None,
+            };
+        }
         let (prev_spell, _) = &prev_spells[&utxo_id.0];
         let prev_coins = prev_spell.tx.coins.as_ref().expect(
             "coins MUST NOT be none: we used `extended_normalized_spell` to get prev_spells",
@@ -414,20 +418,6 @@ pub fn charms(spell: &NormalizedSpell, n_charms: &NormalizedCharms) -> Charms {
         .collect()
 }
 
-/// Output of the `scrolls_bitcoin_v15` canister's `addresses(...)` endpoint: a map
-/// from spell-output index to its derived P2WPKH `scriptPubKey` (hex-encoded raw
-/// script bytes — the same bytes that go into `tx.coins[i].dest`), plus a
-/// hex-encoded BIP-340 Schnorr signature over CBOR `(first input, scriptPubKey map)`,
-/// produced under the canister's chain key derivation path `[b"sign"]`. The
-/// signature is verified against the hosting chain's scrolls key:
-/// [`crate::bitcoin_tx::SCROLLS_ADDRS_PUBKEY`] on Bitcoin and
-/// [`crate::bitcoin_tx::SCROLLS_LITECOIN_ADDRS_PUBKEY`] on Litecoin.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SignedScrollOutputs {
-    pub script_pubkeys: BTreeMap<u32, String>,
-    pub signature: String,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpellProverInput {
     pub self_spell_vk: [u8; 32],
@@ -435,12 +425,17 @@ pub struct SpellProverInput {
     pub spell: NormalizedSpell,
     pub tx_ins_beamed_source_utxos: BTreeMap<usize, BeamSource>,
     pub app_input: Option<AppInput>,
-    /// Signed `output_index -> scriptPubKey` map for the spell's Scrolls outputs.
-    /// MUST be `Some` whenever the spell is on Bitcoin or Litecoin and
-    /// [`NormalizedTransaction::scrolls`] is non-empty. Verified inside
-    /// [`is_correct`]. The hosting chain selects the Schnorr key.
+    /// teeVM `public_keys(self_spell_vk, [0; 32], {Fn_Dsa_1024_V0_4_0})` response carrying
+    /// `V16_FALCON_PUBKEY`. Without it no v16 previous proof verifies.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub scroll_outputs: Option<SignedScrollOutputs>,
+    pub v16_pubkey_attestation: Option<PublicKeyAttestation>,
+    /// For each output in [`NormalizedTransaction::scrolls`]: teeVM
+    /// `public_keys(scrolls_vk, scrolls_signing_nonce(ins[0], vout), {Schnorr_Secp256k1})`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scroll_attestations: Option<BTreeMap<u32, PublicKeyAttestation>>,
+    /// Hosting chain of a coinbase-hosted spell, which has no hosting previous transaction.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scroll_chain: Option<Chain>,
 }
 
 pub fn bind_prev_txs(
@@ -452,43 +447,96 @@ pub fn bind_prev_txs(
     Ok(ethereum_tx::bind_native_sources(&direct, prev_txs)?)
 }
 
-/// Check if the spell is correct.
-pub fn is_correct(
-    spell: &NormalizedSpell,
-    prev_txs: &Vec<Tx>,
-    app_input: Option<AppInput>,
-    spell_vk: &[u8; 32],
-    tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
-    scroll_outputs: Option<&SignedScrollOutputs>,
+/// `pins` with `v16_falcon_pubkey` replaced by the key attested for `self_spell_vk`, or `None`
+/// without an attestation.
+pub fn attested_pins(
+    pins: &VerificationPins,
+    self_spell_vk: &[u8; 32],
+    attestation: Option<&PublicKeyAttestation>,
+) -> anyhow::Result<VerificationPins> {
+    let v16_falcon_pubkey = match attestation {
+        None => None,
+        Some(attestation) => {
+            ensure!(
+                attestation.verify(
+                    &pins.attestation_key,
+                    self_spell_vk,
+                    &[0; 32],
+                    &pins.teevm_canister_id
+                ),
+                "invalid V16_FALCON_PUBKEY attestation"
+            );
+            let key = attestation
+                .key(SignatureScheme::Fn_Dsa_1024_V0_4_0)
+                .ok_or_else(|| anyhow!("attestation has no Fn_Dsa_1024_V0_4_0 key"))?;
+            if let Some(pinned) = &pins.v16_falcon_pubkey {
+                ensure!(
+                    pinned.as_slice() == key,
+                    "attested V16_FALCON_PUBKEY differs from the pinned key"
+                );
+            }
+            Some(key.to_vec())
+        }
+    };
+    Ok(VerificationPins {
+        v16_falcon_pubkey,
+        ..pins.clone()
+    })
+}
+
+fn ensure_unique_prev_txids(prev_txs: &[Tx]) -> anyhow::Result<()> {
+    let mut seen = BTreeSet::new();
+    for tx in prev_txs {
+        let tx_id = tx.tx_id();
+        ensure!(seen.insert(tx_id), "duplicate previous transaction {tx_id}");
+    }
+    Ok(())
+}
+
+/// Check if the spell is correct. `Ok(false)` means the Scrolls outputs are not bound yet.
+pub fn is_correct_with_pins(
+    input: &SpellProverInput,
+    pins: &VerificationPins,
 ) -> anyhow::Result<bool> {
+    let SpellProverInput {
+        self_spell_vk: spell_vk,
+        prev_txs,
+        spell,
+        tx_ins_beamed_source_utxos,
+        app_input,
+        v16_pubkey_attestation,
+        scroll_attestations,
+        scroll_chain,
+    } = input;
+
+    ensure_unique_prev_txids(prev_txs)?;
+    let pins = &attested_pins(pins, spell_vk, v16_pubkey_attestation.as_ref())?;
     let prev_owned = bind_prev_txs(spell, tx_ins_beamed_source_utxos, prev_txs)?;
     let prev_txs = &prev_owned;
+    ensure_unique_prev_txids(prev_txs)?;
 
-    ensure_ethereum_prev_txs_admissible(spell, prev_txs)?;
+    ensure_ethereum_prev_txs_admissible(spell, prev_txs, pins)?;
     if hosting_ethereum_record(spell, prev_txs).is_some() {
         ethereum_tx::ensure_ethereum_output_coins(spell)?;
     }
-    ensure!(beaming_txs_have_finality_proofs(
+    ensure!(beaming_txs_have_finality_proofs_with_pins(
         prev_txs,
-        tx_ins_beamed_source_utxos
+        tx_ins_beamed_source_utxos,
+        pins
     ));
 
-    let prev_spells = prev_spells(prev_txs, spell_vk, &spell)?;
-
-    // The committed input list is the one verification copies from the hosting
-    // transaction. Reject a coinbase before `well_formed`, which has no parent
-    // tx for the null outpoint and would hide this error.
-    ensure_no_coinbase_scroll_outputs(spell)?;
+    let prev_spells = prev_spells(prev_txs, spell_vk, spell, pins)?;
 
     ensure!(well_formed(spell, &prev_spells, tx_ins_beamed_source_utxos));
 
     let Some(prev_txids) = spell.tx.prev_txids() else {
         unreachable!("the spell is well formed: tx.ins MUST be Some");
     };
+    let coinbase_hosted = is_coinbase_hosted_spell(spell);
     let all_prev_txids: BTreeSet<_> = tx_ins_beamed_source_utxos
         .values()
         .map(|bs| &(bs.0).0)
-        .chain(prev_txids)
+        .chain(prev_txids.into_iter().filter(|_| !coinbase_hosted))
         .collect();
     ensure!(all_prev_txids == prev_spells.keys().collect());
 
@@ -497,7 +545,13 @@ pub fn is_correct(
     check_prev_versioned_apps_consistency(&prev_spells)?;
     check_scroll_outputs_are_listed(spell)?;
 
-    let scrolls_ok = host_scrolls(spell, prev_txs, scroll_outputs)?;
+    let scrolls_ok = host_scrolls(
+        spell,
+        prev_txs,
+        scroll_attestations.as_ref(),
+        *scroll_chain,
+        pins,
+    )?;
 
     let apps = apps(spell);
     let charms_tx = to_tx(spell, &prev_spells, tx_ins_beamed_source_utxos, prev_txs);
@@ -534,7 +588,7 @@ pub fn is_correct(
             // bypass the simple-transfer fast path for these apps -- so `is_simple_transfer`
             // is called at most once per app (inside `run_all`).
             apps_satisfied(
-                &app_input,
+                app_input,
                 &spell.versioned_apps,
                 &spell.app_public_inputs,
                 &charms_tx,
@@ -664,6 +718,9 @@ pub fn check_input_apps_are_referenced(
     let Some(tx_ins) = &spell.tx.ins else {
         unreachable!("called after well_formed");
     };
+    if is_coinbase_hosted_spell(spell) {
+        return Ok(());
+    }
     let referenced: BTreeSet<&App> = spell.app_public_inputs.keys().collect();
 
     for (i, input_utxo_id) in tx_ins.iter().enumerate() {
@@ -775,6 +832,9 @@ pub fn check_app_version_continuity(
     let Some(tx_ins) = &spell.tx.ins else {
         unreachable!("called after well_formed");
     };
+    if is_coinbase_hosted_spell(spell) {
+        return Ok(());
+    }
 
     let referenced_vks: BTreeSet<&B32> = spell.app_public_inputs.keys().map(|a| &a.vk).collect();
 
@@ -891,9 +951,11 @@ pub fn check_app_version_continuity(
     Ok(())
 }
 
-fn beaming_txs_have_finality_proofs(
-    prev_txs: &Vec<Tx>,
+/// Every beam source transaction carries a finality certificate valid under `pins`.
+pub fn beaming_txs_have_finality_proofs_with_pins(
+    prev_txs: &[Tx],
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
+    pins: &VerificationPins,
 ) -> bool {
     let prev_txs_by_txid: BTreeMap<TxId, Tx> = by_txid(prev_txs);
     let beaming_source_txids: BTreeSet<&TxId> = tx_ins_beamed_source_utxos
@@ -903,7 +965,7 @@ fn beaming_txs_have_finality_proofs(
     beaming_source_txids.iter().all(|&txid| {
         prev_txs_by_txid
             .get(txid)
-            .is_some_and(|tx| tx.proven_final())
+            .is_some_and(|tx| tx.proven_final_with_pins(pins))
     })
 }
 
@@ -972,6 +1034,7 @@ fn spell_input_and_ref_txids(spell: &NormalizedSpell) -> BTreeSet<TxId> {
 pub fn ensure_ethereum_prev_txs_admissible(
     spell: &NormalizedSpell,
     prev_txs: &[Tx],
+    pins: &VerificationPins,
 ) -> anyhow::Result<()> {
     let host = hosting_ethereum_record(spell, prev_txs);
     let created = spell_input_and_ref_txids(spell);
@@ -979,7 +1042,7 @@ pub fn ensure_ethereum_prev_txs_admissible(
         let Tx::Ethereum(record) = tx else {
             continue;
         };
-        if record.proven_final() {
+        if record.proven_final_with_pins(pins) {
             continue;
         }
         let spent_here = created.contains(&record.tx_id());
@@ -1033,39 +1096,82 @@ fn hosting_tx<'a>(spell: &NormalizedSpell, prev_txs: &'a [Tx]) -> Option<&'a Tx>
     prev_txs.iter().find(|tx| tx.tx_id() == first.0)
 }
 
+/// Creation-time Scrolls rule: every listed output pays the Taproot `scriptPubKey` of a key
+/// attested for the hosting chain's Scrolls VK and that output's signing nonce.
 fn host_scrolls(
     spell: &NormalizedSpell,
     prev_txs: &[Tx],
-    scroll_outputs: Option<&SignedScrollOutputs>,
+    attestations: Option<&BTreeMap<u32, PublicKeyAttestation>>,
+    scroll_chain: Option<Chain>,
+    pins: &VerificationPins,
 ) -> anyhow::Result<bool> {
-    // A coinbase input's txid is all zeros, so it is not a previous transaction.
-    // `hosting_tx` would miss it and skip the Scrolls check.
-    if spell
-        .tx
-        .ins
-        .as_ref()
-        .and_then(|ins| ins.first())
-        .is_some_and(is_null_outpoint)
-    {
-        return check_scroll_outputs(spell, scroll_outputs);
+    let Some(scrolls) = spell.tx.scrolls.as_ref().filter(|s| !s.is_empty()) else {
+        return Ok(true);
+    };
+    let chain = match (hosting_tx(spell, prev_txs).map(Chain::from), scroll_chain) {
+        (Some(host), Some(declared)) => {
+            ensure!(
+                host == declared,
+                "Scrolls chain {} differs from the hosting chain {}",
+                declared.as_ref(),
+                host.as_ref()
+            );
+            host
+        }
+        (Some(host), None) => host,
+        (None, Some(declared)) if is_coinbase_hosted_spell(spell) => declared,
+        _ => bail!("cannot determine the chain hosting the Scrolls outputs"),
+    };
+    let scrolls_vk = match chain {
+        Chain::Bitcoin => &pins.scrolls_bitcoin_vk,
+        Chain::Litecoin => &pins.scrolls_litecoin_vk,
+        Chain::Cardano | Chain::Ethereum => return Ok(true),
+    };
+    ensure!(
+        *scrolls_vk != [0; 32],
+        "the {} Scrolls VK is not pinned",
+        chain.as_ref()
+    );
+    let Some(attestations) = attestations else {
+        return Ok(false);
+    };
+    let attested: BTreeSet<u32> = attestations.keys().copied().collect();
+    ensure!(
+        scrolls == &attested,
+        "attested Scrolls outputs ({:?}) do not match `tx.scrolls` ({:?})",
+        attested,
+        scrolls
+    );
+    let coins = (spell.tx.coins.as_ref())
+        .ok_or_else(|| anyhow!("spell with Scrolls outputs must have `tx.coins` set"))?;
+    let first_input = (spell.tx.ins.as_ref().and_then(|ins| ins.first()))
+        .ok_or_else(|| anyhow!("spell with Scrolls outputs must have a first input"))?;
+    for (&vout, attestation) in attestations {
+        ensure!(
+            attestation.verify(
+                &pins.attestation_key,
+                scrolls_vk,
+                &scrolls_signing_nonce(first_input, vout),
+                &pins.teevm_canister_id
+            ),
+            "scroll output #{vout}: invalid Scrolls key attestation"
+        );
+        let key = (attestation.key(SignatureScheme::Schnorr_Secp256k1))
+            .ok_or_else(|| anyhow!("scroll output #{vout}: no Schnorr_Secp256k1 key attested"))?;
+        let pubkey = XOnlyPublicKey::from_slice(key)
+            .with_context(|| format!("scroll output #{vout}: invalid x-only key"))?;
+        let coin = coins.get(vout as usize).ok_or_else(|| {
+            anyhow!(
+                "scroll output #{vout} is beyond the {} coin outputs",
+                coins.len()
+            )
+        })?;
+        ensure!(
+            coin.dest == scrolls_p2tr_script_pubkey(&pubkey).as_bytes(),
+            "scroll output #{vout} does not pay the attested Scrolls Taproot output"
+        );
     }
-    match hosting_tx(spell, prev_txs) {
-        Some(host) => match scrolls_addrs_pubkey(host) {
-            Some(pubkey) => check_scroll_outputs_with_pubkey(spell, scroll_outputs, pubkey),
-            None => Ok(true),
-        },
-        None => Ok(true),
-    }
-}
-
-/// Bitcoin and Litecoin each check scroll outputs under that chain's canister
-/// key. Other hosts have no scroll signer.
-fn scrolls_addrs_pubkey(host: &Tx) -> Option<&'static [u8; 32]> {
-    match host {
-        Tx::Bitcoin(_) => Some(&SCROLLS_ADDRS_PUBKEY),
-        Tx::Litecoin(_) => Some(&SCROLLS_LITECOIN_ADDRS_PUBKEY),
-        Tx::Cardano(_) | Tx::Ethereum(_) => None,
-    }
+    Ok(true)
 }
 
 /// Every output that carries a charm whose app has tag [`SCROLL`] MUST have its index
@@ -1107,111 +1213,6 @@ fn check_scroll_outputs_are_listed(spell: &NormalizedSpell) -> anyhow::Result<()
     Ok(())
 }
 
-fn check_scroll_outputs(
-    spell: &NormalizedSpell,
-    scroll_outputs: Option<&SignedScrollOutputs>,
-) -> anyhow::Result<bool> {
-    check_scroll_outputs_with_pubkey(spell, scroll_outputs, &SCROLLS_ADDRS_PUBKEY)
-}
-
-fn declares_scroll_outputs(spell: &NormalizedSpell) -> bool {
-    spell
-        .tx
-        .scrolls
-        .as_ref()
-        .is_some_and(|scrolls| !scrolls.is_empty())
-}
-
-/// Scrolls outputs are forbidden when the spell's first input is the null
-/// outpoint. Callers must pass the input list copied from the hosting
-/// transaction (`spell_ins`), which is the list the proof commits.
-pub fn ensure_no_coinbase_scroll_outputs(spell: &NormalizedSpell) -> anyhow::Result<()> {
-    if !declares_scroll_outputs(spell) {
-        return Ok(());
-    }
-    let Some(tx_in_0) = spell.tx.ins.as_ref().and_then(|ins| ins.first()) else {
-        return Ok(());
-    };
-    ensure!(
-        !is_null_outpoint(tx_in_0),
-        "coinbase transactions cannot create Scrolls outputs"
-    );
-    Ok(())
-}
-
-fn check_scroll_outputs_with_pubkey(
-    spell: &NormalizedSpell,
-    scroll_outputs: Option<&SignedScrollOutputs>,
-    pubkey: &[u8; 32],
-) -> anyhow::Result<bool> {
-    ensure_no_coinbase_scroll_outputs(spell)?;
-    let Some(scrolls) = spell.tx.scrolls.as_ref().filter(|s| !s.is_empty()) else {
-        return Ok(true);
-    };
-    let Some(scroll_outputs) = scroll_outputs else {
-        return Ok(false);
-    };
-    let signed_keys: BTreeSet<u32> = scroll_outputs.script_pubkeys.keys().copied().collect();
-    ensure!(
-        scrolls == &signed_keys,
-        "signed Scrolls scriptPubKey map keys ({:?}) do not match `tx.scrolls` ({:?})",
-        signed_keys,
-        scrolls
-    );
-    let coins = spell
-        .tx
-        .coins
-        .as_ref()
-        .ok_or_else(|| anyhow!("spell with Scrolls outputs must have `tx.coins` set"))?;
-    for (&i, signed_spk_hex) in &scroll_outputs.script_pubkeys {
-        let coin = coins.get(i as usize).ok_or_else(|| {
-            anyhow!(
-                "tx.scrolls references output #{} but tx.coins only has {} entries",
-                i,
-                coins.len()
-            )
-        })?;
-        let dest_hex = hex::encode(&coin.dest);
-        ensure!(
-            signed_spk_hex.eq_ignore_ascii_case(&dest_hex),
-            "scroll output #{}: signed scriptPubKey ({}) does not match `tx.coins[{}].dest` ({})",
-            i,
-            signed_spk_hex,
-            i,
-            dest_hex
-        );
-    }
-    let tx_in_0 = spell
-        .tx
-        .ins
-        .as_ref()
-        .and_then(|ins| ins.first())
-        .ok_or_else(|| anyhow!("spell with Scrolls outputs must have a first input"))?;
-    verify_scroll_outputs_signature(tx_in_0, scroll_outputs, pubkey)?;
-    Ok(true)
-}
-
-fn verify_scroll_outputs_signature(
-    tx_in_0: &UtxoId,
-    s: &SignedScrollOutputs,
-    pubkey: &[u8; 32],
-) -> anyhow::Result<()> {
-    let message_bytes = signed_scroll_script_pubkeys_preimage(tx_in_0, &s.script_pubkeys)
-        .context("serializing Scrolls scriptPubKeys for signature check")?;
-    let digest: [u8; 32] = Sha256::digest(&message_bytes).into();
-    let msg = Message::from_digest(digest);
-
-    let sig_bytes = hex::decode(&s.signature).context("decoding Scrolls signature hex")?;
-    let sig =
-        Signature::from_slice(&sig_bytes).context("parsing Scrolls BIP-340 Schnorr signature")?;
-    let pk = XOnlyPublicKey::from_slice(pubkey)
-        .context("parsing Scrolls Schnorr public key as x-only secp256k1 key")?;
-
-    Secp256k1::verification_only()
-        .verify_schnorr(&sig, &msg, &pk)
-        .context("verifying Scrolls scriptPubKey-map Schnorr signature")
-}
-
 pub fn ensure_no_zero_amounts(norm_spell: &NormalizedSpell) -> anyhow::Result<()> {
     let apps = apps(norm_spell);
     for out in &norm_spell.tx.outs {
@@ -1240,20 +1241,30 @@ pub fn beamed_out_to_hash(spell: &NormalizedSpell, i: u32) -> Option<&B32> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::bitcoin_tx::{BitcoinTx, LitecoinTx};
-    use crate::tx::EnchantedTx;
+    use crate::bitcoin_tx::LitecoinTx;
+    use crate::scrolls::coinbase_utxo_id;
+    use crate::tx::{
+        EnchantedTx,
+        test_falcon::{self, attest},
+    };
     use crate::{BeamSource, NormalizedSpell};
-    use bitcoin::secp256k1::{Keypair, SecretKey};
-    use bitcoin::{
-        Amount, OutPoint, ScriptBuf, Sequence, Transaction as BitcoinTransaction, TxIn, TxOut,
-        Witness, absolute::LockTime, transaction::Version,
-    };
-    use charms_data::{
-        App, Data, NativeOutput, TxId, UtxoId, VersionedApp, signed_scroll_script_pubkeys_preimage,
-        util,
-    };
+    use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+    use charms_data::{App, Data, NativeOutput, TxId, UtxoId, VersionedApp, util};
     use std::str::FromStr;
     use test_strategy::proptest;
+
+    fn prover_input(spell: NormalizedSpell, prev_txs: Vec<Tx>) -> SpellProverInput {
+        SpellProverInput {
+            self_spell_vk: [0; 32],
+            prev_txs,
+            spell,
+            tx_ins_beamed_source_utxos: BTreeMap::new(),
+            app_input: None,
+            v16_pubkey_attestation: None,
+            scroll_attestations: None,
+            scroll_chain: None,
+        }
+    }
 
     #[test]
     fn dummy() {}
@@ -1286,19 +1297,10 @@ app_public_inputs: {}
             },
         )
         .unwrap();
-        plan.record
-            .extract_and_verify_spell(&[0; 32], false)
-            .unwrap();
+        plan.record.extract_and_verify_spell(&[0; 32]).unwrap();
         let tx_id = plan.record.tx_id();
-        let err = is_correct(
-            &carried,
-            &vec![crate::tx::Tx::Ethereum(plan.record)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap_err();
+        let input = prover_input(carried, vec![crate::tx::Tx::Ethereum(plan.record)]);
+        let err = is_correct_with_pins(&input, &VerificationPins::default()).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
@@ -1955,242 +1957,253 @@ app_public_inputs: {}
 
     /// Build a minimal Bitcoin-shaped spell with `scrolls = {1}`, coin at index 1
     /// carrying `dest_hex` as a hex-decoded scriptPubKey.
-    fn spell_with_scroll_output_at(dest_hex: &str) -> NormalizedSpell {
+    const SCROLLS_BITCOIN_VK: [u8; 32] = [0x5b; 32];
+    const SCROLLS_LITECOIN_VK: [u8; 32] = [0x5c; 32];
+
+    fn attesting_pins() -> VerificationPins {
+        VerificationPins {
+            scrolls_bitcoin_vk: SCROLLS_BITCOIN_VK,
+            scrolls_litecoin_vk: SCROLLS_LITECOIN_VK,
+            ..test_falcon::attesting_pins()
+        }
+    }
+
+    fn scrolls_key(seed: u8) -> XOnlyPublicKey {
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        keypair.x_only_public_key().0
+    }
+
+    fn attest_scrolls_key(
+        scrolls_vk: &[u8; 32],
+        first_input: &UtxoId,
+        vout: u32,
+        key: &XOnlyPublicKey,
+    ) -> PublicKeyAttestation {
+        attest(
+            scrolls_vk,
+            &scrolls_signing_nonce(first_input, vout),
+            &VerificationPins::default().teevm_canister_id,
+            BTreeMap::from([(SignatureScheme::Schnorr_Secp256k1, key.serialize().to_vec())]),
+        )
+    }
+
+    /// Output 1 is a Scrolls output paying `dest`.
+    fn scroll_spell(first_input: UtxoId, dest: Vec<u8>) -> NormalizedSpell {
         let mut spell = NormalizedSpell::default();
-        let mut scrolls = BTreeSet::new();
-        scrolls.insert(1u32);
-        spell.tx.scrolls = Some(scrolls);
+        spell.tx.ins = Some(vec![first_input]);
+        spell.tx.outs = vec![NormalizedCharms::new(), NormalizedCharms::new()];
+        spell.tx.scrolls = Some(BTreeSet::from([1]));
         spell.tx.coins = Some(vec![
             NativeOutput {
-                amount: 0,
-                dest: vec![],
+                amount: 1_000,
+                dest: vec![0x51],
                 content: None,
             },
             NativeOutput {
-                amount: 0,
-                dest: hex::decode(dest_hex).unwrap(),
+                amount: 1_000,
+                dest,
                 content: None,
             },
         ]);
         spell
     }
 
-    fn signed_scrolls_for(index: u32, spk_hex: &str) -> SignedScrollOutputs {
-        let mut script_pubkeys = BTreeMap::new();
-        script_pubkeys.insert(index, spk_hex.to_string());
-        SignedScrollOutputs {
-            script_pubkeys,
-            // Signature isn't validated here — these tests cover the structural
-            // checks that run *before* `verify_scroll_outputs_signature`.
-            signature: "00".repeat(64),
-        }
-    }
-
-    /// Sample P2WPKH scriptPubKey: `OP_0 <20-byte hash>` (24 hex chars after the
-    /// `0014` prefix). Any 20-byte payload works for these structural checks.
-    const SAMPLE_P2WPKH_SPK: &str = "0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const OTHER_P2WPKH_SPK: &str = "0014bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    #[test]
-    fn check_scroll_outputs_returns_true_when_no_scrolls() {
-        // Empty / absent `tx.scrolls` means there's nothing to check; the function
-        // returns `Ok(true)` even without a signed map.
-        let mut spell = NormalizedSpell::default();
-        spell.tx.coins = Some(vec![]);
-        assert!(check_scroll_outputs(&spell, None).unwrap());
-        spell.tx.scrolls = Some(BTreeSet::new());
-        assert!(check_scroll_outputs(&spell, None).unwrap());
+    fn p2tr(key: &XOnlyPublicKey) -> Vec<u8> {
+        scrolls_p2tr_script_pubkey(key).to_bytes()
     }
 
     #[test]
-    fn check_scroll_outputs_returns_false_when_signed_map_absent() {
-        // Client preflight: spell declares Scrolls outputs but the prover server
-        // hasn't filled in the signed `scriptPubKey` map yet. Function returns
-        // `Ok(false)` rather than bailing -- host-side callers tolerate.
-        let spell = spell_with_scroll_output_at(SAMPLE_P2WPKH_SPK);
-        assert!(!check_scroll_outputs(&spell, None).unwrap());
-    }
-
-    #[test]
-    fn check_scroll_outputs_rejects_signed_keys_mismatch() {
-        let spell = spell_with_scroll_output_at(SAMPLE_P2WPKH_SPK);
-        // Signed map declares output #2, but the spell's `tx.scrolls` is {1}.
-        let signed = signed_scrolls_for(2, SAMPLE_P2WPKH_SPK);
-        let err = check_scroll_outputs(&spell, Some(&signed))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("do not match `tx.scrolls`"), "got: {err}");
-    }
-
-    #[test]
-    fn check_scroll_outputs_rejects_spk_mismatch_with_dest() {
-        // Signed scriptPubKey is `OTHER_P2WPKH_SPK`, but the spell's
-        // `coins[1].dest` was filled with `SAMPLE_P2WPKH_SPK`.
-        let spell = spell_with_scroll_output_at(SAMPLE_P2WPKH_SPK);
-        let signed = signed_scrolls_for(1, OTHER_P2WPKH_SPK);
-        let err = check_scroll_outputs(&spell, Some(&signed))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("does not match `tx.coins[1].dest`"),
-            "got: {err}"
-        );
-    }
-
-    fn spell_with_scroll_output_and_input(dest_hex: &str, tx_in_0: UtxoId) -> NormalizedSpell {
-        let mut spell = spell_with_scroll_output_at(dest_hex);
-        spell.tx.ins = Some(vec![tx_in_0]);
-        spell
-    }
-
-    fn scroll_signing_key() -> (Secp256k1<bitcoin::secp256k1::All>, Keypair) {
-        let secp = Secp256k1::new();
-        let secret = SecretKey::from_slice(&[0x42; 32]).unwrap();
-        let keypair = Keypair::from_secret_key(&secp, &secret);
-        (secp, keypair)
-    }
-
-    fn xonly_pubkey(keypair: &Keypair) -> [u8; 32] {
-        keypair.x_only_public_key().0.serialize()
-    }
-
-    fn sign_scroll_preimage(preimage: &[u8], spk_hex: &str) -> (SignedScrollOutputs, [u8; 32]) {
-        let (secp, keypair) = scroll_signing_key();
-        let digest: [u8; 32] = Sha256::digest(preimage).into();
-        let sig =
-            secp.sign_schnorr_with_aux_rand(&Message::from_digest(digest), &keypair, &[0u8; 32]);
-        let mut script_pubkeys = BTreeMap::new();
-        script_pubkeys.insert(1u32, spk_hex.to_string());
-        (
-            SignedScrollOutputs {
-                script_pubkeys,
-                signature: hex::encode(sig.as_ref()),
-            },
-            xonly_pubkey(&keypair),
-        )
-    }
-
-    fn sign_bound_scroll_map(tx_in_0: &UtxoId, spk_hex: &str) -> (SignedScrollOutputs, [u8; 32]) {
-        let mut script_pubkeys = BTreeMap::new();
-        script_pubkeys.insert(1u32, spk_hex.to_string());
-        let preimage = signed_scroll_script_pubkeys_preimage(tx_in_0, &script_pubkeys).unwrap();
-        sign_scroll_preimage(&preimage, spk_hex)
-    }
-
-    #[test]
-    fn check_scroll_outputs_accepts_map_bound_to_the_spells_first_input() {
-        let tx_in_0 = UtxoId(TxId([0xab; 32]), 3);
-        let spell = spell_with_scroll_output_and_input(SAMPLE_P2WPKH_SPK, tx_in_0.clone());
-        let (signed, pubkey) = sign_bound_scroll_map(&tx_in_0, SAMPLE_P2WPKH_SPK);
-        assert!(check_scroll_outputs_with_pubkey(&spell, Some(&signed), &pubkey).unwrap());
-    }
-
-    #[test]
-    fn check_scroll_outputs_rejects_a_reused_or_foreign_signed_map() {
-        let spell_input = UtxoId(TxId([0xab; 32]), 3);
-        let spell = spell_with_scroll_output_and_input(SAMPLE_P2WPKH_SPK, spell_input);
-        let mut bare_map = BTreeMap::new();
-        bare_map.insert(1u32, SAMPLE_P2WPKH_SPK.to_string());
-        let bare = util::write(&bare_map).unwrap();
-        let (unbound, pubkey) = sign_scroll_preimage(&bare, SAMPLE_P2WPKH_SPK);
-        let err = check_scroll_outputs_with_pubkey(&spell, Some(&unbound), &pubkey)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("Schnorr"),
-            "unbound map should fail signature verification, got: {err}"
-        );
-
-        let other = UtxoId(TxId([0xcd; 32]), 1);
-        let (foreign, pubkey) = sign_bound_scroll_map(&other, SAMPLE_P2WPKH_SPK);
-        let err = check_scroll_outputs_with_pubkey(&spell, Some(&foreign), &pubkey)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("Schnorr"),
-            "map signed for a different first input should fail, got: {err}"
-        );
-    }
-
-    fn hosting_coinbase() -> BitcoinTx {
-        let tx = BitcoinTransaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::default(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
+    fn scroll_outputs_must_pay_the_key_attested_for_their_nonce() {
+        let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let first_input = UtxoId(host.tx_id(), 0);
+        let key = scrolls_key(0x42);
+        let spell = scroll_spell(first_input.clone(), p2tr(&key));
+        let prev_txs = [host];
+        let pins = attesting_pins();
+        let check = |attestations: Option<BTreeMap<u32, PublicKeyAttestation>>| {
+            host_scrolls(&spell, &prev_txs, attestations.as_ref(), None, &pins)
         };
-        assert!(tx.is_coinbase());
-        BitcoinTx::Simple(tx)
-    }
 
-    #[test]
-    fn coinbase_spell_with_scroll_outputs_is_rejected() {
-        let hosting = hosting_coinbase();
-        let filled = hosting.spell_ins();
-        assert!(is_null_outpoint(&filled[0]));
+        assert!(!check(None).unwrap());
+        let good = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 1, &key);
+        assert!(check(Some(BTreeMap::from([(1, good.clone())]))).unwrap());
 
-        let client_input = UtxoId(TxId([0xab; 32]), 3);
-        let mut spell = spell_with_scroll_output_and_input(SAMPLE_P2WPKH_SPK, client_input.clone());
-        spell.tx.outs = vec![NormalizedCharms::new(), NormalizedCharms::new()];
-        let (client_signed, pubkey) = sign_bound_scroll_map(&client_input, SAMPLE_P2WPKH_SPK);
-        assert!(check_scroll_outputs_with_pubkey(&spell, Some(&client_signed), &pubkey).unwrap());
+        let wrong_vout = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 0, &key);
+        let other_input = UtxoId(TxId([0xcd; 32]), 0);
+        let wrong_input = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &other_input, 1, &key);
+        let litecoin_vk = attest_scrolls_key(&SCROLLS_LITECOIN_VK, &first_input, 1, &key);
+        for forged in [wrong_vout, wrong_input, litecoin_vk] {
+            let err = check(Some(BTreeMap::from([(1, forged)]))).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid Scrolls key attestation"),
+                "{err}"
+            );
+        }
 
-        spell.tx.ins = Some(filled);
-        let tx_in_0 = spell.tx.ins.as_ref().unwrap().first().unwrap().clone();
-        let (signed, pubkey) = sign_bound_scroll_map(&tx_in_0, SAMPLE_P2WPKH_SPK);
-        let err = check_scroll_outputs_with_pubkey(&spell, Some(&signed), &pubkey)
-            .unwrap_err()
-            .to_string();
+        let other_key = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 1, &scrolls_key(7));
+        let err = check(Some(BTreeMap::from([(1, other_key)]))).unwrap_err();
+        assert!(err.to_string().contains("does not pay"), "{err}");
+
+        let extra = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 0, &key);
+        let err = check(Some(BTreeMap::from([(0, extra), (1, good.clone())]))).unwrap_err();
         assert!(
-            err.contains("coinbase transactions cannot create Scrolls outputs"),
+            err.to_string().contains("do not match `tx.scrolls`"),
             "{err}"
         );
 
-        let err = is_correct(
-            &spell,
-            &vec![],
-            None,
-            &MOCK_SPELL_VK,
-            &BTreeMap::new(),
-            Some(&signed),
-        )
-        .unwrap_err()
-        .to_string();
+        let unpinned = VerificationPins {
+            scrolls_bitcoin_vk: [0; 32],
+            ..pins.clone()
+        };
+        let attested = BTreeMap::from([(1, good)]);
+        let err = host_scrolls(&spell, &prev_txs, Some(&attested), None, &unpinned).unwrap_err();
+        assert!(err.to_string().contains("not pinned"), "{err}");
+    }
+
+    #[test]
+    fn litecoin_scroll_outputs_use_the_litecoin_scrolls_vk() {
+        let host = Tx::from(LitecoinTx::from_hex(SAMPLE_BTC_TX_HEX).unwrap());
+        let first_input = UtxoId(host.tx_id(), 0);
+        let key = scrolls_key(0x42);
+        let spell = scroll_spell(first_input.clone(), p2tr(&key));
+        let prev_txs = [host];
+        let pins = attesting_pins();
+
+        let litecoin = attest_scrolls_key(&SCROLLS_LITECOIN_VK, &first_input, 1, &key);
+        let attested = BTreeMap::from([(1, litecoin)]);
+        assert!(host_scrolls(&spell, &prev_txs, Some(&attested), None, &pins).unwrap());
+
+        let bitcoin = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 1, &key);
+        let attested = BTreeMap::from([(1, bitcoin)]);
+        assert!(host_scrolls(&spell, &prev_txs, Some(&attested), None, &pins).is_err());
+
+        let err = host_scrolls(&spell, &prev_txs, None, Some(Chain::Bitcoin), &pins).unwrap_err();
         assert!(
-            err.contains("coinbase transactions cannot create Scrolls outputs"),
+            err.to_string().contains("differs from the hosting chain"),
             "{err}"
         );
     }
 
     #[test]
-    fn coinbase_spell_without_scroll_outputs_still_passes_the_scroll_check() {
-        let hosting = hosting_coinbase();
+    fn coinbase_hosted_scroll_outputs_use_the_declared_chain() {
+        let first_input = coinbase_utxo_id(840_000);
+        let key = scrolls_key(0x42);
+        let spell = scroll_spell(first_input.clone(), p2tr(&key));
+        let pins = attesting_pins();
+        let attested = BTreeMap::from([(
+            1,
+            attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 1, &key),
+        )]);
+
+        let err = host_scrolls(&spell, &[], Some(&attested), None, &pins).unwrap_err();
+        assert!(err.to_string().contains("cannot determine"), "{err}");
+        assert!(host_scrolls(&spell, &[], Some(&attested), Some(Chain::Bitcoin), &pins).unwrap());
+        assert!(host_scrolls(&spell, &[], Some(&attested), Some(Chain::Litecoin), &pins).is_err());
+
+        let mut input = prover_input(spell, vec![]);
+        input.scroll_chain = Some(Chain::Bitcoin);
+        assert!(!is_correct_with_pins(&input, &pins).unwrap());
+        input.scroll_attestations = Some(attested);
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
+    }
+
+    #[test]
+    fn coinbase_hosted_spell_needs_no_prev_tx_for_its_only_input() {
         let mut spell = NormalizedSpell::default();
-        spell.tx.ins = Some(hosting.spell_ins());
+        spell.tx.ins = Some(vec![coinbase_utxo_id(840_000)]);
         spell.tx.outs = vec![NormalizedCharms::new()];
-        assert!(check_scroll_outputs(&spell, None).unwrap());
+        let pins = VerificationPins::default();
+        assert!(is_correct_with_pins(&prover_input(spell.clone(), vec![]), &pins).unwrap());
 
-        let err = is_correct(
-            &spell,
-            &vec![],
-            None,
-            &MOCK_SPELL_VK,
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap_err()
-        .to_string();
+        let charms_tx = to_tx(&spell, &BTreeMap::new(), &BTreeMap::new(), &[]);
+        assert!(charms_tx.ins[0].1.is_empty());
+        assert_eq!(charms_tx.coin_ins.unwrap()[0].amount, 0);
+
+        let mut not_coinbase = spell;
+        not_coinbase.tx.ins = Some(vec![UtxoId(coinbase_utxo_id(840_000).0, 0)]);
+        assert!(is_correct_with_pins(&prover_input(not_coinbase, vec![]), &pins).is_err());
+    }
+
+    #[test]
+    fn duplicate_prev_txs_are_rejected() {
+        let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(host.tx_id(), 0)]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        let input = prover_input(spell, vec![host.clone(), host]);
+        let err = is_correct_with_pins(&input, &VerificationPins::default()).unwrap_err();
         assert!(
-            !err.contains("coinbase"),
-            "a coinbase spell with no Scrolls outputs must not be banned, got: {err}"
+            err.to_string().contains("duplicate previous transaction"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn v16_falcon_key_comes_only_from_a_valid_attestation() {
+        let spell_vk = [0x16; 32];
+        let falcon_key = test_falcon::keypair().1.clone();
+        let canister = VerificationPins::default().teevm_canister_id;
+        let keys = BTreeMap::from([(SignatureScheme::Fn_Dsa_1024_V0_4_0, falcon_key.clone())]);
+        let pins = VerificationPins {
+            v16_falcon_pubkey: None,
+            ..attesting_pins()
+        };
+
+        assert_eq!(
+            attested_pins(&pins, &spell_vk, None)
+                .unwrap()
+                .v16_falcon_pubkey,
+            None
+        );
+        let pinned_but_unattested = VerificationPins {
+            v16_falcon_pubkey: Some(falcon_key.clone()),
+            ..pins.clone()
+        };
+        assert_eq!(
+            (attested_pins(&pinned_but_unattested, &spell_vk, None).unwrap()).v16_falcon_pubkey,
+            None
+        );
+
+        let good = attest(&spell_vk, &[0; 32], &canister, keys.clone());
+        assert_eq!(
+            (attested_pins(&pins, &spell_vk, Some(&good)).unwrap()).v16_falcon_pubkey,
+            Some(falcon_key.clone())
+        );
+        assert!(attested_pins(&pinned_but_unattested, &spell_vk, Some(&good)).is_ok());
+
+        let wrong_vk = attest(&[0x15; 32], &[0; 32], &canister, keys.clone());
+        let wrong_nonce = attest(&spell_vk, &[1; 32], &canister, keys.clone());
+        let wrong_canister = attest(&spell_vk, &[0; 32], &[0, 1, 2], keys.clone());
+        for forged in [wrong_vk, wrong_nonce, wrong_canister] {
+            let err = attested_pins(&pins, &spell_vk, Some(&forged)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("invalid V16_FALCON_PUBKEY attestation"),
+                "{err}"
+            );
+        }
+
+        let ed25519_only = attest(
+            &spell_vk,
+            &[0; 32],
+            &canister,
+            BTreeMap::from([(SignatureScheme::Ed25519, vec![0x11; 32])]),
+        );
+        let err = attested_pins(&pins, &spell_vk, Some(&ed25519_only)).unwrap_err();
+        assert!(
+            err.to_string().contains("no Fn_Dsa_1024_V0_4_0 key"),
+            "{err}"
+        );
+
+        let other_pinned = VerificationPins {
+            v16_falcon_pubkey: Some(vec![0; falcon_key.len()]),
+            ..pins
+        };
+        let err = attested_pins(&other_pinned, &spell_vk, Some(&good)).unwrap_err();
+        assert!(
+            err.to_string().contains("differs from the pinned key"),
+            "{err}"
         );
     }
 
@@ -2226,122 +2239,6 @@ app_public_inputs: {}
     /// so the test doesn't drag in a separate fixture.
     const SAMPLE_BTC_TX_HEX: &str = "0200000000010115ccf0534b7969e5ac0f4699e51bf7805168244057059caa333397fcf8a9acdd0000000000fdffffff027a6faf85150000001600147b458433d0c04323426ef88365bd4cfef141ac7520a107000000000022512087a397fc19d816b6f938dad182a54c778d2d5db8b31f4528a758b989d42f0b78024730440220072d64b2e3bbcd27bd79cb8859c83ca524dad60dc6310569c2a04c997d116381022071d4df703d037a9fe16ccb1a2b8061f10cda86ccbb330a49c5dcc95197436c960121030db9616d96a7b7a8656191b340f77e905ee2885a09a7a1e80b9c8b64ec746fb300000000";
     const SAMPLE_CARDANO_TX_HEX: &str = "84a400d901028182582011a2338987035057f6c36286cf5aadc02573059b2cde9790017eb4e148f0c67a0001828258390174f84e13070bb755eaa01cb717da8c7450daf379948e979f6de99d26ba89ff199fde572546b9a044eb129ad2edb184bd79cde63ab4b47aec1a01312d008258390184f1c3b1fff5241088acc4ce0aec81f45a71a70e35c94e30a70b7cdfeb0785cdec744029db6b4f344b1123497c9cabfeeb94af20fcfddfe01a33e578fd021a000299e90758201e8eb8575d879922d701c12daa7366cb71b6518a9500e083a966a8e66b56ed23a10081825820ea444825bbd5cc97b6c795437849fe55694b52e2f51485ac76ca2d9f991e83305840d59db4fa0b4bb233504f5e6826261a2e18b2e22cb3df4f631ab77d94d62e8df3200536271f3f3a625bc86919714972964f070f909f145b342f2889f58ccc210ff5a11902a2a1636d736765546f6b656f";
-
-    fn litecoin_scroll_spell(tx_in_0: UtxoId) -> NormalizedSpell {
-        let mut spell = spell_with_scroll_output_at(SAMPLE_P2WPKH_SPK);
-        spell.tx.ins = Some(vec![tx_in_0]);
-        spell.tx.outs = vec![NormalizedCharms::new(), NormalizedCharms::new()];
-        spell
-    }
-
-    fn sign_scroll_at(
-        index: u32,
-        tx_in_0: &UtxoId,
-        spk_hex: &str,
-        secret: [u8; 32],
-    ) -> (SignedScrollOutputs, [u8; 32]) {
-        let secp = Secp256k1::new();
-        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret).unwrap());
-        let mut script_pubkeys = BTreeMap::new();
-        script_pubkeys.insert(index, spk_hex.to_string());
-        let preimage = signed_scroll_script_pubkeys_preimage(tx_in_0, &script_pubkeys).unwrap();
-        let digest: [u8; 32] = Sha256::digest(&preimage).into();
-        let sig =
-            secp.sign_schnorr_with_aux_rand(&Message::from_digest(digest), &keypair, &[0u8; 32]);
-        (
-            SignedScrollOutputs {
-                script_pubkeys,
-                signature: hex::encode(sig.as_ref()),
-            },
-            xonly_pubkey(&keypair),
-        )
-    }
-
-    #[test]
-    fn litecoin_spell_accepts_a_scroll_output_signed_by_the_litecoin_key() {
-        let litecoin = Tx::from(LitecoinTx::from_hex(SAMPLE_BTC_TX_HEX).unwrap());
-        let tx_in_0 = UtxoId(litecoin.tx_id(), 0);
-        let spell = litecoin_scroll_spell(tx_in_0.clone());
-        // A Litecoin host selects the ya3wx key and no other chain's key.
-        assert_eq!(
-            scrolls_addrs_pubkey(&litecoin),
-            Some(&SCROLLS_LITECOIN_ADDRS_PUBKEY)
-        );
-        assert_ne!(SCROLLS_LITECOIN_ADDRS_PUBKEY, SCROLLS_ADDRS_PUBKEY);
-
-        // `host_scrolls` passes the selected key to `check_scroll_outputs_with_pubkey`.
-        // A signature under that key is accepted. ya3wx's threshold secret is not
-        // in this tree, so the fixture signs with a stand-in and runs the same
-        // check the host runs after it has selected the chain key.
-        let (signed, pubkey) = sign_scroll_at(1, &tx_in_0, SAMPLE_P2WPKH_SPK, [0x42; 32]);
-        assert!(check_scroll_outputs_with_pubkey(&spell, Some(&signed), &pubkey).unwrap());
-        assert_ne!(pubkey, SCROLLS_LITECOIN_ADDRS_PUBKEY);
-    }
-
-    #[test]
-    fn litecoin_spell_rejects_a_scroll_output_not_signed_by_the_litecoin_key() {
-        let litecoin = Tx::from(LitecoinTx::from_hex(SAMPLE_BTC_TX_HEX).unwrap());
-        let bitcoin = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
-        let txid = litecoin.tx_id();
-        assert_eq!(txid, bitcoin.tx_id());
-        let tx_in_0 = UtxoId(txid, 0);
-        let spell = litecoin_scroll_spell(tx_in_0.clone());
-
-        let missing = is_correct(
-            &spell,
-            &vec![litecoin.clone()],
-            None,
-            &MOCK_SPELL_VK,
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap();
-        assert!(!missing);
-
-        let (signed, pubkey) = sign_scroll_at(1, &tx_in_0, SAMPLE_P2WPKH_SPK, [0x42; 32]);
-        assert_ne!(pubkey, SCROLLS_LITECOIN_ADDRS_PUBKEY);
-        assert_ne!(SCROLLS_LITECOIN_ADDRS_PUBKEY, SCROLLS_ADDRS_PUBKEY);
-        let err = is_correct(
-            &spell,
-            &vec![litecoin],
-            None,
-            &MOCK_SPELL_VK,
-            &BTreeMap::new(),
-            Some(&signed),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("Schnorr"),
-            "a signature from another key must fail under the Litecoin canister key, got: {err}"
-        );
-        let err =
-            check_scroll_outputs_with_pubkey(&spell, Some(&signed), &SCROLLS_LITECOIN_ADDRS_PUBKEY)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("Schnorr"), "{err}");
-
-        let (other_key, _) = sign_scroll_at(1, &tx_in_0, SAMPLE_P2WPKH_SPK, [0x24; 32]);
-        let err = check_scroll_outputs_with_pubkey(&spell, Some(&other_key), &pubkey)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("Schnorr"), "{err}");
-
-        let bitcoin_missing = is_correct(
-            &spell,
-            &vec![bitcoin],
-            None,
-            &MOCK_SPELL_VK,
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap();
-        assert!(!bitcoin_missing);
-        assert_eq!(
-            scrolls_addrs_pubkey(&Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap()),
-            Some(&SCROLLS_ADDRS_PUBKEY)
-        );
-    }
 
     #[test]
     fn hosting_chain_follows_first_input_not_any_prev_tx() {

@@ -1,4 +1,9 @@
-use crate::{NormalizedSpell, Proof, V7, V10, tx, tx::EnchantedTx};
+use crate::{
+    NormalizedSpell, Proof, V7, V10, V16,
+    finality::{bitcoin_finality_message, verify_ed25519_finality},
+    scrolls::{coinbase_utxo_id, extract_coinbase_height},
+    tx::{self, EnchantedTx, VerificationPins},
+};
 use anyhow::{anyhow, bail, ensure};
 use bitcoin::{
     CompactTarget, MerkleBlock, Target, Transaction, TxIn, TxOut, Txid,
@@ -9,26 +14,25 @@ use bitcoin::{
     script::{Instruction, PushBytes},
 };
 use charms_data::{NativeOutput, TxId, UtxoId, util};
-use hex_literal::hex;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{hex::Hex, serde_as};
 
 serde_with::serde_conv!(
-    TransactionHex,
+    pub(crate) TransactionHex,
     Transaction,
     |tx: &Transaction| serialize_hex(tx),
     |s: String| deserialize_hex(&s)
 );
 
 serde_with::serde_conv!(
-    MerkleBlockHex,
+    pub(crate) MerkleBlockHex,
     MerkleBlock,
     |tx: &MerkleBlock| serialize_hex(tx),
     |s: String| deserialize_hex(&s)
 );
 
 serde_with::serde_conv!(
-    HeaderHex,
+    pub(crate) HeaderHex,
     Header,
     |tx: &Header| serialize_hex(tx),
     |s: String| deserialize_hex(&s)
@@ -39,6 +43,8 @@ serde_with::serde_conv!(
 #[serde(untagged)]
 pub enum BitcoinTx {
     Simple(#[serde_as(as = "TransactionHex")] Transaction),
+    /// Proof-of-work finality for the finality canister and legacy metadata. Not accepted by
+    /// [`EnchantedTx::proven_final_with_pins`].
     WithBlockProof {
         #[serde_as(as = "TransactionHex")]
         tx: Transaction,
@@ -48,6 +54,14 @@ pub enum BitcoinTx {
 
         #[serde_as(as = "Vec<HeaderHex>")]
         headers: Vec<Header>,
+    },
+    /// Ed25519 certificate over [`bitcoin_finality_message`] from the Bitcoin finality canister.
+    WithFinalityCert {
+        #[serde_as(as = "TransactionHex")]
+        tx: Transaction,
+        block_height: u64,
+        #[serde_as(as = "Hex")]
+        signature: [u8; 64],
     },
 }
 
@@ -61,6 +75,17 @@ impl BitcoinTx {
         match self {
             BitcoinTx::Simple(tx) => tx,
             BitcoinTx::WithBlockProof { tx, .. } => tx,
+            BitcoinTx::WithFinalityCert { tx, .. } => tx,
+        }
+    }
+
+    /// Check the Merkle inclusion and cumulative proof of work of [`BitcoinTx::WithBlockProof`].
+    pub fn verify_block_work_finality(&self) -> anyhow::Result<()> {
+        match self {
+            BitcoinTx::WithBlockProof { tx, proof, headers } => {
+                verify_finality_proof(tx, proof, headers)
+            }
+            _ => bail!("no block proof"),
         }
     }
 }
@@ -90,46 +115,26 @@ impl LitecoinTx {
 }
 
 impl EnchantedTx for BitcoinTx {
-    fn extract_and_verify_spell(
+    fn extract_and_verify_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        mock: bool,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
         let tx = self.inner();
-
-        // Try OP_RETURN first (protocol v9+)
-        let (spell, proof) = match parse_spell_and_proof_from_op_return(tx) {
-            Ok(result) => result,
-            Err(_) => {
-                // Fall back to Taproot witness parsing (protocol < v9)
-                let Some((spell_tx_in, _tx_ins)) = tx.input.split_last() else {
-                    bail!("transaction does not have inputs")
-                };
-                parse_spell_and_proof_from_witness(spell_tx_in)?
-            }
-        };
-
-        finish_extract(self, spell, proof, spell_vk, mock)
+        let (spell, proof) = parse_spell_and_proof(tx)?;
+        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
     }
 
-    fn virtual_spell(
+    fn virtual_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        next_spell: &NormalizedSpell,
+        _next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
-        match self.extract_and_verify_spell(spell_vk, next_spell.mock) {
-            Ok(mut spell) => {
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok(spell)
-            }
-            Err(_) => {
-                let mut spell = NormalizedSpell::default();
-                spell.tx.ins = Some(self.spell_ins());
-                spell.tx.outs = vec![];
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok(spell)
-            }
-        }
+        Ok(virtual_spell(
+            self.inner(),
+            self.extract_and_verify_spell_with_pins(spell_vk, pins),
+        ))
     }
 
     fn tx_outs_len(&self) -> usize {
@@ -145,59 +150,50 @@ impl EnchantedTx for BitcoinTx {
     }
 
     fn spell_ins(&self) -> Vec<UtxoId> {
-        let tx = self.inner();
-
-        tx.input
-            .iter()
-            .map(|tx_in| {
-                let out_point = tx_in.previous_output;
-                UtxoId(TxId(out_point.txid.to_byte_array()), out_point.vout)
-            })
-            .collect()
+        raw_spell_ins(self.inner())
     }
 
     fn all_coin_outs(&self, _spell: &NormalizedSpell) -> anyhow::Result<Vec<NativeOutput>> {
         Ok(native_coin_outputs(&self.inner().output))
     }
 
-    fn proven_final(&self) -> bool {
+    fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool {
         match self {
-            BitcoinTx::Simple(_) => false,
-            BitcoinTx::WithBlockProof { tx, proof, headers } => {
-                verify_finality_proof(tx, proof, headers).is_ok()
-            }
+            BitcoinTx::WithFinalityCert {
+                tx,
+                block_height,
+                signature,
+            } => verify_ed25519_finality(
+                &pins.finality_vkeys.bitcoin,
+                &bitcoin_finality_message(&tx.compute_txid().to_byte_array(), *block_height),
+                signature,
+            ),
+            BitcoinTx::Simple(_) | BitcoinTx::WithBlockProof { .. } => false,
         }
     }
 }
 
 impl EnchantedTx for LitecoinTx {
-    fn extract_and_verify_spell(
+    fn extract_and_verify_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        mock: bool,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
-        let (spell, proof) = parse_spell_and_proof_from_op_return(self.inner())?;
-        finish_extract(self, spell, proof, spell_vk, mock)
+        let tx = self.inner();
+        let (spell, proof) = parse_spell_and_proof_from_op_return(tx)?;
+        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
     }
 
-    fn virtual_spell(
+    fn virtual_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        next_spell: &NormalizedSpell,
+        _next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
-        match self.extract_and_verify_spell(spell_vk, next_spell.mock) {
-            Ok(mut spell) => {
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok(spell)
-            }
-            Err(_) => {
-                let mut spell = NormalizedSpell::default();
-                spell.tx.ins = Some(self.spell_ins());
-                spell.tx.outs = vec![];
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok(spell)
-            }
-        }
+        Ok(virtual_spell(
+            self.inner(),
+            self.extract_and_verify_spell_with_pins(spell_vk, pins),
+        ))
     }
 
     fn tx_outs_len(&self) -> usize {
@@ -213,47 +209,19 @@ impl EnchantedTx for LitecoinTx {
     }
 
     fn spell_ins(&self) -> Vec<UtxoId> {
-        self.inner()
-            .input
-            .iter()
-            .map(|tx_in| {
-                let out_point = tx_in.previous_output;
-                UtxoId(TxId(out_point.txid.to_byte_array()), out_point.vout)
-            })
-            .collect()
+        raw_spell_ins(self.inner())
     }
 
     fn all_coin_outs(&self, _spell: &NormalizedSpell) -> anyhow::Result<Vec<NativeOutput>> {
         Ok(native_coin_outputs(&self.inner().output))
     }
 
-    fn proven_final(&self) -> bool {
+    fn proven_final_with_pins(&self, _pins: &VerificationPins) -> bool {
         false
     }
 }
 
 pub const FINALITY_TARGET_BITS: u32 = 0x16507000; // mainnet finality target bits (~6 blocks)
-
-/// The 32-byte BIP-340 (x-only) secp256k1 public key corresponding to the
-/// threshold Schnorr key held by the ICP subnet for the `scrolls_bitcoin_v15`
-/// canister (`rpgc6-oqaaa-aaaak-qy3uq-cai`), under the derivation path `[b"sign"]`
-/// and key_id `("key_1", bip340secp256k1)`.
-///
-/// This value is obtained (and the const is validated at test time) via the
-/// offline equivalent `ic_pub_key::derive_schnorr_key` (or the live management
-/// canister `schnorr_public_key` call). It is used by the client to verify the
-/// Schnorr signature returned by the canister's `addresses(...)` endpoint.
-pub const SCROLLS_ADDRS_PUBKEY: [u8; 32] =
-    hex!("30109b1c3c8dc1812de6267cd864a5f1f794330c6e43c25f971e6d0ae9440e3b");
-
-/// The 32-byte BIP-340 (x-only) secp256k1 public key for the threshold Schnorr
-/// key of `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`), derivation path
-/// `[b"sign"]`, key id `("key_1", bip340secp256k1)`.
-///
-/// Litecoin scroll outputs are checked against this key. Bitcoin scroll outputs
-/// stay on [`SCROLLS_ADDRS_PUBKEY`].
-pub const SCROLLS_LITECOIN_ADDRS_PUBKEY: [u8; 32] =
-    hex!("1ed9e3732a0b1df786044973959dbdd0aec8e0e23bbb9bdbe3459e5d57c4728f");
 
 fn verify_finality_proof(
     tx: &Transaction,
@@ -292,33 +260,52 @@ pub(crate) fn block_has_tx(tx_block_proof: &MerkleBlock, txid: Txid) -> anyhow::
     Ok(())
 }
 
-fn finish_extract(
-    tx: &impl EnchantedTx,
+/// The verified spell, or an empty spell with the transaction's inputs and coin outputs.
+fn virtual_spell(tx: &Transaction, verified: anyhow::Result<NormalizedSpell>) -> NormalizedSpell {
+    let mut spell = verified.unwrap_or_else(|_| {
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(raw_spell_ins(tx));
+        spell
+    });
+    spell.tx.coins = Some(native_coin_outputs(&tx.output));
+    spell
+}
+
+fn verify_committed_spell(
     spell: NormalizedSpell,
-    proof: Proof,
+    proof: &[u8],
     spell_vk: &[u8; 32],
-    mock: bool,
+    pins: &VerificationPins,
 ) -> anyhow::Result<NormalizedSpell> {
-    if !mock {
-        ensure!(!spell.mock, "spell is a mock, but we are not in mock mode");
-    }
+    let spell_vk = tx::spell_vk(spell.version, spell_vk)?;
+    let public_values = tx::to_serialized_pv(spell.version, spell_vk, &spell);
+    tx::verify_spell_proof(
+        proof,
+        &public_values,
+        spell_vk,
+        spell.version,
+        pins.v16_falcon_pubkey.as_deref(),
+    )?;
+    Ok(spell)
+}
+
+/// The spell as its proof commits it: inputs and coin outputs filled from `tx`.
+fn committed_spell(tx: &Transaction, spell: NormalizedSpell) -> anyhow::Result<NormalizedSpell> {
     ensure!(
         spell.tx.ins.is_none(),
         "spell must inherit inputs from the enchanted tx"
     );
     ensure!(
-        spell.tx.outs.len() <= tx.tx_outs_len(),
+        spell.tx.outs.len() <= tx.output.len(),
         "spell tx outs mismatch"
     );
-    let spell = spell_with_committed_ins_and_coins(tx, spell)?;
+    spell_with_committed_ins_and_coins(tx, spell)
+}
 
-    let spell_vk = tx::spell_vk(spell.version, spell_vk, spell.mock)?;
-
-    let public_values = tx::to_serialized_pv(spell.version, spell_vk, &spell);
-
-    tx::verify_snark_proof(&proof, &public_values, spell_vk, spell.version, spell.mock)?;
-
-    Ok(spell)
+/// Decode the spell a Bitcoin or Litecoin transaction carries **without** verifying its proof.
+pub(crate) fn spell_for_display(tx: &Transaction) -> anyhow::Result<NormalizedSpell> {
+    let (spell, _proof) = parse_spell_and_proof(tx)?;
+    committed_spell(tx, spell)
 }
 
 fn native_coin_outputs(outputs: &[TxOut]) -> Vec<NativeOutput> {
@@ -332,12 +319,36 @@ fn native_coin_outputs(outputs: &[TxOut]) -> Vec<NativeOutput> {
         .collect()
 }
 
+fn raw_spell_ins(tx: &Transaction) -> Vec<UtxoId> {
+    tx.input
+        .iter()
+        .map(|tx_in| {
+            let out_point = tx_in.previous_output;
+            UtxoId(TxId(out_point.txid.to_byte_array()), out_point.vout)
+        })
+        .collect()
+}
+
+/// The v16 committed inputs: the raw outpoints, except that a coinbase's null outpoint
+/// becomes [`coinbase_utxo_id`] of its BIP34 height.
+pub fn spell_ins_for_spell(tx: &Transaction) -> anyhow::Result<Vec<UtxoId>> {
+    match tx.is_coinbase() {
+        true => Ok(vec![coinbase_utxo_id(extract_coinbase_height(
+            tx.input[0].script_sig.as_bytes(),
+        )?)]),
+        false => Ok(raw_spell_ins(tx)),
+    }
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 pub(crate) fn spell_with_committed_ins_and_coins(
-    tx: &impl EnchantedTx,
+    tx: &Transaction,
     mut spell: NormalizedSpell,
 ) -> anyhow::Result<NormalizedSpell> {
-    let mut tx_ins = tx.spell_ins();
+    let mut tx_ins = match spell.version >= V16 {
+        true => spell_ins_for_spell(tx)?,
+        false => raw_spell_ins(tx),
+    };
 
     // For V9 and earlier, exclude the last input (funding UTXO)
     if spell.version < V10 {
@@ -346,7 +357,7 @@ pub(crate) fn spell_with_committed_ins_and_coins(
 
     spell.tx.ins = Some(tx_ins);
     if spell.version > V7 {
-        let mut coins = tx.all_coin_outs(&spell)?;
+        let mut coins = native_coin_outputs(&tx.output);
         coins.truncate(spell.tx.outs.len());
         spell.tx.coins = Some(coins);
     }
@@ -371,6 +382,19 @@ fn is_spell_op_return(out: &&TxOut) -> bool {
     match instructions.next() {
         Some(Ok(Instruction::PushBytes(push_bytes))) => push_bytes.as_bytes() == SPELL_MARKER,
         _ => false,
+    }
+}
+
+/// OP_RETURN (protocol v9+), falling back to the Taproot witness of the last input.
+fn parse_spell_and_proof(tx: &Transaction) -> anyhow::Result<(NormalizedSpell, Proof)> {
+    match parse_spell_and_proof_from_op_return(tx) {
+        Ok(result) => Ok(result),
+        Err(_) => {
+            let Some(spell_tx_in) = tx.input.last() else {
+                bail!("transaction does not have inputs")
+            };
+            parse_spell_and_proof_from_witness(spell_tx_in)
+        }
     }
 }
 
@@ -470,11 +494,90 @@ fn parse_spell_and_proof_from_witness(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use ic_pub_key::{
-        CanisterId, SchnorrAlgorithm, SchnorrKeyId, SchnorrPublicKeyArgs, derive_schnorr_key,
+    use crate::tx::test_falcon;
+    use bitcoin::{
+        Amount, OutPoint, ScriptBuf, Sequence, Witness, absolute::LockTime, script::PushBytesBuf,
+        transaction::Version,
     };
+
+    /// A transaction whose spell OP_RETURN carries `(spell, proof)`, with `outs` plain outputs
+    /// before it.
+    pub fn enchanted_tx(
+        input: Vec<TxIn>,
+        outs: usize,
+        spell: &NormalizedSpell,
+        proof: &[u8],
+    ) -> Transaction {
+        let payload = util::write(&(spell, proof.to_vec())).unwrap();
+        let mut output: Vec<TxOut> = (0..outs)
+            .map(|i| TxOut {
+                value: Amount::from_sat(1_000 + i as u64),
+                script_pubkey: ScriptBuf::new_op_return([i as u8]),
+            })
+            .collect();
+        let mut script = ScriptBuf::builder()
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN)
+            .push_slice(<&PushBytes>::try_from(SPELL_MARKER).unwrap());
+        script = script.push_slice(PushBytesBuf::try_from(payload).unwrap());
+        output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: script.into_script(),
+        });
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input,
+            output,
+        }
+    }
+
+    pub fn spending(txid: [u8; 32], vout: u32) -> TxIn {
+        TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array(txid), vout),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }
+    }
+
+    pub fn coinbase_input(script_sig: &[u8]) -> TxIn {
+        TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::from_bytes(script_sig.to_vec()),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }
+    }
+
+    /// A v16 Bitcoin transaction whose spell is proven for `spell_vk` under the test Falcon
+    /// key. `committed` is the spell as the proof commits it.
+    pub fn proven_v16_tx(
+        input: Vec<TxIn>,
+        outs: usize,
+        spell_vk: &[u8; 32],
+        carried: &NormalizedSpell,
+    ) -> (Transaction, NormalizedSpell) {
+        let unsigned = enchanted_tx(input.clone(), outs, carried, &[]);
+        let committed = committed_spell(&unsigned, carried.clone()).unwrap();
+        let proof = test_falcon::prove(spell_vk, &committed);
+        (enchanted_tx(input, outs, carried, &proof), committed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_support::*, *};
+    use crate::{
+        NormalizedCharms,
+        finality::bitcoin_finality_message,
+        scrolls::coinbase_utxo_id,
+        tx::{Tx, test_falcon},
+    };
+    use charms_data::{App, Data};
+    use ed25519_dalek::{Signer, SigningKey};
+    use hex_literal::hex;
     use std::str::FromStr;
 
     fn compute_finality_target(target_bits: u32) -> CompactTarget {
@@ -485,6 +588,19 @@ mod tests {
     }
 
     const TARGET_BITS: u32 = 0x1701e2a0;
+    const SPELL_VK: [u8; 32] = [0x16; 32];
+
+    fn token_spell(amount: u64) -> NormalizedSpell {
+        let app = App::from_str(
+            "t/2222222222222222222222222222222222222222222222222222222222222222/\
+             3333333333333333333333333333333333333333333333333333333333333333",
+        )
+        .unwrap();
+        let mut spell = NormalizedSpell::default();
+        spell.app_public_inputs.insert(app, Data::empty());
+        spell.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&amount))])];
+        spell
+    }
 
     #[test]
     fn test_target_bits() {
@@ -547,8 +663,14 @@ mod tests {
             nonce: 0,
         };
         assert!(fake.validate_pow(fake.target()).is_err());
-        let result = verify_finality_proof(&tx, &proof, &[fake]);
+        let with_proof = BitcoinTx::WithBlockProof {
+            tx,
+            proof,
+            headers: vec![fake],
+        };
+        let result = with_proof.verify_block_work_finality();
         assert!(result.is_err(), "claimed work must not count: {result:?}");
+        assert!(!with_proof.proven_final_with_pins(&VerificationPins::default()));
     }
 
     #[test]
@@ -564,49 +686,124 @@ mod tests {
     }
 
     #[test]
-    fn scrolls_addrs_pubkey_is_the_one_derived_for_icp_threshold_schnorr() {
-        // Textual canister ID for rpgc6-oqaaa-aaaak-qy3uq-cai.
-        let canister_id = CanisterId::from_str("rpgc6-oqaaa-aaaak-qy3uq-cai").unwrap();
+    fn v16_spell_verifies_under_the_pinned_falcon_key() {
+        let carried = token_spell(5);
+        let (tx, committed) = proven_v16_tx(vec![spending([1; 32], 0)], 1, &SPELL_VK, &carried);
+        let btx = BitcoinTx::Simple(tx);
+        let pins = test_falcon::pins();
 
-        let args = SchnorrPublicKeyArgs {
-            canister_id: Some(canister_id),
-            derivation_path: vec![b"sign".to_vec()],
-            key_id: SchnorrKeyId {
-                algorithm: SchnorrAlgorithm::Bip340secp256k1,
-                name: "key_1".to_string(),
-            },
-        };
+        let spell = btx
+            .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+            .unwrap();
+        assert_eq!(spell, committed);
+        assert_eq!(spell.tx.ins, Some(vec![UtxoId(TxId([1; 32]), 0)]));
 
-        let result = derive_schnorr_key(&args).expect("derivation must succeed for mainnet key_1");
-
-        // The crate (and the live management canister) returns the Schnorr public key
-        // in SEC1 compressed form (33 bytes, 0x02/0x03 prefix + 32-byte x coord).
-        // SCROLLS_ADDRS_PUBKEY stores the 32-byte x-only form used for BIP-340 verification.
-        assert_eq!(
-            result.public_key.len(),
-            33,
-            "expected 33-byte SEC1 compressed key"
+        assert!(btx.extract_and_verify_spell(&SPELL_VK).is_err());
+        assert!(
+            btx.extract_and_verify_spell_with_pins(&[0x17; 32], &pins)
+                .is_err()
         );
-        let derived_x_only: [u8; 32] = result.public_key[1..].try_into().unwrap();
-
-        assert_eq!(SCROLLS_ADDRS_PUBKEY, derived_x_only);
+        assert_eq!(
+            crate::tx::extract_spell_for_display(&Tx::Bitcoin(btx)).unwrap(),
+            committed
+        );
     }
 
     #[test]
-    fn scrolls_litecoin_addrs_pubkey_is_the_one_derived_for_icp_threshold_schnorr() {
-        let canister_id = CanisterId::from_str("ya3wx-vqaaa-aaaak-qzmja-cai").unwrap();
-        let args = SchnorrPublicKeyArgs {
-            canister_id: Some(canister_id),
-            derivation_path: vec![b"sign".to_vec()],
-            key_id: SchnorrKeyId {
-                algorithm: SchnorrAlgorithm::Bip340secp256k1,
-                name: "key_1".to_string(),
-            },
+    fn bad_v16_signature_gives_an_empty_virtual_spell() {
+        let carried = token_spell(5);
+        let input = vec![spending([1; 32], 0)];
+        let good = proven_v16_tx(input.clone(), 1, &SPELL_VK, &carried).0;
+        let mut proof = test_falcon::prove(&SPELL_VK, &carried);
+        proof[10] ^= 1;
+        let bad = BitcoinTx::Simple(enchanted_tx(input, 1, &carried, &proof));
+        let pins = test_falcon::pins();
+
+        assert!(
+            bad.extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        let virtual_spell = bad
+            .virtual_spell_with_pins(&SPELL_VK, &NormalizedSpell::default(), &pins)
+            .unwrap();
+        assert!(virtual_spell.tx.outs.is_empty());
+        assert!(virtual_spell.app_public_inputs.is_empty());
+        assert_eq!(virtual_spell.tx.ins, Some(bad.spell_ins()));
+        assert_eq!(virtual_spell.tx.coins.unwrap().len(), good.output.len());
+    }
+
+    #[test]
+    fn coinbase_hosted_spell_commits_the_bip34_input() {
+        let carried = token_spell(50);
+        let script_sig = hex!("0340d10c0102");
+        let (tx, committed) =
+            proven_v16_tx(vec![coinbase_input(&script_sig)], 1, &SPELL_VK, &carried);
+        assert!(tx.is_coinbase());
+        assert_eq!(committed.tx.ins, Some(vec![coinbase_utxo_id(840_000)]));
+        assert!(crate::scrolls::is_coinbase_hosted_spell(&committed));
+
+        let btx = BitcoinTx::Simple(tx);
+        assert_eq!(
+            btx.extract_and_verify_spell_with_pins(&SPELL_VK, &test_falcon::pins())
+                .unwrap(),
+            committed
+        );
+        assert_eq!(btx.spell_ins()[0].1, u32::MAX);
+        assert_eq!(btx.spell_ins()[0].0, TxId([0; 32]));
+    }
+
+    #[test]
+    fn coinbase_without_a_bip34_height_has_no_v16_spell() {
+        let carried = token_spell(50);
+        let tx = enchanted_tx(vec![coinbase_input(&[0x4f])], 1, &carried, &[0; 1280]);
+        assert!(spell_ins_for_spell(&tx).is_err());
+        assert!(
+            BitcoinTx::Simple(tx)
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &test_falcon::pins())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn finality_certificate_is_checked_against_the_pinned_canister_key() {
+        let tx = enchanted_tx(vec![spending([1; 32], 0)], 1, &token_spell(1), &[]);
+        let key = SigningKey::from_bytes(&[3; 32]);
+        let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), 900_000);
+        let cert = BitcoinTx::WithFinalityCert {
+            tx: tx.clone(),
+            block_height: 900_000,
+            signature: key.sign(&message).to_bytes(),
         };
-        let result = derive_schnorr_key(&args).expect("derivation must succeed for mainnet key_1");
-        assert_eq!(result.public_key.len(), 33);
-        let derived_x_only: [u8; 32] = result.public_key[1..].try_into().unwrap();
-        assert_eq!(SCROLLS_LITECOIN_ADDRS_PUBKEY, derived_x_only);
-        assert_ne!(SCROLLS_LITECOIN_ADDRS_PUBKEY, SCROLLS_ADDRS_PUBKEY);
+        let mut pins = VerificationPins::default();
+        assert!(!cert.proven_final_with_pins(&pins));
+        pins.finality_vkeys.bitcoin = key.verifying_key().to_bytes();
+        assert!(cert.proven_final_with_pins(&pins));
+
+        let BitcoinTx::WithFinalityCert { signature, .. } = cert.clone() else {
+            unreachable!()
+        };
+        let wrong_height = BitcoinTx::WithFinalityCert {
+            tx: tx.clone(),
+            block_height: 900_001,
+            signature,
+        };
+        assert!(!wrong_height.proven_final_with_pins(&pins));
+        pins.finality_vkeys.litecoin = pins.finality_vkeys.bitcoin;
+        pins.finality_vkeys.bitcoin = [0; 32];
+        assert!(!cert.proven_final_with_pins(&pins));
+    }
+
+    #[test]
+    fn finality_certificate_round_trips_through_json_and_cbor() {
+        let tx = enchanted_tx(vec![spending([1; 32], 0)], 1, &token_spell(1), &[]);
+        let cert = Tx::Bitcoin(BitcoinTx::WithFinalityCert {
+            tx,
+            block_height: 7,
+            signature: [9; 64],
+        });
+        let json = serde_json::to_string(&cert).unwrap();
+        assert_eq!(serde_json::from_str::<Tx>(&json).unwrap(), cert);
+        let cbor = util::write(&cert).unwrap();
+        assert_eq!(util::read::<Tx, _>(cbor.as_slice()).unwrap(), cert);
     }
 }

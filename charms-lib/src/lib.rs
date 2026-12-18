@@ -1,63 +1,131 @@
 use charms_client::tx::Tx;
 pub use charms_client::{
     CHARMS_PROVE_API_URL, CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
-    NormalizedTransaction, bitcoin_tx, cardano_tx, request, tx,
+    NormalizedTransaction, VerificationPins, bitcoin_tx, cardano_tx, request, tx,
 };
-use hex_literal::hex;
+use charms_teevm::pins::V16DeploymentPins;
 #[cfg(feature = "wasm")]
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
-/// Verification key for the current `charms-spell-checker` binary
-/// (and the current protocol version).
-pub const SPELL_VK: [u8; 32] =
-    hex!("00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9");
+include!(concat!(env!("OUT_DIR"), "/pins.rs"));
+
+/// The [`VerificationPins`] this build was compiled with. Unpinned keys fail closed.
+pub fn compiled_pins() -> VerificationPins {
+    let pins = V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON)
+        .expect("build.rs validated the deployment pins");
+    VerificationPins::from_deployment_pins(&pins)
+}
 
 #[cfg(feature = "wasm")]
 #[wasm_bindgen(js_name = "extractAndVerifySpell")]
-pub fn extract_and_verify_spell_js(tx: JsValue, mock: bool) -> Result<JsValue, JsValue> {
+pub fn extract_and_verify_spell_js(tx: JsValue) -> Result<JsValue, JsValue> {
     let tx: Tx = serde_wasm_bindgen::from_value(tx)?;
-    let norm_spell = extract_and_verify_spell(&tx, mock)?;
+    let norm_spell = extract_and_verify_spell(&tx)?;
     let value = serde_wasm_bindgen::to_value(&norm_spell)?;
     Ok(value)
 }
 
-pub fn extract_and_verify_spell(tx: &Tx, mock: bool) -> Result<NormalizedSpell, String> {
-    let norm_spell = charms_client::tx::committed_normalized_spell(&SPELL_VK, tx, mock)
-        .map_err(|e| e.to_string())?;
-    Ok(norm_spell)
+/// The spell `tx` carries, verified under [`SPELL_VK`] and [`compiled_pins`].
+pub fn extract_and_verify_spell(tx: &Tx) -> Result<NormalizedSpell, String> {
+    extract_and_verify_spell_with_pins(tx, &SPELL_VK, &compiled_pins())
+}
+
+/// The spell `tx` carries, verified under `spell_vk` and `pins`.
+pub fn extract_and_verify_spell_with_pins(
+    tx: &Tx,
+    spell_vk: &[u8; 32],
+    pins: &VerificationPins,
+) -> Result<NormalizedSpell, String> {
+    charms_client::tx::committed_normalized_spell(spell_vk, tx, pins).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use charms_client::{ethereum_tx::record_with_proof, tx::to_serialized_pv};
+    use charms_data::{NativeOutput, TxId, UtxoId};
+    use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
+    use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
     #[test]
-    fn test_extract_and_verify_spell_bitcoin() {
-        let tx_json = include_str!("../test/bitcoin-tx.json");
-        let tx: Tx = serde_json::from_str(tx_json).unwrap();
-        let norm_spell = extract_and_verify_spell(&tx, true).unwrap();
-        println!("{}", serde_json::to_string_pretty(&norm_spell).unwrap());
+    fn the_compiled_constants_match_the_compiled_pins() {
+        let pins = V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).unwrap();
+        assert_eq!(SPELL_VK, pins.spell_vk.unwrap_or([0; 32]));
+        assert_eq!(V16_FALCON_PUBKEY, pins.v16_falcon_pubkey.as_deref());
+        assert_eq!(
+            compiled_pins(),
+            VerificationPins::from_deployment_pins(&pins)
+        );
+        if pins == V16DeploymentPins::default() {
+            assert_eq!(SPELL_VK, [0; 32]);
+            assert_eq!(V16_FALCON_PUBKEY, None);
+            assert_eq!(compiled_pins(), VerificationPins::default());
+        }
+    }
+
+    fn released_pre_v16_txs() -> Vec<Tx> {
+        [
+            include_str!("../test/bitcoin-tx.json"),
+            include_str!("../test/cardano-tx.json"),
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_str(json).unwrap())
+        .collect()
+    }
+
+    #[cfg(not(feature = "pre-v16-groth16"))]
+    #[test]
+    fn released_pre_v16_spells_need_the_groth16_verifier() {
+        for tx in released_pre_v16_txs() {
+            let spell = tx::extract_spell_for_display(&tx).unwrap();
+            assert!(spell.version < CURRENT_VERSION);
+            let err = extract_and_verify_spell(&tx).unwrap_err();
+            assert!(err.contains("pre-v16-groth16"), "{err}");
+        }
+    }
+
+    #[cfg(feature = "pre-v16-groth16")]
+    #[test]
+    fn released_pre_v16_spells_verify() {
+        for tx in released_pre_v16_txs() {
+            let spell = extract_and_verify_spell(&tx).unwrap();
+            assert!(spell.version < CURRENT_VERSION);
+            assert_eq!(
+                spell.tx.ins,
+                tx::extract_spell_for_display(&tx).unwrap().tx.ins
+            );
+        }
     }
 
     #[test]
-    #[ignore = "needs a regenerated test/ethereum-spell.hex"]
-    fn test_extract_and_verify_spell_ethereum() {
-        let hex = include_str!("../test/ethereum-spell.hex");
-        let tx = Tx::try_from(hex.trim()).unwrap();
-        let Tx::Ethereum(record) = &tx else {
-            panic!("fixture is an Ethereum record");
+    fn a_v16_ethereum_record_verifies_under_its_spell_vk_and_falcon_key() {
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(TxId([9; 32]), 0)]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 0,
+            dest: vec![1; 20],
+            content: None,
+        }]);
+        let spell_vk = [7; 32];
+        let mut rng = ChaCha20Rng::seed_from_u64(16);
+        let (secret_key, public_key) = keygen_falcon_1024(&mut rng);
+        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, &spell);
+        let falcon_proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
+        let proof = [vec![0; 64], falcon_proof].concat();
+        let record = record_with_proof(&spell, proof, 1, [0x33; 20], spell_vk).unwrap();
+        let tx = Tx::Ethereum(record);
+
+        let pins = VerificationPins {
+            v16_falcon_pubkey: Some(public_key),
+            ..compiled_pins()
         };
-        assert!(!record.proof.is_empty());
-        let norm_spell = extract_and_verify_spell(&tx, false).unwrap();
-        assert_eq!(norm_spell.version, CURRENT_VERSION);
-        assert_eq!(norm_spell.tx.ins.as_ref().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_extract_and_verify_spell_cardano() {
-        let tx_json = include_str!("../test/cardano-tx.json");
-        let tx: Tx = serde_json::from_str(tx_json).unwrap();
-        let norm_spell = extract_and_verify_spell(&tx, true).unwrap();
-        println!("{}", serde_json::to_string_pretty(&norm_spell).unwrap());
+        assert_eq!(
+            extract_and_verify_spell_with_pins(&tx, &spell_vk, &pins).unwrap(),
+            spell
+        );
+        extract_and_verify_spell_with_pins(&tx, &[8; 32], &pins).expect_err("another spell VK");
+        extract_and_verify_spell_with_pins(&tx, &spell_vk, &VerificationPins::default())
+            .expect_err("no V16_FALCON_PUBKEY");
     }
 }

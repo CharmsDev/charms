@@ -1,26 +1,28 @@
 use crate::{
-    NormalizedCharms, NormalizedSpell, Proof, V10, beamed_out_to_hash, charms, tx, tx::EnchantedTx,
+    CURRENT_VERSION, NormalizedCharms, NormalizedSpell, Proof, V10, V16, beamed_out_to_hash,
+    charms,
+    finality::{cardano_finality_message, verify_ed25519_finality},
+    tx,
+    tx::{EnchantedTx, VerificationPins},
 };
 use anyhow::{anyhow, bail, ensure};
-use charms_data::{App, Charms, Data, NFT, NativeOutput, TOKEN, TxId, UtxoId, util};
+use charms_data::{App, B32, Charms, Data, NFT, NativeOutput, TOKEN, TxId, UtxoId, util};
 use cml_chain::{
     Deserialize, PolicyId, Serialize,
     address::Address,
     assets::{AssetName, ClampedSub, MultiAsset},
     certs::Credential,
-    crypto::{Ed25519Signature, ScriptHash, TransactionHash, Vkey},
+    crypto::{ScriptHash, TransactionHash},
     plutus::{PlutusData, PlutusV3Script, RedeemerTag},
     transaction::{ConwayFormatTxOut, DatumOption, ScriptRef, Transaction, TransactionOutput},
 };
 use cml_core::serialization::RawBytesEncoding;
+use ed25519_dalek::{Signature, VerifyingKey};
 use hex_literal::hex;
+use pallas_codec::minicbor;
 use pallas_crypto::hash::Hasher;
-use serde_with::serde_as;
-use std::collections::BTreeMap;
-
-/// Ed25519 public key used by Scrolls to certify Cardano transaction finality.
-const FINALITY_VKEY: [u8; 32] =
-    hex!("fa868875d46c5dd4da079f4e17e5f94d89b7b64f748275b7810f5ec9d9011bb9");
+use serde_with::{hex::Hex, serde_as};
+use std::collections::{BTreeMap, BTreeSet};
 
 serde_with::serde_conv!(
     TransactionHex,
@@ -30,24 +32,19 @@ serde_with::serde_conv!(
         .map_err(|e| anyhow!("{}", e))
 );
 
-serde_with::serde_conv!(
-    SignatureHex,
-    Ed25519Signature,
-    |sig: &Ed25519Signature| sig.to_hex(),
-    |s: String| Ed25519Signature::from_hex(&s).map_err(|e| anyhow!("{}", e))
-);
-
 #[serde_as]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum CardanoTx {
     Simple(#[serde_as(as = "TransactionHex")] Transaction),
-    WithFinalityProof {
+    /// Carries a Cardano finality canister Ed25519 signature over
+    /// [`cardano_finality_message`] of the original body hash.
+    WithFinalityCert {
         #[serde_as(as = "TransactionHex")]
         tx: Transaction,
 
-        #[serde_as(as = "SignatureHex")]
-        signature: Ed25519Signature,
+        #[serde_as(as = "Hex")]
+        signature: [u8; 64],
     },
 }
 
@@ -71,128 +68,106 @@ impl CardanoTx {
     pub fn inner(&self) -> &Transaction {
         match self {
             CardanoTx::Simple(tx) => tx,
-            CardanoTx::WithFinalityProof { tx, .. } => tx,
+            CardanoTx::WithFinalityCert { tx, .. } => tx,
         }
+    }
+
+    /// Decodes the carried spell and fills inputs and coins without verifying anything.
+    pub fn spell_for_display(&self) -> anyhow::Result<NormalizedSpell> {
+        let (spell, _, permutation) = decode_carried(self.inner())?;
+        committed_spell(self, spell, &permutation)
+    }
+
+    /// Spell built only from ledger `TOKEN` CNTs (pre-v16 and v16 policies) of `next_spell`'s
+    /// apps. Non-token state is never reconstructed.
+    fn token_virtual_spell(
+        &self,
+        next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
+    ) -> anyhow::Result<NormalizedSpell> {
+        let apps = crate::apps(next_spell);
+        let mut token_assets = vec![];
+        for (i, app) in apps.iter().enumerate() {
+            if app.tag != TOKEN {
+                continue;
+            }
+            let mut policies = vec![policy_id(app).0];
+            if !pins.v16_cardano_script.is_empty() {
+                policies.push(v16_policy_id(&pins.v16_cardano_script, app)?.0);
+            }
+            token_assets.push((i as u32, policies, asset_name(app)));
+        }
+
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(self.spell_ins());
+        spell.tx.outs = (self.inner().body.outputs.iter())
+            .map(|tx_out| -> anyhow::Result<NormalizedCharms> {
+                let ma = &tx_out.amount().multiasset;
+                let mut n_charms = NormalizedCharms::new();
+                for (i, policies, name) in &token_assets {
+                    let mut amounts = policies.iter().filter_map(|p| ma.get(p, name)).peekable();
+                    if amounts.peek().is_none() {
+                        continue;
+                    }
+                    let amount = amounts
+                        .try_fold(0u64, |acc, a| acc.checked_add(a))
+                        .ok_or_else(|| anyhow!("token amount overflow"))?;
+                    n_charms.insert(*i, Data::from(&amount));
+                }
+                Ok(n_charms)
+            })
+            .collect::<anyhow::Result<_>>()?;
+        spell.app_public_inputs = apps
+            .iter()
+            .map(|app| (app.clone(), Data::empty()))
+            .collect();
+        spell.tx.coins = Some(self.all_coin_outs(&spell)?);
+        Ok(spell)
     }
 }
 
 impl EnchantedTx for CardanoTx {
-    fn extract_and_verify_spell(
+    fn extract_and_verify_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        mock: bool,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
         let tx = self.inner();
+        let (spell, proof, permutation) = decode_carried(tx)?;
+        let spell = committed_spell(self, spell, &permutation)?;
 
-        let inputs = &tx.body.inputs;
-        ensure!(inputs.len() > 0, "Transaction has no inputs");
-
-        let outputs = &tx.body.outputs;
-        ensure!(outputs.len() > 0, "Transaction has no outputs");
-
-        let Some(spell_data) = outputs
-            .iter()
-            .rev()
-            .take(2)
-            .find_map(|output| match output {
-                TransactionOutput::ConwayFormatTxOut(ConwayFormatTxOut {
-                    datum_option:
-                        Some(DatumOption::Datum {
-                            datum:
-                                PlutusData::Bytes {
-                                    bytes: spell_data, ..
-                                },
-                            ..
-                        }),
-                    ..
-                }) => Some(spell_data),
-                _ => None,
-            })
-        else {
-            bail!("Transaction has no spell output");
-        };
-
-        let (spell, proof): (NormalizedSpell, Proof) = util::read(spell_data.as_slice())
-            .map_err(|e| anyhow!("could not parse spell and proof: {}", e))?;
-
-        if !mock {
-            ensure!(!spell.mock, "spell is a mock, but we are not in mock mode");
+        if spell.version == CURRENT_VERSION {
+            verify_cardano_vkey_witness(tx, &pins.cardano_vkey_hash)?;
+            v16_outs_comply(&spell, tx, &pins.v16_cardano_script)?;
+        } else {
+            native_outs_comply(&spell, self)?;
         }
-        ensure!(
-            &spell.tx.ins.is_none(),
-            "spell must inherit inputs from the enchanted tx"
-        );
-        ensure!(
-            spell.tx.outs.len() < outputs.len(),
-            "spell tx outs mismatch"
-        );
 
-        let permutation = extract_input_permutation(tx)?;
-        let spell = spell_with_committed_ins_and_coins(spell, self, &permutation)?;
-
-        native_outs_comply(&spell, self)?;
-
-        let spell_vk = tx::spell_vk(spell.version, spell_vk, spell.mock)?;
-
+        let spell_vk = tx::spell_vk(spell.version, spell_vk)?;
         let public_values = tx::to_serialized_pv(spell.version, spell_vk, &spell);
-
-        tx::verify_snark_proof(&proof, &public_values, spell_vk, spell.version, spell.mock)?;
+        tx::verify_spell_proof(
+            &proof,
+            &public_values,
+            spell_vk,
+            spell.version,
+            pins.v16_falcon_pubkey.as_deref(),
+        )?;
 
         Ok(spell)
     }
 
-    fn virtual_spell(
+    fn virtual_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
         next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
-        match self.extract_and_verify_spell(spell_vk, next_spell.mock) {
+        match self.extract_and_verify_spell_with_pins(spell_vk, pins) {
             Ok(mut spell) => {
                 spell.tx.coins = Some(self.all_coin_outs(&spell)?);
                 Ok(spell)
             }
-            Err(_) => {
-                let mut spell = NormalizedSpell::default();
-                spell.tx.ins = Some(self.spell_ins());
-
-                // Look at the apps in next_spell, compute CNTs representing them,
-                // and if any are present in this tx's outputs, add the charms to
-                // the corresponding virtual spell outs.
-                let apps = crate::apps(next_spell);
-
-                spell.tx.outs = (&self.inner().body.outputs)
-                    .iter()
-                    .map(|tx_out| {
-                        let ma = &tx_out.amount().multiasset;
-                        let mut n_charms = NormalizedCharms::new();
-                        for (i, app) in apps.iter().enumerate() {
-                            if app.tag != TOKEN {
-                                // TODO add support for NFTs
-                                continue;
-                            }
-                            let policy_id = policy_id(app).0;
-                            let asset_name = asset_name(app);
-                            if let Some(amount) = ma.get(&policy_id, &asset_name) {
-                                let data = match app.tag {
-                                    TOKEN => Data::from(&(amount as u64)),
-                                    // NFT => Data::empty(), // TODO add support for NFTs
-                                    _ => unreachable!(),
-                                };
-                                n_charms.insert(i as u32, data);
-                            }
-                        }
-                        n_charms
-                    })
-                    .collect();
-
-                spell.app_public_inputs = apps
-                    .iter()
-                    .map(|app| (app.clone(), Data::empty()))
-                    .collect();
-
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok(spell)
-            }
+            Err(_) => self.token_virtual_spell(next_spell, pins),
         }
     }
 
@@ -201,8 +176,7 @@ impl EnchantedTx for CardanoTx {
     }
 
     fn tx_id(&self) -> TxId {
-        let transaction_hash = self.inner().body.hash();
-        tx_id(transaction_hash)
+        tx_id(self.inner().body.hash())
     }
 
     fn hex(&self) -> String {
@@ -214,15 +188,12 @@ impl EnchantedTx for CardanoTx {
             .body
             .inputs
             .iter()
-            .map(|tx_in| {
-                let tx_id = tx_id(tx_in.transaction_id);
-                let index = tx_in.index as u32;
-
-                UtxoId(tx_id, index)
-            })
+            .map(|tx_in| UtxoId(tx_id(tx_in.transaction_id), tx_in.index as u32))
             .collect()
     }
 
+    /// Pre-v16 coins exclude the spell's pre-v16 charm CNTs. v16 coins carry the full
+    /// multiasset, because v16 policies depend on the pinned `V16_CARDANO_SCRIPT`.
     fn all_coin_outs(&self, spell: &NormalizedSpell) -> anyhow::Result<Vec<NativeOutput>> {
         let default_charms = Default::default();
         self.inner()
@@ -231,12 +202,17 @@ impl EnchantedTx for CardanoTx {
             .iter()
             .enumerate()
             .map(|(i, tx_out)| -> anyhow::Result<NativeOutput> {
-                let spell_out = spell.tx.outs.get(i).unwrap_or(&default_charms);
-                let beamed_out = beamed_out_to_hash(spell, i as u32).is_some();
                 let ma_all = tx_out.amount().multiasset.clone();
-                let (ma_charms, _) = multi_asset(&charms(spell, spell_out), beamed_out);
+                let multiasset = if spell.version >= V16 {
+                    ma_all
+                } else {
+                    let spell_out = spell.tx.outs.get(i).unwrap_or(&default_charms);
+                    let beamed_out = beamed_out_to_hash(spell, i as u32).is_some();
+                    let (ma_charms, _) = multi_asset(&charms(spell, spell_out), beamed_out);
+                    ma_all.checked_sub(&ma_charms)?
+                };
                 let output_content = OutputContent {
-                    multiasset: ma_all.checked_sub(&ma_charms)?,
+                    multiasset,
                     datum: tx_out.datum(),
                     script_ref: tx_out.script_ref().cloned(),
                 };
@@ -249,12 +225,14 @@ impl EnchantedTx for CardanoTx {
             .collect()
     }
 
-    fn proven_final(&self) -> bool {
+    fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool {
         match self {
             CardanoTx::Simple(_) => false,
-            CardanoTx::WithFinalityProof { tx, signature } => {
-                verify_finality_signature(tx, signature).is_ok()
-            }
+            CardanoTx::WithFinalityCert { tx, signature } => verify_ed25519_finality(
+                &pins.finality_vkeys.cardano,
+                &cardano_finality_message(&original_tx_body_hash(tx)),
+                signature,
+            ),
         }
     }
 }
@@ -268,15 +246,246 @@ pub struct OutputContent {
     pub script_ref: Option<ScriptRef>,
 }
 
-fn verify_finality_signature(tx: &Transaction, signature: &Ed25519Signature) -> anyhow::Result<()> {
-    let vkey =
-        Vkey::from_raw_bytes(&FINALITY_VKEY).map_err(|e| anyhow!("invalid finality vkey: {e}"))?;
-    let tx_body_hash = tx.body.hash();
+/// v16 datum payload: `(spell, falcon_proof, input_permutation)`.
+type V16Carried = (NormalizedSpell, Proof, Vec<u32>);
+
+/// Decodes `(spell, proof, input_permutation)`. A v16 spell carries its permutation in the
+/// datum; a pre-v16 spell carries it in the withdraw-0 redeemer.
+fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
+    let data = extract_single_bytes_datum(&tx.body.outputs)?;
+    if let Ok((spell, proof, permutation)) = util::read::<V16Carried, _>(data.as_slice()) {
+        ensure!(
+            spell.version == CURRENT_VERSION,
+            "a 3-tuple datum must carry a v{CURRENT_VERSION} spell"
+        );
+        return Ok((spell, proof, permutation));
+    }
+    let (spell, proof): (NormalizedSpell, Proof) = util::read(data.as_slice())
+        .map_err(|e| anyhow!("could not parse spell and proof: {}", e))?;
     ensure!(
-        vkey.verify(tx_body_hash.to_raw_bytes(), signature),
-        "finality signature verification failed"
+        spell.version < CURRENT_VERSION,
+        "a v{CURRENT_VERSION} spell must carry its input permutation in the datum"
+    );
+    Ok((spell, proof, extract_input_permutation(tx)?))
+}
+
+fn committed_spell(
+    tx: &CardanoTx,
+    spell: NormalizedSpell,
+    permutation: &[u32],
+) -> anyhow::Result<NormalizedSpell> {
+    let outputs = &tx.inner().body.outputs;
+    ensure!(
+        tx.inner().body.inputs.len() > 0,
+        "Transaction has no inputs"
+    );
+    ensure!(
+        spell.tx.ins.is_none(),
+        "spell must inherit inputs from the enchanted tx"
+    );
+    ensure!(
+        spell.tx.outs.len() < outputs.len(),
+        "spell tx outs mismatch"
+    );
+    if spell.version >= V16 {
+        ensure!(
+            is_bijection(permutation, tx.inner().body.inputs.len()),
+            "input permutation must be a bijection over the transaction inputs"
+        );
+    }
+    spell_with_committed_ins_and_coins(spell, tx, permutation)
+}
+
+fn is_bijection(permutation: &[u32], len: usize) -> bool {
+    permutation.len() == len
+        && permutation
+            .iter()
+            .map(|&i| i as usize)
+            .filter(|&i| i < len)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == len
+}
+
+/// The single inline bytes datum among the last two outputs. Zero or two matches are rejected.
+pub fn extract_single_bytes_datum(outputs: &[TransactionOutput]) -> anyhow::Result<Vec<u8>> {
+    let mut datums = outputs
+        .iter()
+        .rev()
+        .take(2)
+        .filter_map(|output| match output {
+            TransactionOutput::ConwayFormatTxOut(ConwayFormatTxOut {
+                datum_option:
+                    Some(DatumOption::Datum {
+                        datum: PlutusData::Bytes { bytes, .. },
+                        ..
+                    }),
+                ..
+            }) => Some(bytes),
+            _ => None,
+        });
+    let Some(datum) = datums.next() else {
+        bail!("Transaction has no spell output");
+    };
+    ensure!(
+        datums.next().is_none(),
+        "both of the last two outputs carry a bytes datum"
+    );
+    Ok(datum.clone())
+}
+
+/// `Blake2b-256` of the transaction body exactly as encoded in `raw_tx_cbor`, including
+/// non-canonical CBOR.
+pub fn original_tx_body_hash_from_raw(raw_tx_cbor: &[u8]) -> anyhow::Result<[u8; 32]> {
+    let mut decoder = minicbor::Decoder::new(raw_tx_cbor);
+    decoder
+        .array()
+        .map_err(|e| anyhow!("transaction is not a CBOR array: {e}"))?;
+    let start = decoder.position();
+    decoder
+        .skip()
+        .map_err(|e| anyhow!("malformed transaction body: {e}"))?;
+    let body = &raw_tx_cbor[start..decoder.position()];
+    Ok(*Hasher::<256>::hash(body))
+}
+
+/// Original-body hash of a decoded transaction. Decoding keeps the original encoding details,
+/// so re-encoding reproduces the original body bytes.
+pub fn original_tx_body_hash(tx: &Transaction) -> [u8; 32] {
+    tx.body.hash().into()
+}
+
+fn verify_cardano_vkey_witness(tx: &Transaction, vkey_hash: &[u8; 28]) -> anyhow::Result<()> {
+    ensure!(*vkey_hash != [0; 28], "CARDANO_VKEY_HASH is not pinned");
+    ensure!(
+        (tx.body
+            .required_signers
+            .iter()
+            .flat_map(|signers| signers.iter()))
+        .any(|signer| signer.to_raw_bytes() == vkey_hash),
+        "CARDANO_VKEY_HASH is not a required signer"
+    );
+    let body_hash = original_tx_body_hash(tx);
+    let witnessed = (tx.witness_set.vkeywitnesses.iter())
+        .flat_map(|witnesses| witnesses.iter())
+        .filter(|w| *Hasher::<224>::hash(w.vkey.to_raw_bytes()) == *vkey_hash)
+        .any(|w| {
+            let Ok(vkey) = <[u8; 32]>::try_from(w.vkey.to_raw_bytes()) else {
+                return false;
+            };
+            let Ok(sig) = <[u8; 64]>::try_from(w.ed25519_signature.to_raw_bytes()) else {
+                return false;
+            };
+            VerifyingKey::from_bytes(&vkey).is_ok_and(|vk| {
+                vk.verify_strict(&body_hash, &Signature::from_bytes(&sig))
+                    .is_ok()
+            })
+        });
+    ensure!(
+        witnessed,
+        "no valid CARDANO_VKEY witness over the original body hash"
     );
     Ok(())
+}
+
+/// Spell outputs carry exact v16 `TOKEN` CNT amounts, no output carries extra units of a spell
+/// CNT, each non-token charm sits alone at its app's v16 spend address, and no other output
+/// pays a spell app's v16 spend address. Cardano NFT charms are rejected.
+fn v16_outs_comply(
+    spell: &NormalizedSpell,
+    tx: &Transaction,
+    v16_cardano_script: &[u8],
+) -> anyhow::Result<()> {
+    ensure!(
+        !v16_cardano_script.is_empty(),
+        "V16_CARDANO_SCRIPT is not pinned"
+    );
+    let apps = crate::apps(spell);
+    ensure!(
+        apps.iter().all(|app| app.tag != NFT),
+        "v16 Cardano spells cannot carry NFT charms"
+    );
+    let mut scripts: BTreeMap<&B32, ScriptHash> = BTreeMap::new();
+    for app in &apps {
+        if !scripts.contains_key(&app.vk) {
+            scripts.insert(&app.vk, v16_script_for_vk(v16_cardano_script, &app.vk)?.0);
+        }
+    }
+    let token_assets: Vec<(&App, PolicyId, AssetName)> = (apps.iter())
+        .filter(|app| app.tag == TOKEN)
+        .map(|app| (app, scripts[&app.vk], asset_name(app)))
+        .collect();
+
+    let no_charms = NormalizedCharms::new();
+    for (i, native_out) in tx.body.outputs.iter().enumerate() {
+        let spell_out = spell.tx.outs.get(i).unwrap_or(&no_charms);
+        let charms = charms(spell, spell_out);
+        let is_beamed_out = beamed_out_to_hash(spell, i as u32).is_some();
+
+        let non_token: Vec<&App> = charms.keys().filter(|app| app.tag != TOKEN).collect();
+        ensure!(
+            non_token.len() <= 1,
+            "output {i} carries more than one non-token app"
+        );
+        let paid_script = match native_out.address().payment_cred() {
+            Some(Credential::Script { hash, .. }) => Some(*hash),
+            _ => None,
+        };
+        match non_token.first() {
+            Some(app) => ensure!(
+                paid_script == Some(scripts[&app.vk]),
+                "output {i} must pay the v16 spend address of its non-token app"
+            ),
+            None => ensure!(
+                paid_script.is_none_or(|hash| !scripts.values().any(|s| *s == hash)),
+                "output {i} pays a v16 spend address without its non-token charm"
+            ),
+        }
+
+        let ma = &native_out.amount().multiasset;
+        for (app, policy, name) in &token_assets {
+            let expected = match charms.get(*app) {
+                Some(data) if !is_beamed_out => data
+                    .value::<u64>()
+                    .map_err(|e| anyhow!("output {i}: invalid token amount: {e}"))?,
+                _ => 0,
+            };
+            ensure!(
+                ma.get(policy, name).unwrap_or(0) == expected,
+                "output {i} must carry exactly {expected} units of {app}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Always-fail Plutus V3 script that locks retired pre-v16 CNTs.
+pub const PRE_V16_BURN_SCRIPT_BYTES: &[u8] = &hex!(
+    "587601010029800aba2aba1aab9eaab9dab9a48888966002646465300130053754003300700398038012444b30013370e9001001c4c8cc892818058009805980600098049baa0048acc004cdc3a40000071324a06eb8c028c024dd5002459007200e18031803800980300098019baa0068a4d13656400401"
+);
+
+pub const PRE_V16_BURN_SCRIPT_HASH: [u8; 28] =
+    hex!("0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313");
+
+/// `V16_CARDANO_SCRIPT` applied to `app_vk`: the script behind that app's minting policy and
+/// Scrolls spend address.
+pub fn v16_script_for_vk(
+    v16_cardano_script: &[u8],
+    app_vk: &B32,
+) -> anyhow::Result<(ScriptHash, PlutusV3Script)> {
+    let param_data = PlutusData::new_list(vec![PlutusData::new_bytes(app_vk.0.to_vec())]);
+    let program = uplc::tx::apply_params_to_script(&param_data.to_cbor_bytes(), v16_cardano_script)
+        .map_err(|e| anyhow!("could not apply app_vk to V16_CARDANO_SCRIPT: {e:?}"))?;
+    let script = PlutusV3Script::from_cbor_bytes(&program)
+        .map_err(|e| anyhow!("invalid applied V16_CARDANO_SCRIPT: {e}"))?;
+    Ok((script_hash(&script), script))
+}
+
+pub fn v16_policy_id(
+    v16_cardano_script: &[u8],
+    app: &App,
+) -> anyhow::Result<(PolicyId, PlutusV3Script)> {
+    v16_script_for_vk(v16_cardano_script, &app.vk)
 }
 
 /// This script is parameterized with app VK for every token, NFT or spending contract.
@@ -466,8 +675,13 @@ fn spell_with_committed_ins_and_coins(
     // Restore the original order using permutation
     let original_ins: Vec<UtxoId> = permutation
         .iter()
-        .map(|&pos| tx_ins[pos as usize].clone())
-        .collect();
+        .map(|&pos| {
+            tx_ins
+                .get(pos as usize)
+                .cloned()
+                .ok_or_else(|| anyhow!("input permutation index {pos} is out of range"))
+        })
+        .collect::<anyhow::Result<_>>()?;
 
     let mut spell = spell;
     spell.tx.ins = Some(original_ins);
@@ -544,8 +758,16 @@ pub fn tx_hash(tx_id: TxId) -> TransactionHash {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charms_data::B32;
+    use crate::{V15, finality::FinalityVkeys, tx::test_falcon};
+    use charms_data::{B32, SCROLL};
+    use cml_chain::{
+        Value,
+        address::EnterpriseAddress,
+        crypto::{Ed25519KeyHash, Ed25519Signature, Vkey, Vkeywitness},
+        transaction::{TransactionBody, TransactionInput, TransactionWitnessSet},
+    };
     use cml_core::serialization::RawBytesEncoding;
+    use ed25519_dalek::{Signer, SigningKey};
     use std::str::FromStr;
     use uplc::ast::{DeBruijn, Program};
 
@@ -946,5 +1168,490 @@ mod tests {
         eprintln!("");
         eprintln!("Flat bytes length: {}", flat_bytes.len());
         eprintln!("CBOR bytes length: {}", cbor_bytes.len());
+    }
+
+    #[test]
+    fn pre_v16_burn_script_hash_matches_its_bytes() {
+        let script = PlutusV3Script::from_cbor_bytes(PRE_V16_BURN_SCRIPT_BYTES).unwrap();
+        assert_eq!(
+            script_hash(&script).to_raw_bytes(),
+            PRE_V16_BURN_SCRIPT_HASH
+        );
+    }
+
+    #[test]
+    fn the_original_body_hash_keeps_non_canonical_cbor() {
+        let raw = [
+            hex!("84a30081825820").as_slice(),
+            &[0x41; 32],
+            &hex!("00018182581d61"),
+            &[0x51; 28],
+            &hex!("1a000f4240"),
+            &hex!("021a0000000a"),
+            &hex!("a0f5f6"),
+        ]
+        .concat();
+        let tx = Transaction::from_cbor_bytes(&raw).unwrap();
+        let body = &raw[1..raw.len() - 3];
+        let expected = *Hasher::<256>::hash(body);
+        assert_eq!(tx.to_cbor_bytes(), raw);
+        assert_eq!(original_tx_body_hash_from_raw(&raw).unwrap(), expected);
+        assert_eq!(original_tx_body_hash(&tx), expected);
+        assert_ne!(
+            *Hasher::<256>::hash(&tx.body.to_canonical_cbor_bytes()),
+            expected,
+            "the fee is not minimally encoded"
+        );
+    }
+
+    #[test]
+    fn exactly_one_of_the_last_two_outputs_carries_the_spell_datum() {
+        let plain = || output(key_address(1), MultiAsset::new());
+        let datum = |byte: u8| datum_output(&vec![byte]);
+        let read = |outputs: Vec<TransactionOutput>| extract_single_bytes_datum(&outputs);
+
+        assert_eq!(
+            read(vec![plain(), datum(1)]).unwrap(),
+            util::write(&vec![1u8]).unwrap()
+        );
+        assert_eq!(
+            read(vec![datum(1), plain()]).unwrap(),
+            util::write(&vec![1u8]).unwrap()
+        );
+        let err = read(vec![datum(1), datum(2)]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "both of the last two outputs carry a bytes datum"
+        );
+        let err = read(vec![datum(1), plain(), plain()]).unwrap_err();
+        assert_eq!(err.to_string(), "Transaction has no spell output");
+        assert!(read(vec![]).is_err());
+    }
+
+    fn cosigner() -> SigningKey {
+        SigningKey::from_bytes(&[0x21; 32])
+    }
+
+    fn vkey_hash(key: &SigningKey) -> [u8; 28] {
+        *Hasher::<224>::hash(key.verifying_key().as_bytes())
+    }
+
+    /// The test Falcon key, [`cosigner`], and the unparameterized main script standing in for
+    /// `V16_CARDANO_SCRIPT`.
+    fn v16_pins() -> VerificationPins {
+        VerificationPins {
+            cardano_vkey_hash: vkey_hash(&cosigner()),
+            v16_cardano_script: UNPARAMETERIZED_MAIN_SCRIPT.to_vec(),
+            ..test_falcon::pins()
+        }
+    }
+
+    fn token_app() -> App {
+        App {
+            tag: TOKEN,
+            identity: B32([0x31; 32]),
+            vk: B32([0x32; 32]),
+        }
+    }
+
+    fn scroll_app(seed: u8) -> App {
+        App {
+            tag: SCROLL,
+            identity: B32([seed; 32]),
+            vk: B32([seed + 1; 32]),
+        }
+    }
+
+    fn key_address(seed: u8) -> Address {
+        let hash = Ed25519KeyHash::from_raw_bytes(&[seed; 28]).unwrap();
+        EnterpriseAddress::new(0, Credential::new_pub_key(hash)).to_address()
+    }
+
+    fn spend_address(app: &App) -> Address {
+        let (hash, _) = v16_script_for_vk(UNPARAMETERIZED_MAIN_SCRIPT, &app.vk).unwrap();
+        EnterpriseAddress::new(0, Credential::new_script(hash)).to_address()
+    }
+
+    fn v16_tokens(app: &App, amount: u64) -> MultiAsset {
+        let mut multiasset = MultiAsset::new();
+        let (policy, _) = v16_policy_id(UNPARAMETERIZED_MAIN_SCRIPT, app).unwrap();
+        multiasset.set(policy, asset_name(app), amount);
+        multiasset
+    }
+
+    fn output(address: Address, multiasset: MultiAsset) -> TransactionOutput {
+        TransactionOutput::new(address, Value::new(2_000_000, multiasset), None, None)
+    }
+
+    fn datum_output(datum: &impl serde::Serialize) -> TransactionOutput {
+        let bytes = PlutusData::new_bytes(util::write(datum).unwrap());
+        TransactionOutput::new(
+            key_address(9),
+            Value::from(1_000_000u64),
+            Some(DatumOption::new_datum(bytes)),
+            None,
+        )
+    }
+
+    fn unsigned_tx(n_inputs: usize, outputs: Vec<TransactionOutput>) -> Transaction {
+        let inputs: Vec<TransactionInput> = (0..n_inputs as u64)
+            .map(|i| TransactionInput::new(TransactionHash::from([0x41; 32]), i))
+            .collect();
+        let mut body = TransactionBody::new(inputs.into(), outputs, 200_000);
+        let signer = Ed25519KeyHash::from_raw_bytes(&vkey_hash(&cosigner())).unwrap();
+        body.required_signers = Some(vec![signer].into());
+        Transaction::new(body, TransactionWitnessSet::new(), true, None)
+    }
+
+    fn cosign(tx: &mut Transaction, key: &SigningKey) {
+        let signature = key.sign(&original_tx_body_hash(tx));
+        let witness = Vkeywitness::new(
+            Vkey::from_raw_bytes(key.verifying_key().as_bytes()).unwrap(),
+            Ed25519Signature::from_raw_bytes(&signature.to_bytes()).unwrap(),
+        );
+        tx.witness_set.vkeywitnesses = Some(vec![witness].into());
+    }
+
+    fn carrying(
+        spell: &NormalizedSpell,
+        outputs: &[TransactionOutput],
+        permutation: &[u32],
+        proof: Proof,
+    ) -> Transaction {
+        let carried: V16Carried = (spell.clone(), proof, permutation.to_vec());
+        let mut outputs = outputs.to_vec();
+        outputs.push(datum_output(&carried));
+        unsigned_tx(permutation.len(), outputs)
+    }
+
+    /// `outputs` plus a trailing datum output carrying `spell` and its proof under spell VK
+    /// `[0; 32]`, cosigned by [`cosigner`].
+    fn v16_tx(spell: &NormalizedSpell, outputs: Vec<TransactionOutput>) -> Transaction {
+        let unproven = CardanoTx::Simple(carrying(spell, &outputs, &[0], vec![]));
+        let committed = unproven.spell_for_display().unwrap();
+        let mut tx = carrying(
+            spell,
+            &outputs,
+            &[0],
+            test_falcon::prove(&[0; 32], &committed),
+        );
+        cosign(&mut tx, &cosigner());
+        tx
+    }
+
+    fn token_spell(amount: u64) -> NormalizedSpell {
+        let mut spell = NormalizedSpell::default();
+        spell.app_public_inputs.insert(token_app(), Data::empty());
+        spell.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&amount))])];
+        spell
+    }
+
+    fn token_out(amount: u64) -> TransactionOutput {
+        output(key_address(1), v16_tokens(&token_app(), amount))
+    }
+
+    #[test]
+    fn a_cosigned_v16_spell_verifies() {
+        let spell = token_spell(1000);
+        let tx = CardanoTx::Simple(v16_tx(&spell, vec![token_out(1000)]));
+        let pins = v16_pins();
+        let verified = tx
+            .extract_and_verify_spell_with_pins(&[0; 32], &pins)
+            .unwrap();
+        assert_eq!(verified.tx.ins, Some(tx.spell_ins()));
+        assert_eq!(verified.tx.outs, spell.tx.outs);
+        assert_eq!(verified.tx.coins.as_ref().map(Vec::len), Some(1));
+
+        let next_spell = NormalizedSpell::default();
+        let prev = tx
+            .virtual_spell_with_pins(&[0; 32], &next_spell, &pins)
+            .unwrap();
+        assert_eq!(prev.tx.outs, spell.tx.outs);
+        assert_eq!(prev.tx.coins.map(|coins| coins.len()), Some(2));
+    }
+
+    #[test]
+    fn a_non_token_charm_sits_alone_at_its_spend_address() {
+        let scroll = scroll_app(0x61);
+        let mut spell = token_spell(1000);
+        spell
+            .app_public_inputs
+            .insert(scroll.clone(), Data::empty());
+        let scroll_index = crate::apps(&spell)
+            .iter()
+            .position(|app| *app == scroll)
+            .unwrap();
+        let token_index = crate::apps(&spell)
+            .iter()
+            .position(|app| *app == token_app())
+            .unwrap();
+        spell.tx.outs = vec![NormalizedCharms::from([
+            (scroll_index as u32, Data::from(&7u64)),
+            (token_index as u32, Data::from(&1000u64)),
+        ])];
+        let at_spend = output(spend_address(&scroll), v16_tokens(&token_app(), 1000));
+        let tx = CardanoTx::Simple(v16_tx(&spell, vec![at_spend]));
+        let verified = tx
+            .extract_and_verify_spell_with_pins(&[0; 32], &v16_pins())
+            .unwrap();
+        assert_eq!(verified.tx.outs, spell.tx.outs);
+    }
+
+    /// Extraction fails with `expected`, and the transaction still yields the ledger-only token
+    /// virtual spell.
+    fn assert_rejected(tx: Transaction, pins: &VerificationPins, expected: &str) {
+        let tx = CardanoTx::Simple(tx);
+        let err = tx
+            .extract_and_verify_spell_with_pins(&[0; 32], pins)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(expected),
+            "`{err:#}` should mention `{expected}`"
+        );
+        let next_spell = token_spell(0);
+        assert_eq!(
+            tx.virtual_spell_with_pins(&[0; 32], &next_spell, pins)
+                .unwrap(),
+            tx.token_virtual_spell(&next_spell, pins).unwrap()
+        );
+    }
+
+    #[test]
+    fn v16_extraction_rejects_unsigned_or_noncompliant_transactions() {
+        let pins = v16_pins();
+        let spell = token_spell(1000);
+        let signed = || v16_tx(&spell, vec![token_out(1000)]);
+
+        assert_rejected(
+            v16_tx(&spell, vec![token_out(999)]),
+            &pins,
+            "output 0 must carry exactly 1000 units",
+        );
+        assert_rejected(
+            v16_tx(&spell, vec![token_out(1000), token_out(5)]),
+            &pins,
+            "output 1 must carry exactly 0 units",
+        );
+
+        let unpinned = VerificationPins {
+            cardano_vkey_hash: [0; 28],
+            ..v16_pins()
+        };
+        assert_rejected(signed(), &unpinned, "CARDANO_VKEY_HASH is not pinned");
+        let mut not_required = signed();
+        not_required.body.required_signers = None;
+        cosign(&mut not_required, &cosigner());
+        assert_rejected(not_required, &pins, "is not a required signer");
+        let mut mutated = signed();
+        mutated.body.fee += 1;
+        assert_rejected(mutated, &pins, "no valid CARDANO_VKEY witness");
+        let mut wrong_key = signed();
+        cosign(&mut wrong_key, &SigningKey::from_bytes(&[0x22; 32]));
+        assert_rejected(wrong_key, &pins, "no valid CARDANO_VKEY witness");
+
+        let no_script = VerificationPins {
+            v16_cardano_script: Vec::new(),
+            ..v16_pins()
+        };
+        assert_rejected(signed(), &no_script, "V16_CARDANO_SCRIPT is not pinned");
+        let no_falcon = VerificationPins {
+            v16_falcon_pubkey: None,
+            ..v16_pins()
+        };
+        assert_rejected(signed(), &no_falcon, "no v16 Falcon public key");
+
+        let mut forged = carrying(
+            &spell,
+            &[token_out(1000)],
+            &[0],
+            test_falcon::prove(&[0; 32], &token_spell(1)),
+        );
+        cosign(&mut forged, &cosigner());
+        assert_rejected(forged, &pins, "could not verify v16 spell proof");
+    }
+
+    #[test]
+    fn v16_extraction_rejects_malformed_datums() {
+        let pins = v16_pins();
+        let spell = token_spell(1000);
+
+        let mut two_inputs = carrying(&spell, &[token_out(1000)], &[0, 0], vec![]);
+        cosign(&mut two_inputs, &cosigner());
+        assert_rejected(two_inputs, &pins, "bijection");
+
+        let mut pair = unsigned_tx(
+            1,
+            vec![token_out(1000), datum_output(&(&spell, Vec::<u8>::new()))],
+        );
+        cosign(&mut pair, &cosigner());
+        assert_rejected(pair, &pins, "must carry its input permutation in the datum");
+
+        let mut v15 = spell.clone();
+        v15.version = V15;
+        let mut old_triple = carrying(&v15, &[token_out(1000)], &[0], vec![]);
+        cosign(&mut old_triple, &cosigner());
+        assert_rejected(old_triple, &pins, "a 3-tuple datum must carry a v16 spell");
+
+        let mut ambiguous = v16_tx(&spell, vec![token_out(1000)]);
+        let extra = datum_output(&vec![0u8]);
+        ambiguous.body.outputs.push(extra);
+        cosign(&mut ambiguous, &cosigner());
+        assert_rejected(ambiguous, &pins, "both of the last two outputs");
+    }
+
+    #[test]
+    fn v16_extraction_enforces_the_cardano_output_rules() {
+        let pins = v16_pins();
+        let scroll = scroll_app(0x61);
+        let other = scroll_app(0x71);
+        let with_apps = |apps: &[&App]| {
+            let mut spell = NormalizedSpell::default();
+            for app in apps {
+                spell
+                    .app_public_inputs
+                    .insert((*app).clone(), Data::empty());
+            }
+            spell.tx.outs = vec![
+                (0..apps.len() as u32)
+                    .map(|i| (i, Data::from(&1u64)))
+                    .collect(),
+            ];
+            spell
+        };
+
+        let nft = App {
+            tag: NFT,
+            ..token_app()
+        };
+        let nft_spell = with_apps(&[&nft]);
+        assert_rejected(
+            v16_tx(&nft_spell, vec![output(key_address(1), MultiAsset::new())]),
+            &pins,
+            "cannot carry NFT charms",
+        );
+
+        let both = with_apps(&[&scroll, &other]);
+        assert_rejected(
+            v16_tx(
+                &both,
+                vec![output(spend_address(&scroll), MultiAsset::new())],
+            ),
+            &pins,
+            "more than one non-token app",
+        );
+
+        let lone = with_apps(&[&scroll]);
+        assert_rejected(
+            v16_tx(&lone, vec![output(key_address(1), MultiAsset::new())]),
+            &pins,
+            "must pay the v16 spend address of its non-token app",
+        );
+        assert_rejected(
+            v16_tx(
+                &lone,
+                vec![output(spend_address(&other), MultiAsset::new())],
+            ),
+            &pins,
+            "must pay the v16 spend address of its non-token app",
+        );
+        assert_rejected(
+            v16_tx(
+                &lone,
+                vec![
+                    output(spend_address(&scroll), MultiAsset::new()),
+                    output(spend_address(&scroll), MultiAsset::new()),
+                ],
+            ),
+            &pins,
+            "output 1 pays a v16 spend address without its non-token charm",
+        );
+    }
+
+    #[test]
+    fn a_plain_transfer_yields_ledger_token_charms_only() {
+        let token = token_app();
+        let scroll = scroll_app(0x61);
+        let mut next_spell = NormalizedSpell::default();
+        next_spell
+            .app_public_inputs
+            .insert(token.clone(), Data::empty());
+        next_spell
+            .app_public_inputs
+            .insert(scroll.clone(), Data::empty());
+        let apps = crate::apps(&next_spell);
+        let token_index = apps.iter().position(|app| *app == token).unwrap() as u32;
+
+        let mut claimed = next_spell.clone();
+        claimed.tx.outs = vec![NormalizedCharms::from([
+            (0, Data::from(&9u64)),
+            (1, Data::from(&9u64)),
+        ])];
+        let mut tokens = v16_tokens(&token, 7);
+        tokens.set(policy_id(&token).0, asset_name(&token), 3);
+        let tx = CardanoTx::Simple(carrying(
+            &claimed,
+            &[output(spend_address(&scroll), tokens)],
+            &[0],
+            vec![0; 1280],
+        ));
+
+        let pins = v16_pins();
+        let virtual_spell = tx
+            .virtual_spell_with_pins(&[0; 32], &next_spell, &pins)
+            .unwrap();
+        assert_eq!(virtual_spell.tx.ins, Some(tx.spell_ins()));
+        assert_eq!(
+            virtual_spell.tx.outs,
+            vec![
+                NormalizedCharms::from([(token_index, Data::from(&10u64))]),
+                NormalizedCharms::new(),
+            ]
+        );
+
+        let pre_v16_only = VerificationPins::default();
+        let virtual_spell = tx
+            .virtual_spell_with_pins(&[0; 32], &next_spell, &pre_v16_only)
+            .unwrap();
+        assert_eq!(
+            virtual_spell.tx.outs[0],
+            NormalizedCharms::from([(token_index, Data::from(&3u64))])
+        );
+    }
+
+    #[test]
+    fn a_finality_cert_signs_the_original_body_hash() {
+        let tx = unsigned_tx(1, vec![output(key_address(1), MultiAsset::new())]);
+        let canister = SigningKey::from_bytes(&[0x23; 32]);
+        let message = cardano_finality_message(&original_tx_body_hash(&tx));
+        let signature = canister.sign(&message).to_bytes();
+        let pins = VerificationPins {
+            finality_vkeys: FinalityVkeys {
+                cardano: canister.verifying_key().to_bytes(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let certified = CardanoTx::WithFinalityCert {
+            tx: tx.clone(),
+            signature,
+        };
+        assert!(certified.proven_final_with_pins(&pins));
+        assert!(!certified.proven_final_with_pins(&VerificationPins::default()));
+        assert!(!CardanoTx::Simple(tx.clone()).proven_final_with_pins(&pins));
+        let mut forged = signature;
+        forged[0] ^= 1;
+        let forged = CardanoTx::WithFinalityCert {
+            tx: tx.clone(),
+            signature: forged,
+        };
+        assert!(!forged.proven_final_with_pins(&pins));
+
+        let json = serde_json::to_string(&certified).unwrap();
+        let decoded: CardanoTx = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            CardanoTx::WithFinalityCert { signature: s, .. } if s == signature
+        ));
     }
 }

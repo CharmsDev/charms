@@ -21,10 +21,13 @@ function main() {
 
     const tx = JSON.parse(fs.readFileSync(txJsonPath, 'utf8'));
 
-    // Invoke the wasm function extractAndVerifySpell
-    const res = wasm.extractAndVerifySpell(tx, true);
+    // The fixture is a released v12 spell. Its Groth16 proof verifies only in `pre-v16-groth16`
+    // builds, which this Wasm build is not.
+    assert.throws(() => wasm.extractAndVerifySpell(tx), (err) => {
+        console.log('rejected: %s', err);
+        return String(err).includes('pre-v16-groth16');
+    });
     console.log('[extractAndVerifySpell.test] OK');
-    console.log('%o', res);
 }
 
 if (require.main === module) {
