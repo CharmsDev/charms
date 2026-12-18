@@ -183,7 +183,7 @@ pin cardano_vkey_hash "$(printf '%s' "$CARDANO_VKEY" | xxd -r -p | b2sum -l 224 
 
 ### 5. Compile the Cardano validator and deploy the finality canisters
 
-Compile `V16_CARDANO_SCRIPT` with `CARDANO_VKEY_HASH` hardcoded. Write the blueprint to `plutus-mainnet.json`, so the committed `plutus.json` keeps the zero placeholder for local checks.
+Compile `V16_CARDANO_SCRIPT` with `CARDANO_VKEY_HASH` hardcoded. Write the blueprint to `plutus-mainnet.json` so local `aiken build` runs keep using the default zero placeholder.
 
 ```bash
 cd cardano
@@ -195,7 +195,7 @@ cd ..
 pin v16_cardano_script "$(jq -r '.validators[] | select(.title == "v16_charms.v16_charms.mint") | .compiledCode' cardano/plutus-mainnet.json)"
 ```
 
-Every `pre_v16_burn` entry must still print `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313`. Every `v16_charms` entry must print a hash other than `1aaa6463c127ca8e743d8748262458c2ec07aa915a367639cff490f6`, which is the placeholder build in `cardano/plutus.json`.
+Every `pre_v16_burn` entry must still print `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313`. Every `v16_charms` entry must print a hash other than `1aaa6463c127ca8e743d8748262458c2ec07aa915a367639cff490f6`, which is the default zero-hash placeholder build.
 
 Deploy the three finality canisters. Each one derives its Ed25519 key from its canister ID. The spell checker compiles these keys in permanently, so never delete these canisters. Upgrade them in place only.
 

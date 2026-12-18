@@ -538,15 +538,18 @@ pub(crate) mod test_transport {
         }
     }
 
-    /// The `v16_charms` validator of `cardano/plutus.json`, built with a zero
-    /// `cardano_vkey_hash`.
+    /// Compiled `v16_charms` Plutus V3 validator built with a zero `cardano_vkey_hash`.
     pub fn v16_cardano_script() -> Vec<u8> {
-        let blueprint: Value =
-            serde_json::from_str(include_str!("../../cardano/plutus.json")).unwrap();
-        let validator = (blueprint["validators"].as_array().unwrap().iter())
-            .find(|v| v["title"] == "v16_charms.v16_charms.mint")
-            .unwrap();
-        hex::decode(validator["compiledCode"].as_str().unwrap()).unwrap()
+        hex::decode(
+            "590110010100229800aba2aba1aab9faab9eaab9dab9a9bae002488888896600264646530013006\
+             37540032232330010010032259800800c528456600266e3cdd71806800801c528c4cc008008c038\
+             00500920189180518059805980598059805980598059805800cc02400e6012004911112cc004cdc\
+             3a400000b1323300537586008601a6ea800d2211c00000000000000000000000000000000000000\
+             00000000000000000000375c601c60186ea801a2b30013370e9001002c4c8cc88cc01cdd6180318\
+             079baa00548811c0000000000000000000000000000000000000000000000000000000000300f00\
+             1300f3010001300c375400d164028805060106012002601000260086ea802229344d95900201",
+        )
+        .unwrap()
     }
 
     /// Pins under which [`FakeTeeVm`] attestations and proofs verify.
