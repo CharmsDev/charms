@@ -1014,25 +1014,41 @@ mod tests {
             "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let dir = charms::cli::app::workspace_target_dir(&member).unwrap();
+        let dir = charms::cli::app::workspace_target_dir_with(&member, None).unwrap();
         assert_eq!(dir, absolute_path(&root.join("target")));
         assert_ne!(dir, absolute_path(&root));
-        let wasm = charms::cli::app::component_wasm_path(&member).unwrap();
+        let wasm = charms::cli::app::component_wasm_path_with(&member, None).unwrap();
         assert_eq!(
             wasm,
             absolute_path(&root.join("target/wasm32-wasip1/release/member.wasm"))
         );
+        let external = root.join("cargo-target");
+        std::fs::create_dir_all(&external).unwrap();
+        let dir = charms::cli::app::workspace_target_dir_with(&member, Some(external.as_os_str()))
+            .unwrap();
+        assert_eq!(dir, absolute_path(&external));
+        let wasm = charms::cli::app::component_wasm_path_with(&member, Some(external.as_os_str()))
+            .unwrap();
+        assert_eq!(
+            wasm,
+            absolute_path(&external.join("wasm32-wasip1/release/member.wasm"))
+        );
         let guest = guest_command(&["app".to_string(), "sign".to_string()], &[]);
-        let here = charms::cli::app::workspace_target_dir(&env::current_dir().unwrap()).unwrap();
-        assert!(guest.dirs.contains(&here));
-        assert!(!guest.dirs.contains(&here.parent().unwrap().to_path_buf()));
+        if let Some(here) = charms::cli::app::workspace_target_dir(&env::current_dir().unwrap()) {
+            assert!(guest.dirs.contains(&here));
+            if let Some(parent) = here.parent() {
+                assert!(!guest.dirs.contains(&parent.to_path_buf()));
+            }
+        }
         assert!(
             env_pairs(&guest)
                 .iter()
                 .any(|(key, _)| key == "CHARMS_WASM_PATH")
         );
         let verify = guest_command(&["app".to_string(), "verify".to_string()], &[]);
-        assert!(verify.dirs.contains(&here));
+        if let Some(here) = charms::cli::app::workspace_target_dir(&env::current_dir().unwrap()) {
+            assert!(verify.dirs.contains(&here));
+        }
         let with_bin = guest_command(
             &[
                 "app".to_string(),

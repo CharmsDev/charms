@@ -113,23 +113,58 @@ fn package_name(cargo_toml: &[u8]) -> Result<String> {
 
 /// Wasm path `app sign` and `app verify` open when `--bin` is omitted.
 /// The host reads the manifests. The component receives only this path.
+/// `CARGO_TARGET_DIR` replaces the workspace `target` directory.
 pub fn component_wasm_path(start: &Path) -> Option<PathBuf> {
+    component_wasm_path_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+pub fn component_wasm_path_with(
+    start: &Path,
+    cargo_target_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     let name = package_name(&fs::read(start.join("Cargo.toml")).ok()?).ok()?;
-    let root = find_workspace_root(&crate::utils::resolve_user_path(start)).ok()?;
+    let target = target_dir_path(start, cargo_target_dir)?;
     Some(
-        root.join("target/wasm32-wasip1/release")
+        target
+            .join("wasm32-wasip1/release")
             .join(format!("{name}.wasm")),
     )
 }
 
 /// The shared `target` directory, not the workspace root.
+/// `CARGO_TARGET_DIR`, when set, is that directory.
 pub fn workspace_target_dir(start: &Path) -> Option<PathBuf> {
+    workspace_target_dir_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
+}
+
+pub fn workspace_target_dir_with(
+    start: &Path,
+    cargo_target_dir: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let target = target_dir_path(start, cargo_target_dir)?;
+    target.is_dir().then_some(target)
+}
+
+fn target_dir_path(start: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(raw) = cargo_target_dir.filter(|raw| !raw.is_empty()) {
+        let path = PathBuf::from(raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().ok()?.join(path)
+        };
+        let path = crate::utils::resolve_user_path(&path);
+        if path.as_os_str().is_empty() || path == Path::new("/") {
+            return None;
+        }
+        return Some(path);
+    }
     let root = find_workspace_root(&crate::utils::resolve_user_path(start)).ok()?;
     let target = root.join("target");
-    if target.is_dir() && target != Path::new("/") {
-        Some(target)
-    } else {
+    if target.as_os_str().is_empty() || target == Path::new("/") {
         None
+    } else {
+        Some(target)
     }
 }
 
