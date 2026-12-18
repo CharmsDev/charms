@@ -241,8 +241,8 @@ fn parse_verifying_key(buf: &[u8]) -> anyhow::Result<VerifyingKey<Bn254>> {
 mod tests {
     use super::*;
     use crate::{
-        NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V4, V8, V10, V12, V14, V15, V16,
-        bitcoin_tx, cardano_tx,
+        NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V2, V3, V4, V6, V7, V8, V9, V10, V11,
+        V12, V13, V14, V15, V16, bitcoin_tx, cardano_tx,
         tx::{
             EnchantedTx, Tx, UnsupportedSpellVersion, V0_GROTH16_VK_BYTES, VerificationPins,
             spell_vk, test_falcon, to_serialized_pv, verify_spell_proof,
@@ -423,6 +423,45 @@ mod tests {
             assert_eq!(spell.version, version);
             assert_eq!(spell, r.spell);
             verify_snark_proof(&r.proof, &r.public_values(), &r.program_vk, version).unwrap();
+        }
+    }
+
+    #[test]
+    fn real_pre_v16_transactions_verify() {
+        let fixtures = [
+            (
+                include_str!("../testdata/pre-v16/bitcoin-v1-testnet4.json"),
+                V1,
+            ),
+            (
+                include_str!("../testdata/pre-v16/bitcoin-v2-testnet4.json"),
+                V2,
+            ),
+            (include_str!("../testdata/pre-v16/bitcoin-v3.json"), V3),
+            (include_str!("../testdata/pre-v16/bitcoin-v4.json"), V4),
+            (include_str!("../testdata/pre-v16/bitcoin-v6.json"), V6),
+            (include_str!("../testdata/pre-v16/bitcoin-v7.json"), V7),
+            (include_str!("../testdata/bitcoin-v8-tx.json"), V8),
+            (include_str!("../testdata/pre-v16/bitcoin-v9.json"), V9),
+            (include_str!("../testdata/pre-v16/bitcoin-v10.json"), V10),
+            (include_str!("../testdata/pre-v16/bitcoin-v11.json"), V11),
+            (include_str!("../testdata/pre-v16/bitcoin-v12.json"), V12),
+            (include_str!("../testdata/pre-v16/bitcoin-v13.json"), V13),
+            (include_str!("../testdata/pre-v16/bitcoin-v14.json"), V14),
+            (include_str!("../testdata/pre-v16/bitcoin-v15.json"), V15),
+        ];
+        for (json, version) in fixtures {
+            let (tx, released) = released(json);
+            let spell = tx.extract_and_verify_spell(&[0; 32]).unwrap();
+            assert_eq!(spell.version, version);
+            assert_eq!(spell, released.spell);
+            verify_snark_proof(
+                &released.proof,
+                &released.public_values(),
+                &released.program_vk,
+                version,
+            )
+            .unwrap();
         }
     }
 
