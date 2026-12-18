@@ -288,8 +288,6 @@ pub fn well_formed(
                 .all(|&i| i < spell.app_public_inputs.len() as u32)
         })
     });
-    // check that UTXOs we're spending or referencing in this tx
-    // are created by pre-req transactions (a coinbase-hosted spell's only input has none)
     let Some(tx_ins) = &spell.tx.ins else {
         eprintln!("no tx.ins");
         return false;

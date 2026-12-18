@@ -1,8 +1,4 @@
-# Aiken compilation artifacts
 artifacts/
-# Aiken's project working directory
 build/
-# Aiken's default documentation export
 docs/
-# Generated blueprint (v16_charms is compiled with revealed CARDANO_VKEY_HASH at deploy)
 plutus.json

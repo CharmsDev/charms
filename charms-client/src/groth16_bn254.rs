@@ -278,7 +278,6 @@ mod tests {
         let mut program_vk = v.program_vk;
         program_vk[31] ^= 1;
         assert!(verify_snark_proof(&v.proof, &v.public_values, &program_vk, V15).is_err());
-        // V12 shares the gnark v6 layout but pins a different Groth16 VK and VK root.
         assert!(verify_snark_proof(&v.proof, &v.public_values, &v.program_vk, V12).is_err());
     }
 
@@ -326,7 +325,6 @@ mod tests {
     fn non_canonical_field_elements_are_rejected() {
         let v = v15_vector();
         let mut proof = v.proof.clone();
-        // A's x coordinate replaced by the base field modulus itself.
         let modulus = hex!("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47");
         proof[VK_HASH_PREFIX_LENGTH + 96..VK_HASH_PREFIX_LENGTH + 128].copy_from_slice(&modulus);
         let err = verify_snark_proof(&proof, &v.public_values, &v.program_vk, V15).unwrap_err();
@@ -340,7 +338,6 @@ mod tests {
     fn off_curve_points_are_rejected() {
         let v = v15_vector();
         let mut proof = v.proof.clone();
-        // Bump A's y coordinate by one: still canonical, no longer on the curve.
         let i = VK_HASH_PREFIX_LENGTH + 96 + 63;
         proof[i] = proof[i].wrapping_add(1);
         let err = verify_snark_proof(&proof, &v.public_values, &v.program_vk, V15).unwrap_err();

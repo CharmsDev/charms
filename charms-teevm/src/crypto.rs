@@ -331,7 +331,6 @@ mod tests {
         hex::encode(Sha256::digest(bytes))
     }
 
-    /// teeVM's Falcon key pair for a 32-byte seed.
     fn teevm_keypair(seed: [u8; 32]) -> KeyPair {
         keygen_falcon_1024(&mut ChaCha20Rng::from_seed(seed))
     }

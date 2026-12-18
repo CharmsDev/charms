@@ -751,7 +751,6 @@ mod tests {
         multiasset
     }
 
-    /// Lovelace in equals lovelace out plus the fee.
     fn assert_balanced(tx: &Transaction, prev_txs: &BTreeMap<TxId, Tx>) {
         let spent: u64 = (tx.body.inputs.iter())
             .map(|input| {

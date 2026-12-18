@@ -90,7 +90,6 @@ fn nft() -> App {
     }
 }
 
-/// Reference NFT data.
 #[derive(Serialize, Clone)]
 struct Meta {
     name: String,
@@ -438,7 +437,6 @@ fn a_released_pre_v16_spell_verifies_with_groth16() {
         .unwrap()
         .clone();
 
-    // It has no reference NFT, which is checked only once the spell verifies.
     assert_rejected(
         process(&stdin(app.clone(), certified(tx.clone())), &pins()),
         "does not create the reference NFT",

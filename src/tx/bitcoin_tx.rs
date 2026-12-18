@@ -227,7 +227,6 @@ pub(crate) fn change_script(
     }
 }
 
-/// Mainnet, testnet4 or regtest.
 pub(crate) fn bitcoin_network(
     address: &bitcoin::Address<bitcoin::address::NetworkUnchecked>,
 ) -> Option<Network> {

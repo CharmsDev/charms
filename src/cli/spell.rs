@@ -191,8 +191,6 @@ impl SpellCli {
         };
 
         if payload {
-            // The emitted payload matches what `charms server` proves. Scrolls outputs keep an
-            // empty `dest` until the prover fills it from teeVM.
             adjust_coin_contents(&mut request.spell, chain)?;
             match format {
                 Output::Json => println!("{}", serde_json::to_string(&request)?),
@@ -352,8 +350,6 @@ impl Check for SpellCli {
             }),
         };
 
-        // `spell check` makes no teeVM call, so Scrolls outputs have no key attestations yet.
-        // `spell prove` fetches them.
         let input = charms_client::SpellProverInput {
             self_spell_vk: SPELL_VK,
             prev_txs: prev_txs.clone(),

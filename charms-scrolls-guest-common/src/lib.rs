@@ -49,12 +49,10 @@ pub fn verify_and_sighash(
     pins: &ScrollsPins,
     chain: ScrollsChain,
 ) -> anyhow::Result<[u8; 32]> {
-    // 1. Pins.
     ensure!(pins.spell_vk != [0; 32], "SPELL_VK is not pinned");
     let falcon_pubkey =
         (pins.v16_falcon_pubkey.clone()).context("V16_FALCON_PUBKEY is not pinned")?;
 
-    // 2. Decode.
     let input: ScrollsSpendInput =
         util::read(stdin).context("could not decode ScrollsSpendInput")?;
     let spending_tx: Transaction =
@@ -62,7 +60,6 @@ pub fn verify_and_sighash(
     let creating_tx: Transaction =
         deserialize(&input.creating_tx).context("could not decode creating_tx")?;
 
-    // 3. The Scrolls input and the prevouts of every input.
     let index = input.input_index as usize;
     ensure!(
         index < spending_tx.input.len(),
@@ -73,7 +70,6 @@ pub fn verify_and_sighash(
         "prevouts must list every input of spending_tx"
     );
 
-    // 4. A coinbase creator needs a BIP34 height for its signing nonce.
     let first = creating_tx
         .input
         .first()
@@ -86,7 +82,6 @@ pub fn verify_and_sighash(
         extract_coinbase_height(first.script_sig.as_bytes())?;
     }
 
-    // 5. `creating_tx` created the Scrolls input, as `prevouts` says.
     let outpoint = spending_tx.input[index].previous_output;
     ensure!(
         creating_tx.compute_txid() == outpoint.txid,
@@ -105,7 +100,6 @@ pub fn verify_and_sighash(
         "prevouts[{index}] is not the output the Scrolls input spends"
     );
 
-    // 6. The Scrolls input pays `<P> OP_CHECKSIG` behind `NUMS_H`.
     let pubkey =
         XOnlyPublicKey::from_slice(&input.scrolls_pubkey).context("invalid scrolls_pubkey")?;
     ensure!(
@@ -113,7 +107,6 @@ pub fn verify_and_sighash(
         "the Scrolls input does not pay the Taproot output of scrolls_pubkey"
     );
 
-    // 7. One spell `OP_RETURN`, carrying a v16 spell.
     let (spell, _) = parse_spell_and_proof_from_op_return(&spending_tx)?;
     ensure!(
         spell.version == CURRENT_VERSION,
@@ -121,8 +114,6 @@ pub fn verify_and_sighash(
         spell.version
     );
 
-    // 8-9. Fill inputs and coins from `spending_tx`, then verify the Falcon proof of
-    // `(SPELL_VK, spell)`.
     let tx = match chain {
         ScrollsChain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(spending_tx.clone())),
         ScrollsChain::Litecoin => Tx::from(LitecoinTx::new(spending_tx.clone())),
@@ -134,7 +125,6 @@ pub fn verify_and_sighash(
     tx.extract_and_verify_spell_with_pins(&pins.spell_vk, &verification)
         .context("the spending spell does not verify")?;
 
-    // 10. Sighash.
     scrolls_tapscript_sighash(&spending_tx, index, &prevouts, &pubkey)
 }
 

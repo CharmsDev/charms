@@ -12,7 +12,6 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.104"
-# Validate untrusted app Wasm binaries inside the TEE guest before execution.
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate", "pre-v16-groth16"] }
 charms-data = { path = "../charms-data", version = "16.0.0" }
 charms-teevm = { path = "../charms-teevm" }

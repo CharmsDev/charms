@@ -16,5 +16,4 @@ version = "v4.0.0"
 source = "github"
 
 [config.default]
-# Unfinalized placeholder for local checks. U4 step 5 compiles with the revealed CARDANO_VKEY_HASH.
 cardano_vkey_hash = { bytes = "00000000000000000000000000000000000000000000000000000000", encoding = "hex" }

@@ -16,7 +16,6 @@ if command -v rustup >/dev/null 2>&1; then
   rustup target add wasm32-wasip1 >/dev/null
 fi
 
-# crate:binary
 guests=(
   charms-spell-checker:charms-spell-checker
   charms-scrolls-bitcoin-guest:charms-scrolls-bitcoin-guest
