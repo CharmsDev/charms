@@ -716,7 +716,10 @@ mod tests {
             .remember(&header, &header, [8; 32], vec![6; 64]);
         let signature_bytes = written(&mut signed_memory, &quiet, &signed);
         let loaded = load(&signed_memory).unwrap().into_persisted();
-        assert_eq!(loaded.signatures.get(&[8; 32], &header).unwrap(), vec![6; 64]);
+        assert_eq!(
+            loaded.signatures.get(&[8; 32], &header).unwrap(),
+            vec![6; 64]
+        );
 
         assert_eq!(
             (
@@ -740,7 +743,11 @@ mod tests {
         let loaded = load(&signed_memory).unwrap().into_persisted();
         assert_eq!(loaded.store.unwrap().finalized_header.beacon().slot, 98);
         assert!(loaded.signatures.is_empty());
-        assert!(read_slot(&signed_memory, Slot::Signatures).unwrap().is_empty());
+        assert!(
+            read_slot(&signed_memory, Slot::Signatures)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use candid::{CandidType, Deserialize};
 use charms_data::{App, B32};
 use charms_lib::bitcoin_tx::BitcoinTx;
-use charms_lib::tx::{EnchantedTx, Tx};
+use charms_lib::tx::Tx;
 use getrandom::register_custom_getrandom;
 
 use ecdsa::{ethereum_address, signature_65};
@@ -129,14 +129,18 @@ fn decode_tx(bytes: &[u8]) -> Result<Tx, String> {
     charms_data::util::read(bytes).map_err(|e| format!("Input error: transaction: {e}"))
 }
 
+fn block_work_final(tx: &Tx) -> bool {
+    matches!(tx, Tx::Bitcoin(bitcoin) if bitcoin.verify_block_work_finality().is_ok())
+}
+
 #[cfg(not(test))]
 fn tx_is_final(tx: &Tx) -> bool {
-    tx.proven_final()
+    block_work_final(tx)
 }
 
 #[cfg(test)]
 fn tx_is_final(tx: &Tx) -> bool {
-    tx.proven_final() || tests::regtest_final(tx)
+    block_work_final(tx) || tests::regtest_final(tx)
 }
 
 fn open_spell(tx: &Tx) -> Result<charms_lib::NormalizedSpell, String> {
@@ -144,7 +148,7 @@ fn open_spell(tx: &Tx) -> Result<charms_lib::NormalizedSpell, String> {
     if tests::skip_spell_proof() {
         return tests::spell_from_tx(tx);
     }
-    extract_and_verify_spell(tx, false).map_err(|e| format!("Input error: {e}"))
+    extract_and_verify_spell(tx).map_err(|e| format!("Input error: {e}"))
 }
 
 async fn sign_digest(digest: &[u8; 32]) -> Result<[u8; 65], String> {
@@ -250,7 +254,7 @@ mod tests {
     use charms_lib::bitcoin_tx::{
         BitcoinTx, FINALITY_TARGET_BITS, parse_spell_and_proof_from_op_return,
     };
-    use charms_lib::{NormalizedCharms, NormalizedSpell};
+    use charms_lib::{CURRENT_VERSION, NormalizedCharms, NormalizedSpell};
     use k256::ecdsa::SigningKey;
     use serde::{Deserialize, Serialize};
     use std::cell::Cell;
@@ -670,17 +674,22 @@ mod tests {
 
     #[test]
     fn a_bad_spell_proof_is_rejected_before_signing() {
-        for spell_proof in [Vec::new(), vec![0xab; 100]] {
-            let err = block_on(sign_metadata(
-                token_app(),
-                final_tx_with_proof(&spell_with(Some(&example())), &spell_proof),
-            ))
-            .unwrap_err();
-            assert!(
-                err.starts_with("Input error: ") && err.contains("could not verify spell proof"),
-                "{err}"
-            );
-            assert_eq!(sign_calls(), 0);
+        for version in [CURRENT_VERSION - 1, CURRENT_VERSION] {
+            for spell_proof in [Vec::new(), vec![0xab; 100]] {
+                let mut spell = spell_with(Some(&example()));
+                spell.version = version;
+                let err = block_on(sign_metadata(
+                    token_app(),
+                    final_tx_with_proof(&spell, &spell_proof),
+                ))
+                .unwrap_err();
+                assert!(
+                    err.starts_with("Input error: ")
+                        && (err.contains("spell proof") || err.contains("Falcon public key")),
+                    "{err}"
+                );
+                assert_eq!(sign_calls(), 0);
+            }
         }
     }
 

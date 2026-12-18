@@ -1,0 +1,22 @@
+// Ed25519 signature over `cardano_finality_message(tx_body_hash)`.
+type FinalityCert = record { signature : blob; tx_body_hash : blob };
+// A Cardano transaction and the Mithril data proving it final.
+type FinalityProof = record {
+  // The raw transaction CBOR.
+  tx : blob;
+  // Mithril Cardano transactions proof JSON for `tx`, against a verified certificate.
+  transactions_proof : text;
+  // Mithril certificate JSON, in chain order, extending a verified certificate or starting at
+  // the genesis certificate.
+  certificates : vec text;
+};
+type Result = variant { Ok; Err : text };
+type Result_1 = variant { Ok : FinalityCert; Err : text };
+type Result_2 = variant { Ok : text; Err : text };
+service : {
+  // Verifies and caches Mithril certificate JSON, for chains too large for one `certify_final`.
+  add_certificates : (vec text) -> (Result);
+  certify_final : (FinalityProof) -> (Result_1);
+  is_verified : (text) -> (bool) query;
+  vkey : () -> (Result_2);
+}

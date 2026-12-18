@@ -1,0 +1,10 @@
+[package]
+name = "finality_pow"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = { version = "1.0.104" }
+bitcoin = { version = "0.32" }
+charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }

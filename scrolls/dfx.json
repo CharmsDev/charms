@@ -34,6 +34,21 @@
       "candid": "src/charms_metadata/charms_metadata.did",
       "package": "charms_metadata",
       "type": "rust"
+    },
+    "finality_bitcoin": {
+      "candid": "src/finality_bitcoin/finality_bitcoin.did",
+      "package": "finality_bitcoin",
+      "type": "rust"
+    },
+    "finality_litecoin": {
+      "candid": "src/finality_litecoin/finality_litecoin.did",
+      "package": "finality_litecoin",
+      "type": "rust"
+    },
+    "finality_cardano": {
+      "candid": "src/finality_cardano/finality_cardano.did",
+      "package": "finality_cardano",
+      "type": "rust"
     }
   },
   "defaults": {

@@ -46,12 +46,14 @@ dfx deploy --network ic
 
 ### Workspace Structure
 
-The Cargo workspace contains four crates (`scrolls-api` is excluded — it has its own workspace):
+The Cargo workspace contains these crates (`scrolls-api` is excluded — it has its own workspace):
 
 - **`src/scrolls_bitcoin/`** — ICP canister for Bitcoin transaction signing (P2WPKH, Secp256k1 ECDSA)
 - **`src/scrolls_cardano/`** — ICP canister for Cardano transaction signing (Ed25519 Schnorr)
 - **`src/scrolls_ethereum/`** — ICP canister that certifies Ethereum beam finality (Ed25519 Schnorr). Upgradeable, one controller. `helios-consensus-core` 0.11.1 is vendored at `vendor/helios-consensus-core`.
 - **`src/charms_metadata/`** — ICP canister. `sign_metadata` signs the CHIP-0020 digest of the app key, the Bitcoin block time, and `metadataHash` for the reference NFT of a tag-`t` app. Threshold ECDSA, key `key_1`, derivation path `["scrolls", "metadata"]`.
+- **`src/finality_bitcoin/`**, **`src/finality_litecoin/`** — ICP canisters whose `certify_final` checks a transaction's block (Merkle proofs, BIP34 coinbase height) and the proof-of-work on top of it, then signs `bitcoin_finality_message` / `litecoin_finality_message` (Ed25519 Schnorr, key `key_1`, path `["finality", "bitcoin" | "litecoin"]`). Shared checks live in `src/finality_pow/`.
+- **`src/finality_cardano/`** — ICP canister whose `certify_final` verifies a Mithril certificate chain back to the pinned mainnet genesis key, the transaction's Merkle inclusion and its depth, then signs `cardano_finality_message` (Ed25519 Schnorr, key `key_1`, path `["finality", "cardano"]`). Verified certificates are cached on the heap; `add_certificates` syncs long chains.
 - **`src/scrolls-api/`** — Cloudflare Workers HTTP API wrapping the Bitcoin canister (axum + ic-agent)
 
 ### Key Concepts

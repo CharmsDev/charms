@@ -1,0 +1,23 @@
+[package]
+name = "finality_bitcoin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = { version = "1.0.104" }
+bitcoin = { version = "0.32" }
+candid = { version = "0.10.39" }
+charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }
+finality_pow = { path = "../finality_pow" }
+getrandom = { version = "0.2", features = ["custom"] }
+hex = { version = "0.4.3" }
+ic-cdk = { version = "0.20.3" }
+ic-cdk-management-canister = { version = "0.3" }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2" }

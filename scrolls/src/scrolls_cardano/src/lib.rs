@@ -256,7 +256,7 @@ fn verify_tx(tx: &Tx) -> anyhow::Result<()> {
     }
 
     // Extract and verify the spell from the transaction
-    let spell = extract_and_verify_spell(tx, false)
+    let spell = extract_and_verify_spell(tx)
         .map_err(|e| anyhow!("Input error: extracting and verifying spell: {}", e))?;
 
     let Tx::Cardano(cardano_tx) = tx else {

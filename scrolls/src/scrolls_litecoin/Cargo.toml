@@ -13,7 +13,7 @@ bech32 = { version = "0.11.1" }
 bitcoin = { version = "0.32" }
 candid = { version = "0.10.39" }
 charms-data = { version = "16.0.0", path = "../../../charms-data" }
-charms-lib = { version = "16.0.0", path = "../../../charms-lib" }
+charms-lib = { version = "16.0.0", path = "../../../charms-lib", features = ["pre-v16-groth16", "spv"] }
 getrandom = { version = "0.2", features = ["custom"] }
 hex = { version = "0.4" }
 ic-cdk = { version = "0.20.3" }

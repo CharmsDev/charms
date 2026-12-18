@@ -1,0 +1,17 @@
+// Ed25519 signature over `litecoin_finality_message(txid, block_height)`.
+type FinalityCert = record { signature : blob; block_height : nat64 };
+// Consensus-encoded Litecoin data proving `tx` final: `coinbase_proof` places `coinbase_tx`
+// first in the block `tx_proof` places `tx` in, and `headers` extend that block.
+type FinalityProof = record {
+  tx : blob;
+  tx_proof : blob;
+  coinbase_proof : blob;
+  headers : vec blob;
+  coinbase_tx : blob;
+};
+type Result = variant { Ok : FinalityCert; Err : text };
+type Result_1 = variant { Ok : text; Err : text };
+service : {
+  certify_final : (FinalityProof) -> (Result);
+  vkey : () -> (Result_1);
+}
