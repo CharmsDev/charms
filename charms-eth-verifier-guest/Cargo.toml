@@ -30,5 +30,6 @@ sha3 = "0.10.8"
 codegen-units = 1
 lto = "fat"
 opt-level = 3
-strip = "debuginfo"
+strip = "symbols"
+panic = "abort"
 overflow-checks = true

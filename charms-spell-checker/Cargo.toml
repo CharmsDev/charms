@@ -35,6 +35,16 @@ sha2 = "0.10.9"
 [profile.release]
 codegen-units = 1
 lto = "fat"
-opt-level = 3
-strip = "debuginfo"
+opt-level = "z"
+strip = "symbols"
+panic = "abort"
 overflow-checks = true
+
+[profile.release.package.ark-ff]
+opt-level = 3
+
+[profile.release.package.ark-ec]
+opt-level = 3
+
+[profile.release.package.ark-bn254]
+opt-level = 3
