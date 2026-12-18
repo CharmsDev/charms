@@ -6,13 +6,9 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/../../../.." && pwd)
 
 FORWARDED_ENV=(
-  CHARMS_PROVE_API_URL
-  APP_SP1_PROVER
-  SPELL_SP1_PROVER
-  NETWORK_PRIVATE_KEY
-  NETWORK_RPC_URL
   RUST_LOG
   RUST_LOGGER
+  CHARMS_ICP_IDENTITY
 )
 
 if [[ -f /exec-daemon/tmux.portal.conf ]]; then
@@ -268,7 +264,7 @@ cmd_doctor() {
   expected=$(workspace_version)
   [[ -n "$expected" ]] || die "could not read [workspace.package] version from $REPO/Cargo.toml"
   actual=$("$bin" --version)
-  [[ "$actual" == "charms $expected" || "$actual" == "charms-prover $expected" ]] || die "version mismatch: binary says '$actual', Cargo.toml says $expected"
+  [[ "$actual" == "charms $expected" ]] || die "version mismatch: binary says '$actual', Cargo.toml says $expected"
   echo "run_id: $RUN_ID"
   echo "repo: $REPO"
   echo "binary: $bin"

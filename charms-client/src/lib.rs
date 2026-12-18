@@ -11,7 +11,6 @@ use charms_data::{
     VersionedApp, check, is_simple_transfer,
 };
 use charms_teevm::{SignatureScheme, types::PublicKeyAttestation};
-use const_format::formatcp;
 use hex_literal::hex;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
@@ -118,9 +117,6 @@ pub const V16: u32 = 16;
 
 /// Current version of the protocol.
 pub const CURRENT_VERSION: u32 = V16;
-
-pub const CHARMS_PROVE_API_URL: &'static str =
-    formatcp!("https://v{CURRENT_VERSION}.charms.dev/spells/prove");
 
 /// Source of a beamed input: the UTXO that beamed the charms, with an optional nonce.
 ///

@@ -1323,7 +1323,7 @@ This rebuild compiles a new wrapper because the wrapper hardcodes `SPELL_CHECKER
 
 Which spell versions an implementation accepts, and the `programVKey` for each, are part of that implementation's code. The first deployment accepts new spells of version 16 only. There is no version-15 deployment on mainnet. Its `programVKey` is `charms-lib`'s `SPELL_VK`. Its verifier is the stock Groth16 verifier. It still spends UTXOs created by version-15 spells, because that state is in `head` and `body`. It rejects a new spell whose version is 15. A later protocol bump is a new implementation plus `upgradeToAndCall(newImplementation, "")` from the admin. Token addresses and `ETHEREUM_CHARMS` stay on the proxy. A new proxy would change every token address and the guest constant. That is a new deployment, not an upgrade. `scrolls/BITCOIN-V16.md` is the deploy procedure for a `scrolls_bitcoin` wasm that verifies version 16.
 
-`charms-lib`'s `SPELL_VK` is the version-16 wrapper key. `CHARMS_PROVE_API_URL` is `https://v16.charms.dev/spells/prove`. The Cardano reference input is still the v15 protocol NFT, and the host still calls `scrolls_bitcoin_v15`. A version-16 Cardano spell's redeemer says `v16` against that NFT. Minting the v16 NFT and delegating the canister are later.
+`charms-lib`'s `SPELL_VK` is the version-16 wrapper key. The client calls teeVM directly. The Cardano reference input is still the v15 protocol NFT, and the host still calls `scrolls_bitcoin_v15`. A version-16 Cardano spell's redeemer says `v16` against that NFT. Minting the v16 NFT and delegating the canister are later.
 
 ## Edge cases
 

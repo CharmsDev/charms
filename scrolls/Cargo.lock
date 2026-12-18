@@ -1476,7 +1476,6 @@ dependencies = [
  "charms-teevm",
  "cml-chain",
  "cml-core",
- "const_format",
  "ed25519-dalek",
  "enum_dispatch",
  "hex",

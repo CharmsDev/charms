@@ -1,6 +1,6 @@
 # Check a spell
 
-`charms spell check` runs the spell's app contracts on this machine and prints the cycle counts. It does not generate a proof and it does not call the prove API.
+`charms spell check` runs the spell's app contracts on this machine and prints the cycle counts. It does not generate a proof and it does not call teeVM.
 
 ## Sub-features
 
@@ -9,7 +9,7 @@
 
 ## How to get to it (user POV)
 
-- Run `charms spell check --spell <file> [--app-bins <wasm>] [--private-inputs <file>] [--app-signatures <file>] [--prev-txs <hex>] [--beamed-from <yaml>] [--chain bitcoin|cardano|ethereum] [--mock]`.
+- Run `charms spell check --spell <file> [--app-bins <wasm>] [--private-inputs <file>] [--app-signatures <file>] [--prev-txs <hex>] [--beamed-from <yaml>] [--chain bitcoin|litecoin|cardano|ethereum]`.
 - Omit `--spell` to read the spell from stdin. The default path is `/dev/stdin`.
 
 ## Driving it with control-charms
@@ -41,5 +41,4 @@ app_public_inputs: {}
 - The protocol version in the file must be `16`.
 - Apps that are not simple transfers need `--app-bins`. The failure names the apps and says `no app binaries provided`.
 - A spell with unbound Scrolls outputs can still exit 0 after a stderr warning: `spell has Scrolls outputs whose scriptPubKeys are not yet bound`. That warning is not a successful binding.
-- `--mock` does not turn this command into a proof. Cycle output is the local contract run.
 - Checking a spell does not write a transaction. Confirm that the work directory gained no transaction file.
