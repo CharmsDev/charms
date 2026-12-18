@@ -10,11 +10,7 @@ pub trait List {
     fn list(&self, params: WalletListParams) -> Result<()>;
 }
 
-pub struct WalletCli {
-    // pub app_prover: Rc<app::Prover>,
-    // pub sp1_client: Rc<Box<dyn Prover<CpuProverComponents>>>,
-    // pub spell_prover: Rc<spell::Prover>,
-}
+pub struct WalletCli {}
 
 #[derive(Debug, Deserialize)]
 struct BListUnspentItem {
@@ -58,7 +54,7 @@ impl List for WalletCli {
                 Ok(tx) => tx,
                 Err(_) => continue,
             };
-            let spell = match tx::spell(&Tx::Bitcoin(BitcoinTx::Simple(tx)), params.mock) {
+            let spell = match tx::spell(&Tx::Bitcoin(BitcoinTx::Simple(tx))) {
                 Some(s) => s,
                 None => continue,
             };

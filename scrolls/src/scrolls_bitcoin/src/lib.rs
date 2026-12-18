@@ -13,7 +13,7 @@ use charms_data::{TxId, UtxoId, is_null_outpoint, signed_scroll_script_pubkeys_p
 use charms_lib::{
     CURRENT_VERSION, NormalizedSpell, SPELL_VK,
     bitcoin_tx::BitcoinTx,
-    extract_and_verify_spell,
+    compiled_pins,
     tx::{Tx, UnsupportedSpellVersion, committed_normalized_spell},
 };
 use getrandom::register_custom_getrandom;
@@ -298,15 +298,21 @@ pub fn deposit_cycles() -> Result<u128, String> {
 /// `NEXT_SCROLLS_BITCOIN_CANISTER_ID`, threading the spell version and a list of
 /// already-visited canister IDs to prevent multi-hop delegation cycles.
 ///
-/// The `mock` parameter controls whether mock spells are accepted:
-/// - `mock = true`: accepts mock spells (for testing)
-/// - `mock = false`: requires real (non-mock) spells
+/// `mock` stays in the Candid signature for wire compatibility; `true` is rejected.
 #[ic_cdk::update]
 pub async fn verify_spell(tx: String, mock: bool) -> Result<String, String> {
-    let spell = verify_spell_impl(tx, mock, None, Vec::new())
+    reject_mock(mock)?;
+    let spell = verify_spell_impl(tx, None, Vec::new())
         .await
         .map_err(|e| e.to_string())?;
     spell_to_hex(spell)
+}
+
+fn reject_mock(mock: bool) -> Result<(), String> {
+    match mock {
+        true => Err("Input error: mock mode was removed in v16".to_string()),
+        false => Ok(()),
+    }
 }
 
 /// Inter-canister entry point for delegated `verify_spell` calls.
@@ -328,7 +334,8 @@ pub async fn verify_spell_delegated(
     spell_version: u32,
     seen: Vec<String>,
 ) -> Result<String, String> {
-    let spell = verify_spell_impl(tx, mock, Some(spell_version), seen)
+    reject_mock(mock)?;
+    let spell = verify_spell_impl(tx, Some(spell_version), seen)
         .await
         .map_err(|e| e.to_string())?;
     spell_to_hex(spell)
@@ -336,7 +343,6 @@ pub async fn verify_spell_delegated(
 
 async fn verify_spell_impl(
     tx: String,
-    mock: bool,
     spell_version: Option<u32>,
     seen: Vec<String>,
 ) -> anyhow::Result<NormalizedSpell> {
@@ -345,23 +351,23 @@ async fn verify_spell_impl(
     if let Some(v) = spell_version
         && v > CURRENT_VERSION
     {
-        return decode_delegated_spell(tx, mock, v, seen).await;
+        return decode_delegated_spell(tx, v, seen).await;
     }
-    match verify_spell_locally(&tx, mock) {
+    match verify_spell_locally(&tx) {
         Ok(spell) => Ok(spell),
         Err(e) => match e.downcast_ref::<UnsupportedSpellVersion>() {
-            Some(&UnsupportedSpellVersion(v)) => decode_delegated_spell(tx, mock, v, seen).await,
+            Some(&UnsupportedSpellVersion(v)) => decode_delegated_spell(tx, v, seen).await,
             None => Err(e),
         },
     }
 }
 
-fn verify_spell_locally(tx_hex: &str, mock: bool) -> anyhow::Result<NormalizedSpell> {
+fn verify_spell_locally(tx_hex: &str) -> anyhow::Result<NormalizedSpell> {
     let tx: Tx = BitcoinTx::from_hex(tx_hex)
         .map_err(|e| anyhow!("Input error: parsing tx: {}", e))?
         .into();
 
-    let spell = committed_normalized_spell(&SPELL_VK, &tx, mock).map_err(|e| {
+    let spell = committed_normalized_spell(&SPELL_VK, &tx, &compiled_pins()).map_err(|e| {
         if e.is::<UnsupportedSpellVersion>() {
             e
         } else {
@@ -374,7 +380,6 @@ fn verify_spell_locally(tx_hex: &str, mock: bool) -> anyhow::Result<NormalizedSp
 
 async fn delegate_to_next(
     tx: String,
-    mock: bool,
     spell_version: u32,
     mut seen: Vec<String>,
 ) -> anyhow::Result<String> {
@@ -406,7 +411,7 @@ async fn delegate_to_next(
         .context("System error: parsing NEXT_SCROLLS_BITCOIN_CANISTER_ID")?;
 
     let response = Call::unbounded_wait(principal, "verify_spell_delegated")
-        .with_args(&(tx, mock, spell_version, seen))
+        .with_args(&(tx, false, spell_version, seen))
         .await
         .map_err(|e| anyhow!("System error: inter-canister call failed: {}", e))?;
 
@@ -422,11 +427,10 @@ async fn delegate_to_next(
 
 async fn decode_delegated_spell(
     tx: String,
-    mock: bool,
     spell_version: u32,
     seen: Vec<String>,
 ) -> anyhow::Result<NormalizedSpell> {
-    let spell_hex = delegate_to_next(tx, mock, spell_version, seen).await?;
+    let spell_hex = delegate_to_next(tx, spell_version, seen).await?;
     let spell_bytes = hex::decode(&spell_hex)
         .map_err(|e| anyhow!("System error: decoding spell hex from next canister: {}", e))?;
     let spell: NormalizedSpell = util::read(spell_bytes.as_slice()).map_err(|e| {
@@ -659,10 +663,9 @@ async fn do_sign(
     check_existing_witnesses(&bitcoin_tx, &signing)?;
 
     let prev_txs: BTreeMap<Txid, Transaction> = txid_to_tx(&bitcoin_tx, prev_txs)?;
-    let spell = verify_spell_impl(tx_to_sign, true, None, Vec::new())
+    verify_spell_impl(tx_to_sign, None, Vec::new())
         .await
         .map_err(|e| anyhow!("Input error: extracting and verifying spell: {}", e))?;
-    check_prev_txs_mock(&prev_txs, spell.mock)?;
 
     check_fee(network, &prev_txs, &bitcoin_tx)?;
 
@@ -954,28 +957,6 @@ fn check_network(network: &str) -> anyhow::Result<bitcoin::Network> {
         .get(network)
         .ok_or_else(|| anyhow!("Input error: unsupported network: {}", network))?;
     Ok(bitcoin_network)
-}
-
-fn check_prev_txs_mock(
-    prev_txs: &BTreeMap<Txid, Transaction>,
-    spell_mock: bool,
-) -> anyhow::Result<()> {
-    if !spell_mock {
-        return Ok(());
-    };
-    // mock is set to true at this point
-    // ensure all spells in prev_txs (where they exist) are mock spells
-    for (_, prev_tx) in prev_txs {
-        // Try to extract and verify the spell as a mock spell.
-        // If the tx has a spell but it's not a mock spell, this will fail.
-        // If the tx has no spell, extract_and_verify_spell returns an error, which we ignore.
-        let prev_tx = Tx::Bitcoin(BitcoinTx::Simple(prev_tx.clone()));
-        if let Ok(_) = extract_and_verify_spell(&prev_tx, false) {
-            // The spell verified with mock=false, meaning it's a real spell, not a mock spell
-            bail!("Input error: mock=true but prev_tx contains a non-mock spell");
-        }
-    }
-    Ok(())
 }
 
 fn check_fee(

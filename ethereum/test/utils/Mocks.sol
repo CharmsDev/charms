@@ -5,19 +5,6 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 import {ICharmsTypes} from "../../src/interfaces/ICharms.sol";
-import {ISP1Verifier} from "../../src/interfaces/ISP1Verifier.sol";
-
-contract MockVerifier is ISP1Verifier {
-    bool public reject;
-
-    function setReject(bool value) external {
-        reject = value;
-    }
-
-    function verifyProof(bytes32, bytes calldata, bytes calldata) external view {
-        require(!reject, "proof rejected");
-    }
-}
 
 contract MockToken is ERC20 {
     uint8 private immutable _decimals;

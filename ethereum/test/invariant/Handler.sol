@@ -238,7 +238,7 @@ contract Handler is CharmsTestBase {
         if (nftCount == 1) outs[(shapeSeed >> 2) % outs.length].nft = found[0];
         if (nftCount == 2) (outs[0].nft, outs[1].nft) = (found[0], found[1]);
 
-        if (_submit(Op.Transact, actors[senderSeed % ACTORS], ins, outs, owners, "")) {
+        if (_submit(Op.Transact, actors[senderSeed % ACTORS], ins, outs, owners, false)) {
             _ok(Op.Transact);
         }
     }
@@ -251,7 +251,7 @@ contract Handler is CharmsTestBase {
                 new uint256[](0),
                 new Holding[](1),
                 _list(owner),
-                ""
+                false
             )) _ok(Op.Placeholder);
     }
 
@@ -267,7 +267,7 @@ contract Handler is CharmsTestBase {
         (bool ok, uint256 placeholderId) = _placeholderOf(Op.Mint, owner);
         if (!ok) return;
         address recipient = actors[recipientSeed % ACTORS];
-        if (!_submit(Op.Mint, owner, _list(placeholderId), outs, _list(recipient), PROOF)) return;
+        if (!_submit(Op.Mint, owner, _list(placeholderId), outs, _list(recipient), true)) return;
         flows[COIN_A].minted += outs[0].tokens[COIN_A];
         flows[COIN_B].minted += outs[0].tokens[COIN_B];
         _ok(Op.Mint);
@@ -291,7 +291,9 @@ contract Handler is CharmsTestBase {
         uint256 beamed = kept ? (shapeSeed >> 8) % 2 : 0;
         outs[beamed] = _only(t, x);
         if (kept) (outs[1 - beamed], owners[1 - beamed]) = (change, ghosts[id].owner);
-        if (!_submit(Op.BeamOut, actors[senderSeed % ACTORS], _list(id), outs, owners, "")) return;
+        if (!_submit(Op.BeamOut, actors[senderSeed % ACTORS], _list(id), outs, owners, false)) {
+            return;
+        }
         flows[t].beamedOut += x;
         _ok(Op.BeamOut);
     }
@@ -308,7 +310,7 @@ contract Handler is CharmsTestBase {
         Holding[] memory outs = new Holding[](1);
         outs[0] = _only(t, uint64(bound(amountSeed, 1, abroad)));
         (bool ok, uint256 placeholderId) = _placeholderOf(Op.BeamIn, owner);
-        if (!ok || !_submit(Op.BeamIn, owner, _list(placeholderId), outs, _list(owner), PROOF)) {
+        if (!ok || !_submit(Op.BeamIn, owner, _list(placeholderId), outs, _list(owner), true)) {
             return;
         }
         flows[t].beamedIn += outs[0].tokens[t];
@@ -458,7 +460,7 @@ contract Handler is CharmsTestBase {
         uint256[] memory ins,
         Holding[] memory outs,
         address[] memory owners,
-        bytes memory proof
+        bool proved
     ) internal returns (bool ok) {
         Holding[] memory spent = new Holding[](ins.length);
         for (uint256 i; i < ins.length; ++i) {
@@ -491,6 +493,7 @@ contract Handler is CharmsTestBase {
         for (uint256 k; k < nSigners; ++k) {
             sigs[k] = _sign(keys[_actorIndex(signers[k])], txId);
         }
+        bytes memory proof = proved ? _proof(s) : bytes("");
         (ok,) = _call(
             op, sender, address(charms), 0, abi.encodeCall(charms.transact, (s, salt, proof, sigs))
         );
@@ -542,7 +545,7 @@ contract Handler is CharmsTestBase {
             if (u.owner == owner && _kindOf(u.held) == 0) return (true, liveIds[i]);
         }
         id = ghosts.length;
-        ok = _submit(op, owner, new uint256[](0), new Holding[](1), _list(owner), "");
+        ok = _submit(op, owner, new uint256[](0), new Holding[](1), _list(owner), false);
     }
 
     /// @dev For each actor and token, an amount `transfer` and `unwrap` can always select: the

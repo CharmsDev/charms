@@ -11,11 +11,13 @@ import {CharmsProxy} from "../src/CharmsProxy.sol";
 import {ICharmsLedger, ICharmsTypes} from "../src/interfaces/ICharms.sol";
 import {appKey} from "../src/libraries/CharmTokenClone.sol";
 import {CharmsMetadata} from "../src/libraries/CharmsMetadata.sol";
-import {MockVerifier} from "../test/utils/Mocks.sol";
 
 /// @notice Anvil walk of tag-`t` `setMetadata`. Spell version stays 16.
 contract ShowMetadata is Script, ICharmsTypes {
     uint32 internal constant TAG_T = 0x74;
+    /// @dev x(G), the BIP-340 key of secret 1. This walk publishes only legacy versions.
+    bytes32 internal constant METADATA_SIGNER_V16 =
+        0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
 
     function run() external {
         uint256 deployerKey = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -35,12 +37,11 @@ contract ShowMetadata is Script, ICharmsTypes {
 
         vm.startBroadcast(deployerKey);
         uint64 nonce = vm.getNonce(deployer);
-        MockVerifier verifier = new MockVerifier();
-        CharmsApply applier = new CharmsApply(16, keccak256("v16 program vk"), verifier);
+        CharmsApply applier = new CharmsApply(16, bytes32(0));
         CharmsInitializer initializer = new CharmsInitializer();
-        address predicted = vm.computeCreateAddress(deployer, nonce + 5);
+        address predicted = vm.computeCreateAddress(deployer, nonce + 4);
         CharmToken implementation = new CharmToken(ICharmsLedger(predicted));
-        Charms logic = new Charms(applier, address(implementation), signer);
+        Charms logic = new Charms(applier, address(implementation), signer, METADATA_SIGNER_V16);
         CharmsProxy proxy = new CharmsProxy(
             address(initializer), abi.encodeCall(CharmsInitializer.initialize, (deployer))
         );

@@ -40,6 +40,13 @@ contract VectorsTest is Test {
         address tokenAddress;
     }
 
+    struct SharedPublicValuesVector {
+        string name;
+        bytes publicValues;
+        bytes spellCbor;
+        bytes32 spellVk;
+    }
+
     string internal constant SPELL_TYPES = "App(uint32 tag,bytes32 identity,bytes32 vk)"
         "BeamedOut(uint32 index,bytes32 destHash)Charm(uint32 app,uint64 amount,bytes data)"
         "Input(UtxoRef utxo,Charm[] charms,Pin[] pins)Output(address owner,Charm[] charms)"
@@ -67,6 +74,53 @@ contract VectorsTest is Test {
                 v.name
             );
             assertEq(CharmsIds.ethTxId(v.chainId, v.charms, v.anchor, cbor), v.ethTxId, v.name);
+        }
+    }
+
+    /// @notice v15 and v16 commit the same CBOR pair: `programVKey` as an array of 32 uints, then
+    /// the spell CBOR byte for byte.
+    function test_publicValuesFrameTheSpellCborTheSameForV15AndV16() public view {
+        SpellVector[] memory vectors = _spells();
+        uint256[2] memory perVersion;
+        for (uint256 i; i < vectors.length; ++i) {
+            SpellVector memory v = vectors[i];
+            assertTrue(v.spell.version == 15 || v.spell.version == 16, v.name);
+            ++perVersion[v.spell.version - 15];
+            bytes memory key = hex"9820";
+            for (uint256 b; b < 32; ++b) {
+                uint8 x = uint8(v.programVKey[b]);
+                key = x < 24 ? abi.encodePacked(key, x) : abi.encodePacked(key, uint8(0x18), x);
+            }
+            assertEq(v.publicValues, abi.encodePacked(hex"82", key, v.spellCbor), v.name);
+            assertTrue(CborWellFormed.isSingleItem(v.spellCbor), v.name);
+            assertTrue(CborWellFormed.isSingleItem(v.publicValues), v.name);
+        }
+        assertGt(perVersion[0], 0);
+        assertGt(perVersion[1], 0);
+    }
+
+    function test_sharedCborPublicValuesVectorsMatchSpellCodec() public view {
+        string memory shared = vm.readFile("../test-vectors/cbor-public-values.json");
+        SharedPublicValuesVector[] memory cases = abi.decode(
+            vm.parseJsonTypeArray(
+                shared,
+                "$.cases",
+                "SharedPublicValuesVector(string name,bytes publicValues,bytes spellCbor,"
+                "bytes32 spellVk)"
+            ),
+            (SharedPublicValuesVector[])
+        );
+        assertEq(cases.length, 5);
+        for (uint256 i; i < cases.length; ++i) {
+            SharedPublicValuesVector memory v = cases[i];
+            assertEq(SpellCodec.publicValues(v.spellVk, v.spellCbor), v.publicValues, v.name);
+            assertEq(
+                SpellCodec.publicValuesLength(v.spellVk, v.spellCbor.length),
+                v.publicValues.length,
+                v.name
+            );
+            assertTrue(CborWellFormed.isSingleItem(v.spellCbor), v.name);
+            assertTrue(CborWellFormed.isSingleItem(v.publicValues), v.name);
         }
     }
 

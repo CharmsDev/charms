@@ -14,32 +14,36 @@ homepage.workspace = true
 [features]
 default = ["validate"]
 validate = ["charms-app-runner/validate"]
+# Pure-Rust verification of released v0..=v15 SP1 gnark Groth16 proofs. Linked in guest builds.
+pre-v16-groth16 = ["dep:ark-bn254", "dep:ark-ff", "dep:ark-groth16"]
+# Proof-of-work header chains for finality canisters and legacy metadata.
+spv = ["dep:scrypt"]
 
 [dependencies]
 anyhow = { workspace = true }
-ark-bls12-381 = { workspace = true }
-ark-ff = { workspace = true }
-ark-groth16 = { workspace = true }
-ark-serialize = { workspace = true }
-ark-snark = { workspace = true }
+ark-bn254 = { workspace = true, optional = true }
+ark-ff = { version = "0.6.0", default-features = false, optional = true }
+ark-groth16 = { version = "0.6.0", default-features = false, optional = true }
+bincode = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
 # `default-features = false` lets charms-spell-checker leave `validate` off.
 charms-app-runner = { path = "../charms-app-runner", version = "16.0.0", default-features = false }
 charms-data = { path = "../charms-data", version = "16.0.0" }
+charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
 cml-chain = { workspace = true, default-features = false }
 cml-core = { workspace = true, default-features = false }
 const_format = { version = "0.2.37" }
+ed25519-dalek = { workspace = true }
 enum_dispatch = { version = "0.3.13" }
 hex = { workspace = true }
 hex-literal = { version = "1.1.0" }
+pallas-codec = { workspace = true }
 pallas-crypto = { workspace = true }
-scrypt = "0.12.0"
+scrypt = { version = "0.12.0", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_with = { version = "3.24.0", features = ["hex", "base64"] }
 sha2 = { workspace = true }
 sha3 = { version = "0.10.8" }
-sp1-primitives = { workspace = true }
-sp1-verifier = { workspace = true, default-features = false }
 strum = { version = "0.28.0", features = ["derive"] }
 thiserror = { version = "2" }
 tracing = { workspace = true }
@@ -47,14 +51,12 @@ uplc = { version = "=1.1.23" }
 
 [dev-dependencies]
 ark-ec = { workspace = true }
-ed25519-dalek = "2"
-ark-relations = { workspace = true }
-ark-std = { workspace = true }
+bitcoinconsensus = "0.106.0"
 charms-data = { path = "../charms-data", version = "16.0.0", features = ["test"] }
 ciborium = { workspace = true }
-ic-pub-key = "0.3.0"
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
+rand_chacha = "0.3.1"
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 test-strategy = { workspace = true }

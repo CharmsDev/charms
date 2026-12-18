@@ -7,15 +7,33 @@ import {ICharmsErrors, ICharmsTypes} from "../interfaces/ICharms.sol";
 library CharmsMetadata {
     bytes32 internal constant TYPEHASH =
         keccak256("CharmsMetadata(bytes32 appKey,uint64 version,bytes32 metadataHash)");
+    bytes32 internal constant METADATA_V16_DOMAIN = keccak256("charms/ethereum/metadata/v16");
+    /// @dev A v16 version is `(1 << 63) + proven_block_height`. Legacy versions are Unix seconds,
+    /// so every v16 version is above every legacy one.
+    uint64 internal constant V16_METADATA_VERSION_BIT = uint64(1) << 63;
     uint256 private constant IMAGE_SVG_MAX = 256;
     uint256 private constant IMAGE_REMOTE_MAX = 128;
 
+    /// @notice What the legacy `metadataSigner` signs.
     function digest(bytes32 key, uint64 version, bytes32 metadataHash)
         internal
         pure
         returns (bytes32)
     {
         return keccak256(abi.encode(TYPEHASH, key, version, metadataHash));
+    }
+
+    /// @notice What `METADATA_VK` signs for `charms` on `chainId`.
+    function v16Digest(
+        uint256 chainId,
+        address charms,
+        bytes32 key,
+        uint64 version,
+        bytes32 metadataHash
+    ) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(METADATA_V16_DOMAIN, chainId, charms, key, version, metadataHash)
+        );
     }
 
     function check(ICharmsTypes.Metadata calldata metadata) internal pure {

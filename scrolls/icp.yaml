@@ -42,3 +42,24 @@ canisters:
       configuration:
         package: charms_metadata
         candid: src/charms_metadata/charms_metadata.did
+
+  - name: finality_bitcoin
+    recipe:
+      type: "@dfinity/rust@v3.2.0"
+      configuration:
+        package: finality_bitcoin
+        candid: src/finality_bitcoin/finality_bitcoin.did
+
+  - name: finality_litecoin
+    recipe:
+      type: "@dfinity/rust@v3.2.0"
+      configuration:
+        package: finality_litecoin
+        candid: src/finality_litecoin/finality_litecoin.did
+
+  - name: finality_cardano
+    recipe:
+      type: "@dfinity/rust@v3.2.0"
+      configuration:
+        package: finality_cardano
+        candid: src/finality_cardano/finality_cardano.did

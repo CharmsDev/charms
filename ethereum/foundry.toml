@@ -16,6 +16,7 @@ fs_permissions = [
     { access = "read", path = "./out" },
     { access = "read", path = "./metadata" },
     { access = "read", path = "./test/fixtures" },
+    { access = "read", path = "../test-vectors" },
 ]
 
 [profile.default.fuzz]

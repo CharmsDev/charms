@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.37;
 
+import {Charms} from "../src/Charms.sol";
+import {CharmsApply} from "../src/CharmsApply.sol";
 import {ICharmToken, ICharmsErrors} from "../src/interfaces/ICharms.sol";
-import {ISP1Verifier} from "../src/interfaces/ISP1Verifier.sol";
 import {CborWellFormed} from "../src/libraries/CborWellFormed.sol";
 import {SpellCodec} from "../src/libraries/SpellCodec.sol";
+import {Bip340Signer} from "./utils/Bip340Signer.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
 
 contract ProvedTest is CharmsTestBase {
@@ -23,33 +25,153 @@ contract ProvedTest is CharmsTestBase {
         art = _app(N, "art");
     }
 
-    function test_verifierGetsTheProgramVKeyTheCommittedSpellAndTheProof() public {
-        Spell memory s = _claim(alice, coin, 1000);
-        bytes memory publicValues =
-            bytes.concat(hex"82", _uintArray(PROGRAM_VKEY), SpellCodec.encode(s));
-
-        vm.expectCall(
-            address(verifier),
-            abi.encodeCall(ISP1Verifier.verifyProof, (PROGRAM_VKEY, publicValues, PROOF)),
-            1
-        );
-        _prove(alice, s);
+    function test_aProofSignedByTheEthVerifierIsAccepted() public {
+        _prove(alice, _claim(alice, coin, 1000));
 
         assertEq(_balance(coin, alice), 1000);
     }
 
-    function test_rejectedProofRevertsTheSpell() public {
+    function test_publicValuesAreRebuiltFromTheCarriedSpellVk() public {
         Spell memory s = _claim(alice, coin, 1000);
-        verifier.setReject(true);
+        bytes memory proof = _proof(
+            s, keccak256("another spell vk"), _falconProof(), block.chainid, address(charms)
+        );
 
         vm.prank(alice);
-        vm.expectRevert(bytes("proof rejected"));
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
+
+        assertEq(_balance(coin, alice), 1000);
     }
 
-    function test_nativeSpellIsAppliedWithoutTheVerifier() public {
+    function test_aProofCarryingAnotherSpellVkThanItSignedIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+        bytes32 other = keccak256("another spell vk");
+        for (uint256 i; i < 32; ++i) {
+            proof[i] = other[i];
+        }
+        _expectInvalidProof(s, proof);
+    }
+
+    function test_aProofOfAnotherSpellIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+        s.outs[0].charms[0].amount = 1001;
+        _expectInvalidProof(s, proof);
+    }
+
+    function test_aSignedFalconProofOfAnyOtherLengthIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        uint256[4] memory lengths = [uint256(0), 1, 1279, 1281];
+        for (uint256 i; i < lengths.length; ++i) {
+            bytes memory falcon = new bytes(lengths[i]);
+            _expectInvalidProof(s, _proof(s, SPELL_VK, falcon, block.chainid, address(charms)));
+        }
+
+        _prove(alice, s);
+        assertEq(_balance(coin, alice), 1000, "the 1280-byte proof still applies");
+    }
+
+    function test_aFlippedSchnorrByteIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+        _expectInvalidProof(s, _flip(proof, 32));
+        _expectInvalidProof(s, _flip(proof, 63));
+        _expectInvalidProof(s, _flip(proof, 64));
+        _expectInvalidProof(s, _flip(proof, 95));
+    }
+
+    function test_aFlippedFalconByteIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+        _expectInvalidProof(s, _flip(proof, 96));
+        _expectInvalidProof(s, _flip(proof, proof.length - 1));
+    }
+
+    function testFuzz_anyFlippedProofByteIsInvalid(uint256 index, uint8 mask) public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+        index = bound(index, 0, proof.length - 1);
+        proof[index] ^= bytes1(uint8(bound(mask, 1, 255)));
+        _expectInvalidProof(s, proof);
+    }
+
+    function test_aProofForAnotherChainIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s, SPELL_VK, _falconProof(), block.chainid + 1, address(charms));
+        _expectInvalidProof(s, proof);
+    }
+
+    function test_aProofIsInvalidOnceTheChainIdChanges() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+        vm.chainId(block.chainid + 1);
+        _expectInvalidProof(s, proof);
+    }
+
+    function test_aProofForAnotherCharmsProxyIsInvalid() public {
+        Charms other = _deploy(16, ethVerifierPubkey);
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s, SPELL_VK, _falconProof(), block.chainid, address(other));
+        _expectInvalidProof(s, proof);
+    }
+
+    function test_aSignatureWithRAtInfinityIsInvalid() public {
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes32 digest = _proofDigest(s, SPELL_VK, _falconProof(), block.chainid, address(charms));
+        (bytes32 r, bytes32 sig) =
+            Bip340Signer.signAtInfinity(ETH_VERIFIER_KEY, abi.encodePacked(digest));
+        _expectInvalidProof(s, bytes.concat(SPELL_VK, r, sig, _falconProof()));
+    }
+
+    function test_theLimitCountsThePublicValuesRebuiltFromTheCarriedSpellVk() public {
+        bytes32 narrow = bytes32(0);
+        bytes32 wide = bytes32(type(uint256).max);
+        Spell memory s = _claim(alice, coin, 1000);
+        s.publicInputs[0] = hex"40";
+        uint256 n = 96 * 1024 - _publicValues(s, narrow).length - 4;
+        s.publicInputs[0] = bytes.concat(hex"5a", bytes4(uint32(n)), new bytes(n));
+        assertEq(_publicValues(s, narrow).length, 96 * 1024);
+        bytes memory tooWide = _proof(s, wide, _falconProof(), block.chainid, address(charms));
+        bytes memory fits = _proof(s, narrow, _falconProof(), block.chainid, address(charms));
+
+        vm.prank(alice);
+        vm.expectRevert(ICharmsErrors.LimitExceeded.selector);
+        charms.transact(s, bytes32(0), tooWide, new bytes[](0));
+
+        vm.prank(alice);
+        charms.transact(s, bytes32(0), fits, new bytes[](0));
+        assertEq(_balance(coin, alice), 1000);
+    }
+
+    function test_aZeroEthVerifierPubkeyRefusesProofs() public {
+        charms = _deploy(16, bytes32(0));
+        Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
+
+        vm.prank(alice);
+        vm.expectRevert(ICharmsErrors.ProofsUnsupported.selector);
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
+    }
+
+    function test_anInvalidEthVerifierPubkeyIsRefusedAtConstruction() public {
+        bytes32[4] memory bad = [
+            // Off the curve: BIP-340 test vector 5.
+            bytes32(0xeefdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34),
+            // On the curve, but at the group order.
+            bytes32(0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141),
+            // The field size.
+            bytes32(0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f),
+            bytes32(type(uint256).max)
+        ];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.expectRevert(ICharmsErrors.InvalidPubkey.selector);
+            new CharmsApply(16, bad[i]);
+        }
+    }
+
+    function test_nativeSpellIsAppliedWithoutAProof() public {
         bytes32 minted = _mintOne(alice, _apps(coin), _charms(_token(0, 1000)));
-        verifier.setReject(true);
         Spell memory s = _spell(_apps(coin), 1, 1);
         s.ins[0] = _input(minted, 0, _charms(_token(0, 1000)));
         s.outs[0] = Output(bob, _charms(_token(0, 1000)));
@@ -62,18 +184,20 @@ contract ProvedTest is CharmsTestBase {
     function test_provedSpellWithoutInputsIsRefused() public {
         Spell memory s = _spell(_apps(_app(X, "custom")), 0, 1);
         s.outs[0].owner = alice;
+        bytes memory proof = _proof(s);
 
         vm.prank(alice);
         vm.expectRevert(ICharmsErrors.ProvedSpellWithoutInputs.selector);
-        charms.transact(s, bytes32(uint256(1)), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(uint256(1)), proof, new bytes[](0));
     }
 
     function test_provedSpellStillNeedsTheInputOwnersAuthorization() public {
         Spell memory s = _claim(alice, coin, 1000);
+        bytes memory proof = _proof(s);
 
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(ICharmsErrors.BadSignature.selector, alice));
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function test_provedSpellWithAWrongOpeningIsRefused() public {
@@ -211,10 +335,11 @@ contract ProvedTest is CharmsTestBase {
     function test_beamInOfMoreVaultUnitsThanBeamedOutIsUndercollateralized() public {
         App memory vault = _wrapThenBeamOut(1000, 400);
         Spell memory s = _claim(bob, vault, 401);
+        bytes memory proof = _proof(s);
 
         vm.prank(bob);
         vm.expectRevert(ICharmsErrors.VaultUndercollateralized.selector);
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function test_beamInOfTheVaultUnitsBeamedOutIsAccepted() public {
@@ -339,23 +464,27 @@ contract ProvedTest is CharmsTestBase {
     }
 
     function _prove(address sender, Spell memory s) internal returns (bytes32) {
+        bytes memory proof = _proof(s);
         vm.prank(sender);
-        return charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        return charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function _expectProvedRevert(Spell memory s, bytes4 err) internal {
+        bytes memory proof = _proof(s);
         vm.prank(alice);
         vm.expectRevert(err);
-        charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
-    /// @dev `[u8; 32]` in ciborium's serde: `0x98 0x20`, then each byte as a shortest-form uint.
-    function _uintArray(bytes32 b) internal pure returns (bytes memory out) {
-        out = hex"9820";
-        for (uint256 i; i < 32; ++i) {
-            uint8 x = uint8(b[i]);
-            out = x < 24 ? bytes.concat(out, bytes1(x)) : bytes.concat(out, hex"18", bytes1(x));
-        }
+    function _expectInvalidProof(Spell memory s, bytes memory proof) internal {
+        vm.prank(alice);
+        vm.expectRevert(ICharmsErrors.InvalidProof.selector);
+        charms.transact(s, bytes32(0), proof, new bytes[](0));
+    }
+
+    function _flip(bytes memory b, uint256 index) internal pure returns (bytes memory out) {
+        out = bytes.concat(b);
+        out[index] ^= 0x01;
     }
 
     function _beamed(uint32 index) internal pure returns (BeamedOut[] memory b) {

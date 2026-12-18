@@ -135,9 +135,9 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use charms_client::NormalizedSpell;
-use charms_client::NormalizedTransaction;
-use charms_client::tx::to_serialized_pv;
+use charms_client::groth16_bn254::SP1_V6_2_VK_ROOT;
+use charms_client::tx::{EnchantedTx, Tx, groth16_vk, to_serialized_pv};
+use charms_client::{NormalizedSpell, NormalizedTransaction, V15, V15_SPELL_VK};
 use charms_data::util;
 use charms_data::{App, B32, Data, NativeOutput, TxId, UtxoId, VersionedApp};
 use ciborium::Value;
@@ -626,7 +626,6 @@ fn materialize(spec: Spec) -> json::SpellVector {
         },
         app_public_inputs,
         versioned_apps,
-        mock: false,
     };
 
     assert!(normalized.tx.ins.is_some(), "{name}");
@@ -650,7 +649,6 @@ fn materialize(spec: Spec) -> json::SpellVector {
         Some(n_outs),
         "{name}"
     );
-    assert!(!normalized.mock, "{name}");
 
     let spell_cbor =
         util::write(&normalized).unwrap_or_else(|err| panic!("{name}: write spell: {err}"));
@@ -1664,8 +1662,8 @@ fn render() -> String {
         vaults: vault_rows,
         tokens: token_rows,
         sp1: json::Sp1 {
-            groth16_vk_hash: hex32(&sha256(&[charms_client::tx::groth16_vk(15, false).unwrap()])),
-            vk_root: hex32(&sp1_verifier::VK_ROOT_BYTES),
+            groth16_vk_hash: hex32(&sha256(&[groth16_vk(V15).unwrap()])),
+            vk_root: hex32(&SP1_V6_2_VK_ROOT),
         },
     };
     let mut json = serde_json::to_string_pretty(&doc).unwrap();
@@ -1910,27 +1908,22 @@ fn main() {
 }
 
 fn proof_vector(tx_path: &str) -> String {
-    use charms_client::tx::{EnchantedTx, Tx};
-
     let hex = fs::read_to_string(tx_path).unwrap_or_else(|err| panic!("read {tx_path}: {err}"));
     let tx = Tx::try_from(hex.trim()).expect("a Bitcoin or Cardano transaction");
     let Tx::Bitcoin(bitcoin_tx) = &tx else {
         panic!("expected a Bitcoin transaction");
     };
     let spell = tx
-        .extract_and_verify_spell(&charms_lib::SPELL_VK, false)
+        .extract_and_verify_spell(&V15_SPELL_VK)
         .expect("a v15 spell whose proof verifies");
+    assert_eq!(spell.version, V15, "the stock SP1 verifier checks v15 proofs");
     let (_, proof) =
         charms_client::bitcoin_tx::parse_spell_and_proof_from_op_return(bitcoin_tx.inner())
             .expect("spell in OP_RETURN");
     let vector = json::ProofVector {
         version: spell.version,
-        program_v_key: hex32(&charms_lib::SPELL_VK),
-        public_values: hex_bytes(&to_serialized_pv(
-            spell.version,
-            &charms_lib::SPELL_VK,
-            &spell,
-        )),
+        program_v_key: hex32(&V15_SPELL_VK),
+        public_values: hex_bytes(&to_serialized_pv(V15, &V15_SPELL_VK, &spell)),
         proof: hex_bytes(&proof),
     };
     let mut json = serde_json::to_string_pretty(&vector).unwrap();

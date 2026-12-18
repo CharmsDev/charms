@@ -1,21 +1,23 @@
-use crate::ethereum_tx::EthereumTx;
 use crate::{
-    CURRENT_VERSION, MOCK_SPELL_VK, NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V2,
-    V2_SPELL_VK, V3, V3_SPELL_VK, V4, V4_SPELL_VK, V5, V5_SPELL_VK, V6, V6_SPELL_VK, V7,
-    V7_SPELL_VK, V8, V8_SPELL_VK, V9, V9_SPELL_VK, V10, V10_SPELL_VK, V11, V11_SPELL_VK, V12,
-    V12_SPELL_VK, V13, V13_SPELL_VK, V14, V14_SPELL_VK, V15, V15_SPELL_VK, ark,
-    bitcoin_tx::{BitcoinTx, LitecoinTx},
-    cardano_tx::CardanoTx,
+    CURRENT_VERSION, NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V2, V2_SPELL_VK, V3,
+    V3_SPELL_VK, V4, V4_SPELL_VK, V5, V5_SPELL_VK, V6, V6_SPELL_VK, V7, V7_SPELL_VK, V8,
+    V8_SPELL_VK, V9, V9_SPELL_VK, V10, V10_SPELL_VK, V11, V11_SPELL_VK, V12, V12_SPELL_VK, V13,
+    V13_SPELL_VK, V14, V14_SPELL_VK, V15, V15_SPELL_VK,
+    bitcoin_tx::{self, BitcoinTx, LitecoinTx},
+    cardano_tx::{CardanoTx, PRE_V16_BURN_SCRIPT_HASH},
+    ethereum_tx::{ETHEREUM_FINALITY, EthereumTx},
+    finality::FinalityVkeys,
     litecoin_tx::LitecoinCarried,
 };
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, ensure};
 use charms_data::{NativeOutput, TxId, UtxoId, util};
+use charms_teevm::{
+    crypto::{FALCON_1024_SIG_LEN, verify_falcon_1024},
+    pins::V16DeploymentPins,
+    types::PRODUCTION_TEEVM_CANISTER_ID_BYTES,
+};
 use enum_dispatch::enum_dispatch;
-use hex_literal::hex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sp1_primitives::io::SP1PublicValues;
-use sp1_verifier::{Groth16Verifier, hash_public_inputs};
 use std::collections::BTreeMap;
 use strum::{AsRefStr, EnumDiscriminants, EnumString};
 use thiserror::Error;
@@ -30,24 +32,106 @@ use thiserror::Error;
 #[error("unsupported spell version: {0}")]
 pub struct UnsupportedSpellVersion(pub u32);
 
+/// Keys and scripts a v16 verifier trusts. The default holds the production teeVM canister,
+/// the pre-v16 burn script hash and the Ethereum finality pin; every other pin is an
+/// unfinalized sentinel (empty, zero or `None`) under which the dependent check fails closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerificationPins {
+    pub teevm_canister_id: Vec<u8>,
+    pub attestation_key: Vec<u8>,
+    pub v16_falcon_pubkey: Option<Vec<u8>>,
+    pub scrolls_bitcoin_vk: [u8; 32],
+    pub scrolls_litecoin_vk: [u8; 32],
+    pub cardano_vkey_hash: [u8; 28],
+    pub v16_cardano_script: Vec<u8>,
+    pub pre_v16_burn_script_hash: [u8; 28],
+    pub finality_vkeys: FinalityVkeys,
+}
+
+impl Default for VerificationPins {
+    fn default() -> Self {
+        Self {
+            teevm_canister_id: PRODUCTION_TEEVM_CANISTER_ID_BYTES.to_vec(),
+            attestation_key: Vec::new(),
+            v16_falcon_pubkey: None,
+            scrolls_bitcoin_vk: [0; 32],
+            scrolls_litecoin_vk: [0; 32],
+            cardano_vkey_hash: [0; 28],
+            v16_cardano_script: Vec::new(),
+            pre_v16_burn_script_hash: PRE_V16_BURN_SCRIPT_HASH,
+            finality_vkeys: FinalityVkeys::default(),
+        }
+    }
+}
+
+impl VerificationPins {
+    pub fn from_deployment_pins(pins: &V16DeploymentPins) -> Self {
+        let defaults = Self::default();
+        Self {
+            teevm_canister_id: pins.teevm_canister_id().to_vec(),
+            attestation_key: pins.attestation_key.clone().unwrap_or_default(),
+            v16_falcon_pubkey: pins.v16_falcon_pubkey.clone(),
+            scrolls_bitcoin_vk: pins.scrolls_bitcoin_vk.unwrap_or_default(),
+            scrolls_litecoin_vk: pins.scrolls_litecoin_vk.unwrap_or_default(),
+            cardano_vkey_hash: pins.cardano_vkey_hash.unwrap_or_default(),
+            v16_cardano_script: pins.v16_cardano_script.clone().unwrap_or_default(),
+            pre_v16_burn_script_hash: pins
+                .pre_v16_burn_script_hash
+                .unwrap_or(defaults.pre_v16_burn_script_hash),
+            finality_vkeys: FinalityVkeys {
+                bitcoin: pins.bitcoin_finality_vkey.unwrap_or_default(),
+                litecoin: pins.litecoin_finality_vkey.unwrap_or_default(),
+                cardano: pins.cardano_finality_vkey.unwrap_or_default(),
+                ethereum: match pins.ethereum_finality_vkey {
+                    Some(vkey) => crate::ethereum_tx::EthereumFinality {
+                        vkey,
+                        ..ETHEREUM_FINALITY
+                    },
+                    None => ETHEREUM_FINALITY,
+                },
+            },
+        }
+    }
+}
+
 #[enum_dispatch]
 pub trait EnchantedTx {
-    fn extract_and_verify_spell(
+    /// The spell this transaction commits to, with its proof verified under `pins`.
+    fn extract_and_verify_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        mock: bool,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell>;
-    fn virtual_spell(
+    /// The verified spell, or an empty spell with the inputs and coin outputs the chain itself
+    /// proves when the transaction carries no valid spell.
+    fn virtual_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
         next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell>;
     fn tx_outs_len(&self) -> usize;
     fn tx_id(&self) -> TxId;
     fn hex(&self) -> String;
     fn spell_ins(&self) -> Vec<UtxoId>;
     fn all_coin_outs(&self, spell: &NormalizedSpell) -> anyhow::Result<Vec<NativeOutput>>;
-    fn proven_final(&self) -> bool;
+    fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool;
+
+    /// [`Self::extract_and_verify_spell_with_pins`] under [`VerificationPins::default`], which
+    /// verifies no v16 proof.
+    fn extract_and_verify_spell(&self, spell_vk: &[u8; 32]) -> anyhow::Result<NormalizedSpell> {
+        self.extract_and_verify_spell_with_pins(spell_vk, &VerificationPins::default())
+    }
+    fn virtual_spell(
+        &self,
+        spell_vk: &[u8; 32],
+        next_spell: &NormalizedSpell,
+    ) -> anyhow::Result<NormalizedSpell> {
+        self.virtual_spell_with_pins(spell_vk, next_spell, &VerificationPins::default())
+    }
+    fn proven_final(&self) -> bool {
+        self.proven_final_with_pins(&VerificationPins::default())
+    }
 }
 
 #[enum_dispatch(EnchantedTx)]
@@ -110,9 +194,9 @@ impl Tx {
 pub fn committed_normalized_spell(
     spell_vk: &[u8; 32],
     tx: &Tx,
-    mock: bool,
+    pins: &VerificationPins,
 ) -> anyhow::Result<NormalizedSpell> {
-    tx.extract_and_verify_spell(spell_vk, mock)
+    tx.extract_and_verify_spell_with_pins(spell_vk, pins)
 }
 
 /// Extract and verify [`NormalizedSpell`] from a transaction. Return an empty spell if the
@@ -121,14 +205,23 @@ pub fn extended_normalized_spell(
     spell_vk: &[u8; 32],
     next_spell: &NormalizedSpell,
     tx: &Tx,
+    pins: &VerificationPins,
 ) -> anyhow::Result<NormalizedSpell> {
-    tx.virtual_spell(spell_vk, next_spell)
+    tx.virtual_spell_with_pins(spell_vk, next_spell, pins)
 }
 
-pub fn spell_vk(spell_version: u32, spell_vk: &[u8; 32], mock: bool) -> anyhow::Result<&[u8; 32]> {
-    if mock {
-        return Ok(&MOCK_SPELL_VK);
+/// The spell a transaction carries, decoded **without** proof verification. For display only:
+/// never feed the result into verification or state.
+pub fn extract_spell_for_display(tx: &Tx) -> anyhow::Result<NormalizedSpell> {
+    match tx {
+        Tx::Bitcoin(tx) => bitcoin_tx::spell_for_display(tx.inner()),
+        Tx::Litecoin(tx) => bitcoin_tx::spell_for_display(tx.inner()),
+        Tx::Cardano(tx) => tx.spell_for_display(),
+        Tx::Ethereum(tx) => tx.decode(),
     }
+}
+
+pub fn spell_vk(spell_version: u32, spell_vk: &[u8; 32]) -> anyhow::Result<&[u8; 32]> {
     match spell_version {
         CURRENT_VERSION => Ok(spell_vk),
         V15 => Ok(&V15_SPELL_VK),
@@ -164,12 +257,9 @@ pub fn vk_hex(vk: &[u8; 32]) -> String {
     out
 }
 
-pub fn groth16_vk(spell_version: u32, mock: bool) -> anyhow::Result<&'static [u8]> {
-    if mock {
-        return Ok(MOCK_GROTH16_VK_BYTES);
-    }
+/// The gnark Groth16 verifying key of a released (V0..=V15) spell version.
+pub fn groth16_vk(spell_version: u32) -> anyhow::Result<&'static [u8]> {
     match spell_version {
-        CURRENT_VERSION => Ok(CURRENT_GROTH16_VK_BYTES),
         V15 => Ok(V15_GROTH16_VK_BYTES),
         V14 => Ok(V14_GROTH16_VK_BYTES),
         V13 => Ok(V13_GROTH16_VK_BYTES),
@@ -190,8 +280,6 @@ pub fn groth16_vk(spell_version: u32, mock: bool) -> anyhow::Result<&'static [u8
     }
 }
 
-pub const MOCK_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/mock/mock-groth16-vk.bin");
-
 pub const V0_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v0/groth16_vk.bin");
 pub const V1_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v1/groth16_vk.bin");
 pub const V2_GROTH16_VK_BYTES: &'static [u8] = V1_GROTH16_VK_BYTES;
@@ -208,8 +296,6 @@ pub const V12_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v12/groth1
 pub const V13_GROTH16_VK_BYTES: &'static [u8] = V12_GROTH16_VK_BYTES;
 pub const V14_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v14/groth16_vk.bin");
 pub const V15_GROTH16_VK_BYTES: &'static [u8] = V14_GROTH16_VK_BYTES;
-pub const V16_GROTH16_VK_BYTES: &'static [u8] = V15_GROTH16_VK_BYTES;
-pub const CURRENT_GROTH16_VK_BYTES: &'static [u8] = V16_GROTH16_VK_BYTES;
 
 pub fn to_serialized_pv(
     spell_version: u32,
@@ -219,10 +305,8 @@ pub fn to_serialized_pv(
     match spell_version {
         V0 => {
             // V0 committed `(spell_vk, n_spell)` as a `(String, NormalizedSpell)` tuple
-            // serialized internally by SP1.
-            let mut pv = SP1PublicValues::new();
-            pv.write(&(vk_hex(spell_vk), spell));
-            pv.to_vec()
+            // serialized with bincode by SP1.
+            bincode::serialize(&(vk_hex(spell_vk), spell)).unwrap()
         }
         v if v <= V14 => {
             // V1..=V14 committed `(spell_vk, n_spell)` as CBOR of `(String, NormalizedSpell)`.
@@ -235,115 +319,57 @@ pub fn to_serialized_pv(
     }
 }
 
-pub fn verify_snark_proof(
+/// Verify a spell proof over `public_values` (see [`to_serialized_pv`]). V16 proofs are
+/// 1280-byte Falcon-1024 signatures under `v16_falcon_pubkey`; V0..=V15 proofs are SP1 gnark
+/// Groth16 proofs for program `spell_vk`.
+pub fn verify_spell_proof(
     proof: &[u8],
-    public_inputs: &[u8],
-    sp1_vkey_hash: &[u8; 32],
+    public_values: &[u8],
+    spell_vk: &[u8; 32],
     spell_version: u32,
-    mock: bool,
+    v16_falcon_pubkey: Option<&[u8]>,
 ) -> anyhow::Result<()> {
-    let groth16_vk = groth16_vk(spell_version, mock)?;
-    match mock {
-        false => match spell_version {
-            v if v <= V11 => verify_gnark_v5(proof, public_inputs, sp1_vkey_hash, groth16_vk),
-            v if v <= V13 => verify_gnark_v6(
-                proof,
-                public_inputs,
-                sp1_vkey_hash,
-                groth16_vk,
-                SP1_V6_0_VK_ROOT,
-            ),
-            _ => verify_gnark_v6(
-                proof,
-                public_inputs,
-                sp1_vkey_hash,
-                groth16_vk,
-                SP1_V6_2_VK_ROOT,
-            ),
-        },
-        true => ark::verify_groth16_proof(proof, public_inputs, groth16_vk),
+    match spell_version {
+        CURRENT_VERSION => {
+            let pubkey = v16_falcon_pubkey
+                .ok_or_else(|| anyhow!("no v16 Falcon public key is pinned or attested"))?;
+            ensure!(
+                proof.len() == FALCON_1024_SIG_LEN,
+                "v16 spell proof must be {FALCON_1024_SIG_LEN} bytes, got {}",
+                proof.len()
+            );
+            ensure!(
+                verify_falcon_1024(pubkey, public_values, proof),
+                "could not verify v16 spell proof"
+            );
+            Ok(())
+        }
+        v if v < CURRENT_VERSION => verify_pre_v16_proof(proof, public_values, spell_vk, v),
+        v => Err(UnsupportedSpellVersion(v).into()),
     }
 }
 
-const VK_HASH_PREFIX_LENGTH: usize = 4;
-
-/// `VK_ROOT_BYTES` from `sp1-verifier-legacy` 6.0.2 — covers spell versions V12 and V13.
-const SP1_V6_0_VK_ROOT: [u8; 32] =
-    hex!("008cd56e10c2fe24795cff1e1d1f40d3a324528d315674da45d26afb376e8670");
-
-/// `VK_ROOT_BYTES` from `sp1-verifier` 6.2.0 — covers spell versions V14 and later.
-const SP1_V6_2_VK_ROOT: [u8; 32] =
-    hex!("002f850ee998974d6cc00e50cd0814b098c05bfade466d28573240d057f25352");
-
-fn verify_gnark_v5(
+#[cfg(feature = "pre-v16-groth16")]
+fn verify_pre_v16_proof(
     proof: &[u8],
-    public_inputs: &[u8],
-    sp1_vkey_hash: &[u8; 32],
-    groth16_vk: &[u8],
+    public_values: &[u8],
+    spell_vk: &[u8; 32],
+    spell_version: u32,
 ) -> anyhow::Result<()> {
-    if proof.len() < VK_HASH_PREFIX_LENGTH {
-        bail!("could not verify spell proof: invalid proof");
-    }
-    let groth16_vk_hash: [u8; 4] = Sha256::digest(groth16_vk)[..VK_HASH_PREFIX_LENGTH]
-        .try_into()
-        .map_err(|_| anyhow!("could not verify spell proof: invalid groth16 vk"))?;
-    if groth16_vk_hash != proof[..VK_HASH_PREFIX_LENGTH] {
-        bail!("could not verify spell proof: groth16 vkey hash mismatch");
-    }
-    Groth16Verifier::verify_gnark_proof(
-        &proof[VK_HASH_PREFIX_LENGTH..],
-        &[*sp1_vkey_hash, hash_public_inputs(public_inputs)],
-        groth16_vk,
-    )
-    .map_err(|e| anyhow!("could not verify spell proof: {:?}", e))
+    crate::groth16_bn254::verify_snark_proof(proof, public_values, spell_vk, spell_version)
 }
 
-fn verify_gnark_v6(
-    proof: &[u8],
-    public_inputs: &[u8],
-    sp1_vkey_hash: &[u8; 32],
-    groth16_vk: &[u8],
-    expected_vk_root: [u8; 32],
+#[cfg(not(feature = "pre-v16-groth16"))]
+fn verify_pre_v16_proof(
+    _proof: &[u8],
+    _public_values: &[u8],
+    _spell_vk: &[u8; 32],
+    spell_version: u32,
 ) -> anyhow::Result<()> {
-    if proof.len() < VK_HASH_PREFIX_LENGTH + 32 * 3 {
-        bail!("could not verify spell proof: invalid proof");
-    }
-    let groth16_vk_hash: [u8; 4] = Sha256::digest(groth16_vk)[..VK_HASH_PREFIX_LENGTH]
-        .try_into()
-        .map_err(|_| anyhow!("could not verify spell proof: invalid groth16 vk"))?;
-    if groth16_vk_hash != proof[..VK_HASH_PREFIX_LENGTH] {
-        bail!("could not verify spell proof: groth16 vkey hash mismatch");
-    }
-
-    let exit_code: [u8; 32] = proof[VK_HASH_PREFIX_LENGTH..VK_HASH_PREFIX_LENGTH + 32]
-        .try_into()
-        .unwrap();
-    let vk_root: [u8; 32] = proof[VK_HASH_PREFIX_LENGTH + 32..VK_HASH_PREFIX_LENGTH + 64]
-        .try_into()
-        .unwrap();
-    let proof_nonce: [u8; 32] = proof[VK_HASH_PREFIX_LENGTH + 64..VK_HASH_PREFIX_LENGTH + 96]
-        .try_into()
-        .unwrap();
-
-    if vk_root != expected_vk_root {
-        bail!("could not verify spell proof: vkey root mismatch");
-    }
-    if exit_code != [0u8; 32] {
-        bail!("could not verify spell proof: exit code mismatch");
-    }
-
-    Groth16Verifier::verify_gnark_proof(
-        &proof[VK_HASH_PREFIX_LENGTH + 96..],
-        &[
-            *sp1_vkey_hash,
-            hash_public_inputs(public_inputs),
-            exit_code,
-            vk_root,
-            proof_nonce,
-        ],
-        groth16_vk,
+    bail!(
+        "spell version {spell_version} needs Groth16 verification, which is built only with \
+         the `pre-v16-groth16` feature (guest builds)"
     )
-    .map_err(|e| anyhow!("could not verify spell proof: {:?}", e))
 }
 
 pub fn by_txid(prev_txs: &[Tx]) -> BTreeMap<TxId, Tx> {
@@ -354,28 +380,93 @@ pub fn by_txid(prev_txs: &[Tx]) -> BTreeMap<TxId, Tx> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_falcon {
+    use super::*;
+    use charms_teevm::{
+        SignatureScheme,
+        crypto::{
+            keygen_falcon_1024, public_keys_attestation_message, sign_falcon_1024,
+            sign_public_keys_attestation,
+        },
+        types::PublicKeyAttestation,
+    };
+    use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+    use std::sync::OnceLock;
+
+    /// A deterministic `(secret_key, public_key)` Falcon-1024 pair standing in for the teeVM
+    /// `SPELL_VK` key.
+    pub fn keypair() -> &'static (Vec<u8>, Vec<u8>) {
+        static KEY: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        KEY.get_or_init(|| {
+            let (sk, pk) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(16));
+            (sk.to_vec(), pk)
+        })
+    }
+
+    pub fn pins() -> VerificationPins {
+        VerificationPins {
+            v16_falcon_pubkey: Some(keypair().1.clone()),
+            ..Default::default()
+        }
+    }
+
+    /// The v16 proof of `spell` committed under `spell_vk`.
+    pub fn prove(spell_vk: &[u8; 32], spell: &NormalizedSpell) -> Vec<u8> {
+        let pv = to_serialized_pv(CURRENT_VERSION, spell_vk, spell);
+        sign_falcon_1024(&keypair().0, &pv, &mut ChaCha20Rng::seed_from_u64(1)).unwrap()
+    }
+
+    /// Pins whose teeVM attestation key is the test key.
+    pub fn attesting_pins() -> VerificationPins {
+        VerificationPins {
+            attestation_key: keypair().1.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// A `public_keys` attestation signed by the test key.
+    pub fn attest(
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        canister_id: &[u8],
+        keys: BTreeMap<SignatureScheme, Vec<u8>>,
+    ) -> PublicKeyAttestation {
+        let message = public_keys_attestation_message(vk, nonce, canister_id, &keys).unwrap();
+        let attestation = sign_public_keys_attestation(
+            &keypair().0,
+            &message,
+            &mut ChaCha20Rng::seed_from_u64(7),
+        )
+        .unwrap();
+        PublicKeyAttestation { keys, attestation }
+    }
+
+    /// The test key attested as `V16_FALCON_PUBKEY` for `spell_vk` under [`attesting_pins`].
+    pub fn v16_key_attestation(spell_vk: &[u8; 32]) -> PublicKeyAttestation {
+        attest(
+            spell_vk,
+            &[0; 32],
+            PRODUCTION_TEEVM_CANISTER_ID_BYTES,
+            BTreeMap::from([(SignatureScheme::Fn_Dsa_1024_V0_4_0, keypair().1.clone())]),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::str::FromStr;
 
     #[test]
-    fn current_sp1_vk_root_matches_hardcoded_constant() {
-        assert_eq!(SP1_V6_2_VK_ROOT, *sp1_verifier::VK_ROOT_BYTES);
-    }
-
-    #[test]
     fn version_15_keeps_its_program_key() {
         let current = [9u8; 32];
-        assert_eq!(spell_vk(V15, &current, false).unwrap(), &V15_SPELL_VK);
-        assert_eq!(
-            spell_vk(CURRENT_VERSION, &current, false).unwrap(),
-            &current
-        );
+        assert_eq!(spell_vk(V15, &current).unwrap(), &V15_SPELL_VK);
+        assert_eq!(spell_vk(CURRENT_VERSION, &current).unwrap(), &current);
     }
 
     #[test]
     fn spell_vk_unsupported_version_typed_error() {
-        let err = spell_vk(u32::MAX, &[0u8; 32], false).unwrap_err();
+        let err = spell_vk(u32::MAX, &[0u8; 32]).unwrap_err();
         assert_eq!(
             err.downcast_ref::<UnsupportedSpellVersion>(),
             Some(&UnsupportedSpellVersion(u32::MAX))
@@ -384,10 +475,124 @@ mod tests {
 
     #[test]
     fn groth16_vk_unsupported_version_typed_error() {
-        let err = groth16_vk(u32::MAX, false).unwrap_err();
+        for version in [CURRENT_VERSION, u32::MAX] {
+            let err = groth16_vk(version).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<UnsupportedSpellVersion>(),
+                Some(&UnsupportedSpellVersion(version))
+            );
+        }
+    }
+
+    #[test]
+    fn v16_proof_verifies_only_under_its_key_and_public_values() {
+        let spell_vk = [7u8; 32];
+        let spell = NormalizedSpell::default();
+        let pv = to_serialized_pv(CURRENT_VERSION, &spell_vk, &spell);
+        let proof = test_falcon::prove(&spell_vk, &spell);
+        let pubkey = test_falcon::keypair().1.as_slice();
+
+        verify_spell_proof(&proof, &pv, &spell_vk, CURRENT_VERSION, Some(pubkey)).unwrap();
+
+        let err = verify_spell_proof(&proof, &pv, &spell_vk, CURRENT_VERSION, None).unwrap_err();
+        assert!(
+            err.to_string().contains("no v16 Falcon public key"),
+            "{err}"
+        );
+
+        let other_pv = to_serialized_pv(CURRENT_VERSION, &[8u8; 32], &spell);
+        assert!(
+            verify_spell_proof(&proof, &other_pv, &spell_vk, CURRENT_VERSION, Some(pubkey))
+                .is_err()
+        );
+
+        let mut bad = proof.clone();
+        bad[100] ^= 1;
+        assert!(verify_spell_proof(&bad, &pv, &spell_vk, CURRENT_VERSION, Some(pubkey)).is_err());
+        assert!(
+            verify_spell_proof(
+                &proof[..1279],
+                &pv,
+                &spell_vk,
+                CURRENT_VERSION,
+                Some(pubkey)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn v0_public_values_are_bincode_of_the_hex_vk_and_spell() {
+        let vk = [7u8; 32];
+        let spell = NormalizedSpell::default();
+        let v0 = to_serialized_pv(V0, &vk, &spell);
+        assert_eq!(v0, bincode::serialize(&(vk_hex(&vk), &spell)).unwrap());
+        assert_eq!(v0[..8], 66u64.to_le_bytes());
+        assert_eq!(&v0[8..74], vk_hex(&vk).as_bytes());
+
+        for version in V1..=V14 {
+            let cbor = to_serialized_pv(version, &vk, &spell);
+            assert_eq!(cbor[..3], [0x82, 0x78, 66], "v{version}");
+            assert_ne!(cbor, v0, "v{version}");
+        }
+        for version in [V15, CURRENT_VERSION] {
+            let cbor = to_serialized_pv(version, &vk, &spell);
+            assert_eq!(cbor[0], 0x82, "v{version}");
+            assert_ne!(cbor, v0, "v{version}");
+        }
+    }
+
+    #[test]
+    fn future_versions_are_unsupported() {
+        let err = verify_spell_proof(&[], &[], &[0; 32], CURRENT_VERSION + 1, None).unwrap_err();
         assert_eq!(
             err.downcast_ref::<UnsupportedSpellVersion>(),
-            Some(&UnsupportedSpellVersion(u32::MAX))
+            Some(&UnsupportedSpellVersion(CURRENT_VERSION + 1))
+        );
+    }
+
+    #[cfg(not(feature = "pre-v16-groth16"))]
+    #[test]
+    fn pre_v16_proofs_need_the_guest_feature() {
+        let err = verify_spell_proof(&[], &[], &V15_SPELL_VK, V15, None).unwrap_err();
+        assert!(err.to_string().contains("pre-v16-groth16"), "{err}");
+    }
+
+    #[test]
+    fn default_pins_are_unfinalized_sentinels() {
+        let pins = VerificationPins::default();
+        assert_eq!(pins.teevm_canister_id, PRODUCTION_TEEVM_CANISTER_ID_BYTES);
+        assert!(pins.attestation_key.is_empty());
+        assert!(pins.v16_falcon_pubkey.is_none());
+        assert_eq!(pins.cardano_vkey_hash, [0; 28]);
+        assert!(pins.v16_cardano_script.is_empty());
+        assert_eq!(pins.pre_v16_burn_script_hash, PRE_V16_BURN_SCRIPT_HASH);
+        assert_eq!(pins.finality_vkeys.ethereum, ETHEREUM_FINALITY);
+        assert_eq!(
+            VerificationPins::from_deployment_pins(&V16DeploymentPins::default()),
+            pins
+        );
+    }
+
+    #[test]
+    fn deployment_pins_map_onto_verification_pins() {
+        let deployment = V16DeploymentPins {
+            v16_falcon_pubkey: Some(vec![1; 1793]),
+            scrolls_bitcoin_vk: Some([2; 32]),
+            cardano_vkey_hash: Some([3; 28]),
+            bitcoin_finality_vkey: Some([4; 32]),
+            ethereum_finality_vkey: Some([5; 32]),
+            ..Default::default()
+        };
+        let pins = VerificationPins::from_deployment_pins(&deployment);
+        assert_eq!(pins.v16_falcon_pubkey, Some(vec![1; 1793]));
+        assert_eq!(pins.scrolls_bitcoin_vk, [2; 32]);
+        assert_eq!(pins.cardano_vkey_hash, [3; 28]);
+        assert_eq!(pins.finality_vkeys.bitcoin, [4; 32]);
+        assert_eq!(pins.finality_vkeys.ethereum.vkey, [5; 32]);
+        assert_eq!(
+            pins.finality_vkeys.ethereum.charms,
+            ETHEREUM_FINALITY.charms
         );
     }
 

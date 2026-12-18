@@ -50,7 +50,7 @@ contract MetadataDigestTest is CharmsTestBase {
         assertEq(charms.metadataVersion(app), version);
 
         vm.chainId(block.chainid + 1);
-        Charms other = _deploy(16, PROGRAM_VKEY, verifier);
+        Charms other = _deploy(16, ethVerifierPubkey);
         other.setMetadata(app, metadata, version, abi.encodePacked(r, s, v));
         assertEq(other.metadataVersion(app), version);
     }

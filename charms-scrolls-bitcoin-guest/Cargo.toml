@@ -1,0 +1,29 @@
+[package]
+name = "charms-scrolls-bitcoin-guest"
+description = "teeVM guest behind SCROLLS_BITCOIN_VK: signs Bitcoin Scrolls inputs spent by proven v16 spells"
+version = "16.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0.104"
+charms-scrolls-guest-common = { path = "../charms-scrolls-guest-common" }
+charms-teevm = { path = "../charms-teevm" }
+
+[build-dependencies]
+charms-teevm = { path = "../charms-teevm" }
+serde_json = "1.0"
+
+[dev-dependencies]
+charms-scrolls-guest-common = { path = "../charms-scrolls-guest-common", features = ["test-support"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+strip = "symbols"
+panic = "abort"
+overflow-checks = true

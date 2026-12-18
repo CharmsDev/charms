@@ -236,8 +236,7 @@ pub struct AppKeypair {
 pub fn keygen(out: Option<PathBuf>) -> Result<()> {
     let secp = Secp256k1::new();
     let (secret_key, public_key_bytes) = loop {
-        let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).context("failed to obtain OS randomness")?;
+        let seed: [u8; 32] = bitcoin::secp256k1::rand::random();
         let Ok(sk) = SecretKey::from_slice(&seed) else {
             continue;
         };
@@ -268,7 +267,7 @@ pub fn keygen(out: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write as _;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -389,8 +388,7 @@ fn sign_wasm_at(key_path: &Path, wasm_path: &Path) -> Result<(B32, AppSignature)
 
     // BIP-340 recommends fresh auxiliary randomness for each signature to defend
     // against fault attacks; pull 32 bytes from the OS.
-    let mut aux_rand = [0u8; 32];
-    getrandom::getrandom(&mut aux_rand).context("failed to obtain OS randomness")?;
+    let aux_rand: [u8; 32] = bitcoin::secp256k1::rand::random();
     let signature = secp.sign_schnorr_with_aux_rand(&msg, &keypair, &aux_rand);
 
     let app_sig = AppSignature {

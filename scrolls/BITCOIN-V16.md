@@ -1,59 +1,356 @@
-# scrolls_bitcoin for spell version 16
+# Charms v16 deploy runbook
 
-`scrolls_bitcoin_v14` is `lmbwh-3qaaa-aaaak-qunha-cai`. That canister stays on its current wasm. It serves the v14 methods `sign` and `address`. This crate does not export either method. `rpgc6-oqaaa-aaaak-qy3uq-cai` calls `sign` on `lmbwh` to sign vault inputs that spend v14 outputs. Installing this wasm there removes `sign` and `address`, and those inputs can no longer be signed.
+This runbook deploys Charms protocol version 16. It installs the six teeVM guests, the dedicated finality canisters, the Cardano validator, and the Ethereum contract upgrade, in that order. Each step records public keys that later steps compile in, so run the steps in order and do not skip one.
 
-`scrolls_bitcoin_v15` is the existing canister `rpgc6-oqaaa-aaaak-qy3uq-cai`. Upgrade that canister from this tree. The id is already `scrolls_bitcoin_v15` in `.icp/data/mappings/ic.ids.json`. `--no-create` errors when that name is missing from the map, so the upgrade does not create a canister. There is no separate version-16 canister id. The identity that runs the upgrade has to be a controller of `rpgc6`. This runbook does not clear controllers.
+Do not run these commands as part of a code change. No pull request deploys, upgrades, or funds anything. This runbook has not been run yet.
 
-This tree's `CURRENT_VERSION` is 16. A wasm built from it verifies version 16 in the canister and embeds this tree's `SPELL_VK`. Version 16 has one key. `NEXT_SCROLLS_BITCOIN_CANISTER_ID` is a const match on `option_env!("NEXT_SCROLLS_BITCOIN_CANISTER_ID")`: `Some(id) => id`, `None => ""`. It is not an init argument. Version 16 does not consult it. Leave it unset on every command that compiles the wasm, so this id does not forward. `init` stays `service : () ->`. The upgrade commands pass no `--args`.
+The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md`. Its "Implementation units, U4" section lists the same ten steps.
 
-Until this upgrade, the deployed `rpgc6` wasm still embeds the previous version-16 key. After the upgrade, that same canister id embeds the key from this tree.
+## Read before you start
 
-The host keeps calling `addresses` on `rpgc6`. Upgrade mode keeps that id and its threshold keys, so `SCROLLS_ADDRS_PUBKEY` still matches. Forwarding checks a spell. It does not sign.
+Three rules apply to every step.
 
-Do not run these commands as part of a code change. This pull request does not deploy or upgrade anything. Ivan upgrades `rpgc6` from his own machine after this merges.
+- **Do not delete or upgrade the pre-v16 canisters.** They hold the threshold keys for pre-v16 outputs. A new wasm on any of them can make those outputs unspendable.
 
-## Upgrade
+  | Canister | ID |
+  | --- | --- |
+  | `scrolls_bitcoin_v15` | `rpgc6-oqaaa-aaaak-qy3uq-cai` |
+  | `scrolls_bitcoin_v14` | `lmbwh-3qaaa-aaaak-qunha-cai` |
+  | `scrolls_litecoin` | `ya3wx-vqaaa-aaaak-qzmja-cai` |
+  | `scrolls_cardano` | `tty7k-waaaa-aaaak-qvngq-cai` |
 
-`icp build` and `icp deploy` both compile. `icp deploy` compiles again, so both commands unset `NEXT_SCROLLS_BITCOIN_CANISTER_ID`. The `@dfinity/rust` recipe in `icp.yaml` runs `cargo`, and cargo inherits that process environment. `option_env!` reads it. `--mode upgrade` preserves canister state and runs the upgrade hook. `--cycles` pays for creation and conflicts with `--no-create`, so the deploy command does not pass it.
+  `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) and `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) also stay on their current wasm.
+- **Commit no secret.** The hedge secret `S`, the five developer keys, the deploy identity, and the Ethereum admin key stay offline. Keep two offline backups of each. The pins file holds public values only.
+- **Guess no key.** Every pin comes from a command output in this runbook. An unset pin compiles to a sentinel that fails closed. The immutable spell checker can never be replaced, so a wrong or missing pin in step 6 breaks protocol version 16 for good.
 
-The wasm this installs is the `scrolls_bitcoin` package, written to `.icp/cache/artifacts/scrolls_bitcoin_v15`. The Litecoin wasm is a different artifact and a different canister. `BITCOIN-V16.md` upgrades `rpgc6`. `LITECOIN.md` upgrades `ya3wx-vqaaa-aaaak-qzmja-cai`.
+**Accepted risk.** A v16 Scrolls output is locked to a key `P` that only teeVM can sign with. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently. Losing the teeVM canister, its hedge secret `S`, or its vetKD key causes this.
+
+## Pinned values
+
+| Name | Value |
+| --- | --- |
+| Production teeVM canister | `tacke-5iaaa-aaaay-aae4q-cai` |
+| teeVM subnet | `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` |
+| teeVM runtime | `teevm/teevm` commit `b86b027cda6114fe59963fe49247d9cebde2b90b` |
+| `PRE_V16_BURN_SCRIPT_HASH` | `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313` |
+| `MITHRIL_NETWORK` | `mainnet` |
+| `MITHRIL_GENESIS_VK` | `bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` |
+| Ethereum `Charms` proxy | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
+
+`finality_cardano` compiles in `MITHRIL_NETWORK`, `MITHRIL_GENESIS_VK`, and a minimum depth of 180 blocks.
+
+## Scrolls signing nonce
+
+A v16 Scrolls output pays a Taproot output with internal key `NUMS_H` and one leaf `<P> OP_CHECKSIG`. `P` is the `Schnorr_Secp256k1` key from `public_keys(SCROLLS_BITCOIN_VK or SCROLLS_LITECOIN_VK, signing_nonce, {Schnorr_Secp256k1})`.
+
+`signing_nonce` is `SHA-256` of a 40-byte preimage, `anchor_32 || prev_vout_le || vout_le`. The values come from the creating transaction's first input:
+
+- **Non-coinbase creator.** `anchor_32` is `prev_txid` in wire byte order. `prev_vout_le` is the input's `vout` as 4 little-endian bytes.
+- **Coinbase creator** (the first input is the null outpoint). `anchor_32` is the BIP34 block height as 4 little-endian bytes followed by 28 zero bytes. `prev_vout_le` is `ffffffff`.
+- `vout_le` is the Scrolls output index as 4 little-endian bytes.
+
+| Case | Preimage | `signing_nonce` |
+| --- | --- | --- |
+| Display `prev_txid` `0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20`, `prev_vout = 1`, `vout = 2` | `201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a0908070605040302010100000002000000` | `466f47be73d2a242a9fe0a79612941e3c0e627f0f12de6188447e0287fbfe61a` |
+| Coinbase at height 840000, `vout = 2` | `40d10c0000000000000000000000000000000000000000000000000000000000ffffffff02000000` | `8625b23fcd0597a6890e06bf889afe097283636fb46a5c763fa0c67d387aa831` |
+
+`test-vectors/scrolls-nonces.json` holds these vectors.
+
+## Prerequisites
+
+You need these tools:
+
+- Rust 1.96 with the `wasm32-wasip1` target, `clang`, and a WASI sysroot. See `CLAUDE.md`.
+- The `charms` CLI built from this tree: `cargo install --path . --locked`.
+- [icp-cli](https://github.com/dfinity/icp-cli), Aiken v1.1.24, Foundry v1.8.5, Wasmtime, `jq`, `xxd`, and GNU `b2sum`.
+- A checkout of `teevm/teevm` at the pinned commit.
+
+You need these accounts:
+
+- An ICP deploy identity. It is the sole controller of teeVM and holds a teeVM ledger credit account. `deploy`, `prepare`, `public_keys`, and `run` charge that account, and the `prices` query lists the rates.
+- An ICP identity with cycles to create the three finality canisters.
+- The Ethereum admin key of the `Charms` proxy.
+
+Set up the working directory. Run every later command from the root of this repository, in the same shell.
+
+```bash
+export V16="$HOME/charms-v16"
+export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at b86b027cda6114fe59963fe49247d9cebde2b90b
+export CHARMS_V16_PINS_FILE="$V16/pins.json"
+mkdir -p -m 700 "$V16/keys" "$V16/wasm"
+echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"
+
+ZERO32=0000000000000000000000000000000000000000000000000000000000000000
+# Candid blob literal from hex.
+blob() { printf 'blob "%s"' "$(printf '%s' "$1" | sed 's/../\\&/g')"; }
+# Call the production teeVM canister as the deploy identity.
+teevm() { (cd "$TEEVM_DIR" && icp canister call -e production teevm "$@"); }
+# Add or replace one hex pin.
+pin() { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CHARMS_V16_PINS_FILE" >"$CHARMS_V16_PINS_FILE.tmp" && mv "$CHARMS_V16_PINS_FILE.tmp" "$CHARMS_V16_PINS_FILE"; }
+```
+
+`CHARMS_V16_PINS_FILE` is the JSON file that `charms-lib/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-teevm/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
+
+Keep every `.wasm` file you deploy in `$V16/wasm`. A replacement deploy signs the BLAKE3 hash of the stored module.
+
+## Deploy
+
+### 1. Install teeVM and provision the hedge secret
+
+An in-place upgrade over a pre-hedge or pre-nonce teeVM is not supported. A reinstall erases every module stored in teeVM.
+
+1. From `$TEEVM_DIR`, stop teeVM and wait until its status is `stopped`.
+
+   ```bash
+   icp canister stop -e production teevm
+   ```
+
+2. Install teeVM. Use `./scripts/deploy.sh teevm` for a fresh install, or the command below for a reinstall. The script pins the subnet `re2t4-...` and refuses unsafe modes.
+
+   ```bash
+   ./scripts/deploy.sh --mode reinstall teevm
+   ```
+
+3. Make the deploy identity the sole controller of teeVM.
+4. Provision `S` with `scripts/hedge-provision`. Follow "Provisioning S" in `IMPLEMENTATION.md` of the teeVM checkout. Keep `S` out of `icp.yaml`, environment variables, CI, and logs.
+5. Confirm that `hedge_status` returns the check value of your `S`.
+
+The same `S` reproduces the same keys after a later reinstall.
+
+### 2. Record the attestation key
+
+```bash
+teevm attestation_key --query
+```
+
+Verify the response before you pin it:
+
+1. Verify the CBOR `certificate` against the IC root public key, including the subnet delegation, `canister_ranges`, and `/time`.
+2. Confirm that `/canister/tacke-5iaaa-aaaay-aae4q-cai/certified_data` equals `SHA-256("teevm/v0/certified-attestation-key" || public_key)`. `charms_teevm::crypto::certified_attestation_key_hash` computes this value.
+3. Confirm that the certified `module_hash` is the teeVM build from step 1, and that `controllers` lists only the deploy identity.
+
+Then pin the 1793-byte `public_key`.
+
+```bash
+pin attestation_key <public_key hex>
+```
+
+### 3. Create the five developer keys
+
+Each updatable chain guest has its own Falcon-1024 developer key. Whoever holds a guest's key can replace that guest's code, so the Scrolls keys control every v16 Scrolls output. Store the key files offline after the deploy.
+
+```bash
+for guest in scrolls_bitcoin scrolls_litecoin cardano eth_verifier metadata; do
+	charms teevm keygen --out "$V16/keys/$guest.json"
+	pin "${guest}_vk" "$(charms teevm vk --pubkey "$V16/keys/$guest.json")"
+done
+jq -r '[.scrolls_bitcoin_vk, .scrolls_litecoin_vk, .cardano_vk, .eth_verifier_vk, .metadata_vk] | length, (unique | length)' "$CHARMS_V16_PINS_FILE"
+```
+
+The last command prints `5` twice when the five VKs are pairwise distinct.
+
+### 4. Seal the Cardano runtime key with a stub
+
+The version 1 module at `CARDANO_VK` is `charms-cardano-guest-stub`, which traps on every input. It fixes the Ed25519 key that `V16_CARDANO_SCRIPT` will require, and it cannot produce a signature.
+
+```bash
+charms-spell-checker/build-guests.sh
+cp target/teevm-guests/charms-cardano-guest-stub.wasm "$V16/wasm/cardano-v1.wasm"
+wasmtime run "$V16/wasm/cardano-v1.wasm" </dev/null && echo "stub did not trap" >&2
+
+charms teevm sign-deploy --wasm "$V16/wasm/cardano-v1.wasm" --key "$V16/keys/cardano.json" \
+	--version 1 --out "$V16/wasm/cardano-v1.deploy.bin"
+teevm deploy --args-file "$V16/wasm/cardano-v1.deploy.bin" --args-format bin
+
+CARDANO_VK=$(jq -r .cardano_vk "$CHARMS_V16_PINS_FILE")
+teevm module_metadata "(record { vk = $(blob "$CARDANO_VK") })" --query
+teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Ed25519 } } })"
+```
+
+`sign-deploy` hashes and signs the decompressed module, and refuses a module over 10 MiB. The request carries the module gzipped when gzip makes it smaller. A `deploy` call from `teevm` is an ICP ingress message, so `sign-deploy` refuses a request over 2 MiB. Pass `--allow-oversized` only to write a request for a canister that relays it to teeVM by inter-canister call.
+
+Check these results:
+
+- `deploy` returns `CARDANO_VK`.
+- `module_metadata` returns `Updatable` with `version = 1` and a null `previous_hash`.
+- The `public_keys` attestation verifies under `attestation_key` for `CARDANO_VK`, `ZERO32`, and the teeVM canister ID. `charms_teevm::crypto::verify_public_keys_attestation` performs this check.
+
+Then pin the 32-byte Ed25519 key and its hash.
+
+```bash
+CARDANO_VKEY=<Ed25519 key hex>
+pin cardano_vkey "$CARDANO_VKEY"
+pin cardano_vkey_hash "$(printf '%s' "$CARDANO_VKEY" | xxd -r -p | b2sum -l 224 | cut -d' ' -f1)"
+```
+
+### 5. Compile the Cardano validator and deploy the finality canisters
+
+Compile `V16_CARDANO_SCRIPT` with `CARDANO_VKEY_HASH` hardcoded. Write the blueprint to `plutus-mainnet.json` so local `aiken build` runs keep using the default zero placeholder.
+
+```bash
+cd cardano
+printf '\n[config.mainnet]\ncardano_vkey_hash = { bytes = "%s", encoding = "hex" }\n' \
+	"$(jq -r .cardano_vkey_hash "$CHARMS_V16_PINS_FILE")" >>aiken.toml
+aiken build --env mainnet --out plutus-mainnet.json
+jq -r '.validators[] | "\(.title) \(.hash)"' plutus-mainnet.json
+cd ..
+pin v16_cardano_script "$(jq -r '.validators[] | select(.title == "v16_charms.v16_charms.mint") | .compiledCode' cardano/plutus-mainnet.json)"
+```
+
+Every `pre_v16_burn` entry must still print `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313`. Every `v16_charms` entry must print a hash other than `1aaa6463c127ca8e743d8748262458c2ec07aa915a367639cff490f6`, which is the default zero-hash placeholder build.
+
+Deploy the three finality canisters. Each one derives its Ed25519 key from its canister ID. The spell checker compiles these keys in permanently, so never delete these canisters. Upgrade them in place only.
 
 ```bash
 cd scrolls
-env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID icp build scrolls_bitcoin_v15 -e ic
-env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID icp deploy scrolls_bitcoin_v15 --mode upgrade --no-create -e ic --yes
+for canister in finality_bitcoin finality_litecoin finality_cardano; do
+	icp deploy "$canister" -e ic --cycles <creation cycles>
+	icp canister call "$canister" vkey -e ic
+done
+icp canister call scrolls_ethereum finality_public_key --query -e ic
+cd ..
 ```
 
-Confirm the artifact exists:
+Pin the four keys:
 
 ```bash
-set -euo pipefail
-wasm=.icp/cache/artifacts/scrolls_bitcoin_v15
-test -s "$wasm"
+pin bitcoin_finality_vkey <finality_bitcoin vkey>
+pin litecoin_finality_vkey <finality_litecoin vkey>
+pin cardano_finality_vkey <finality_cardano vkey>
+pin ethereum_finality_vkey <scrolls_ethereum finality_public_key hex>
 ```
 
-This Bitcoin wasm contains `lmbwh-3qaaa-aaaak-qunha-cai` on purpose. `rpgc6` calls that canister's `sign`. A principal scan of this file finds `lmbwh`.
+The `scrolls_ethereum` key must equal `ETHEREUM_FINALITY.vkey` in `charms-client/src/ethereum_tx.rs`. Stop if it does not.
 
-## Cycles
+### 6. Deploy the immutable spell checker
 
-icp-cli pays from the cycles ledger of the identity running the command. The admin cycles wallet `qcncw-aqaaa-aaaac-qhmma-cai` is empty, and these commands do not use it. The admin identity's cycles ledger holds about 3.8T cycles. `icp canister top-up` draws that ledger balance onto the canister's operating balance. `icp cycles transfer` only credits a principal's ledger balance, so it does not fund `rpgc6`.
-
-Read status before the upgrade. When the cycles balance is too low to upgrade, top up, then run the deploy above.
+The spell checker compiles in `attestation_key`, `scrolls_bitcoin_vk`, `scrolls_litecoin_vk`, `cardano_vkey_hash`, `v16_cardano_script`, `pre_v16_burn_script_hash`, and the four finality keys. Confirm that every one of these pins is set before you build. You cannot replace this module.
 
 ```bash
-cd scrolls
-icp cycles balance -e ic
-icp canister status scrolls_bitcoin_v15 -e ic
-icp canister top-up rpgc6-oqaaa-aaaak-qy3uq-cai --amount 1T -e ic
+jq '{attestation_key, scrolls_bitcoin_vk, scrolls_litecoin_vk, cardano_vkey_hash, v16_cardano_script, pre_v16_burn_script_hash, bitcoin_finality_vkey, litecoin_finality_vkey, cardano_finality_vkey, ethereum_finality_vkey} | map_values(. != null)' "$CHARMS_V16_PINS_FILE"
+
+charms-spell-checker/build-guests.sh
+cp target/teevm-guests/charms-spell-checker.wasm "$V16/wasm/spell-checker.wasm"
+SPELL_VK=$(charms teevm vk --wasm "$V16/wasm/spell-checker.wasm")
+charms teevm sign-deploy --wasm "$V16/wasm/spell-checker.wasm" --out "$V16/wasm/spell-checker.deploy.bin"
+teevm deploy --args-file "$V16/wasm/spell-checker.deploy.bin" --args-format bin
+teevm module_metadata "(record { vk = $(blob "$SPELL_VK") })" --query
+teevm public_keys "(record { vk = $(blob "$SPELL_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Fn_Dsa_1024_V0_4_0 } } })"
 ```
 
-## Verify
+Check these results:
+
+- `deploy` returns `SPELL_VK`.
+- `module_metadata` returns `Immutable`.
+- The `public_keys` attestation verifies for `SPELL_VK`, `ZERO32`, and the teeVM canister ID.
+
+Then pin both values. The 1793-byte Falcon key is `V16_FALCON_PUBKEY`.
 
 ```bash
-cd scrolls
-icp canister status rpgc6-oqaaa-aaaak-qy3uq-cai -e ic
-icp canister call scrolls_bitcoin_v15 config --query -e ic
-icp canister call scrolls_bitcoin_v15 cycles_balance --query -e ic
+pin spell_vk "$SPELL_VK"
+pin v16_falcon_pubkey <Fn_Dsa_1024_V0_4_0 key hex>
 ```
 
-`lmbwh-3qaaa-aaaak-qunha-cai` stays on its current wasm. `scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`), `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`), and the Ethereum proxy `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` stay on their current deployments.
+### 7. Replace the Cardano stub with the production guest
+
+The production `charms-cardano-guest` embeds `V16_CARDANO_SCRIPT` and pins `(SPELL_VK, V16_FALCON_PUBKEY)`. It deploys as version 2 over the stub, so `CARDANO_VK` and `CARDANO_VKEY_HASH` do not change.
+
+```bash
+charms-spell-checker/build-guests.sh
+cp target/teevm-guests/charms-cardano-guest.wasm "$V16/wasm/cardano-v2.wasm"
+charms teevm sign-deploy --wasm "$V16/wasm/cardano-v2.wasm" --key "$V16/keys/cardano.json" \
+	--version 2 --previous-wasm "$V16/wasm/cardano-v1.wasm" --out "$V16/wasm/cardano-v2.deploy.bin"
+teevm deploy --args-file "$V16/wasm/cardano-v2.deploy.bin" --args-format bin
+teevm module_metadata "(record { vk = $(blob "$CARDANO_VK") })" --query
+teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Ed25519 } } })"
+```
+
+`module_metadata` must return `version = 2` with `previous_hash` set. `public_keys` must return the same `CARDANO_VKEY` as step 4.
+
+### 8. Deploy the Scrolls, Ethereum verifier, and metadata guests
+
+Each of these four guests pins `(SPELL_VK, V16_FALCON_PUBKEY)` and deploys directly at version 1 under its own developer key.
+
+```bash
+charms-spell-checker/build-guests.sh
+for pair in \
+	scrolls_bitcoin:charms-scrolls-bitcoin-guest \
+	scrolls_litecoin:charms-scrolls-litecoin-guest \
+	eth_verifier:charms-eth-verifier-guest \
+	metadata:charms-metadata-guest
+do
+	guest=${pair%%:*}
+	bin=${pair#*:}
+	cp "target/teevm-guests/$bin.wasm" "$V16/wasm/$guest-v1.wasm"
+	charms teevm sign-deploy --wasm "$V16/wasm/$guest-v1.wasm" --key "$V16/keys/$guest.json" \
+		--version 1 --out "$V16/wasm/$guest-v1.deploy.bin"
+	teevm deploy --args-file "$V16/wasm/$guest-v1.deploy.bin" --args-format bin
+done
+
+for guest in eth_verifier metadata; do
+	vk=$(jq -r ".${guest}_vk" "$CHARMS_V16_PINS_FILE")
+	teevm public_keys "(record { vk = $(blob "$vk"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Schnorr_Secp256k1 } } })"
+done
+```
+
+Each `deploy` must return the VK pinned in step 3. Verify both attestations, then pin the two 32-byte BIP-340 keys.
+
+```bash
+pin eth_verifier_pubkey <ETH_VERIFIER_VK Schnorr_Secp256k1 key hex>
+pin metadata_signer_v16_pubkey <METADATA_VK Schnorr_Secp256k1 key hex>
+```
+
+The Scrolls guests have no single key to pin. Their keys are per output.
+
+### 9. Publish the keys in `charms` and upgrade Ethereum
+
+The pins file is now final. Open one pull request that commits these files:
+
+- `$CHARMS_V16_PINS_FILE`, as the pins that release builds of `charms` and `charms-lib` compile in.
+- The `[config.mainnet]` section of `cardano/aiken.toml` and `cardano/plutus-mainnet.json`.
+
+After it merges, build `charms` from that commit and confirm that `charms spell vk` prints `SPELL_VK`. Anyone can rebuild `charms-spell-checker` with the committed pins file and compare its BLAKE3 hash with `SPELL_VK`.
+
+Upgrade the Ethereum proxy. The new `CharmsApply` pins `ETH_VERIFIER_PUBKEY`, and the new `Charms` implementation pins `METADATA_SIGNER_V16_PUBKEY`. The token implementation and the legacy `metadataSigner` stay the same.
+
+```bash
+cd ethereum
+forge soldeer install
+export RPC_URL=<Ethereum mainnet RPC URL>
+PROXY=0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0
+ADMIN=$(cast call "$PROXY" 'admin()(address)' --rpc-url "$RPC_URL")
+TOKEN=$(cast call "$PROXY" 'tokenImplementation()(address)' --rpc-url "$RPC_URL")
+LEGACY_SIGNER=$(cast call "$PROXY" 'metadataSigner()(address)' --rpc-url "$RPC_URL")
+ETH_VERIFIER_PUBKEY=0x$(jq -r .eth_verifier_pubkey "$CHARMS_V16_PINS_FILE")
+METADATA_SIGNER_V16=0x$(jq -r .metadata_signer_v16_pubkey "$CHARMS_V16_PINS_FILE")
+
+forge create src/CharmsApply.sol:CharmsApply --rpc-url "$RPC_URL" --account <admin> --broadcast \
+	--constructor-args 16 "$ETH_VERIFIER_PUBKEY"
+forge create src/Charms.sol:Charms --rpc-url "$RPC_URL" --account <admin> --broadcast \
+	--constructor-args <CharmsApply address> "$TOKEN" "$LEGACY_SIGNER" "$METADATA_SIGNER_V16"
+cast send "$PROXY" 'upgradeToAndCall(address,bytes)' <Charms implementation address> 0x \
+	--rpc-url "$RPC_URL" --account <admin>
+
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL" \
+	--sig 'check(address,address,address,bytes32,bytes32)' \
+	"$PROXY" "$ADMIN" "$LEGACY_SIGNER" "$ETH_VERIFIER_PUBKEY" "$METADATA_SIGNER_V16"
+cd ..
+```
+
+`upgradeToAndCall` reverts unless the caller is the admin and the new implementation reports the current token and a non-zero legacy signer. `Deploy.check` reverts unless the proxy reports both new keys and spell version 16.
+
+### 10. Update a chain guest during version 16
+
+Replace a chain guest at its existing VK to ship new code, for example to change spell extraction for a chain. Build the new module with the same `CHARMS_V16_PINS_FILE`, so it pins the same `(SPELL_VK, V16_FALCON_PUBKEY)`. The spell checker never changes during version 16.
+
+```bash
+charms-spell-checker/build-guests.sh
+cp target/teevm-guests/<binary>.wasm "$V16/wasm/<guest>-v<N>.wasm"
+charms teevm sign-deploy --wasm "$V16/wasm/<guest>-v<N>.wasm" --key "$V16/keys/<guest>.json" \
+	--version <N> --previous-wasm "$V16/wasm/<guest>-v<N-1>.wasm" --out "$V16/wasm/<guest>-v<N>.deploy.bin"
+teevm deploy --args-file "$V16/wasm/<guest>-v<N>.deploy.bin" --args-format bin
+```
+
+Use a version that is not lower than the stored version. By convention, add 1. teeVM rejects a replacement without the matching `previous_hash` before it charges. Version `0xffffffff` freezes the module against every later deploy, so use it only to retire a guest for good.
+
+After the deploy, `module_metadata` must report the new version. `public_keys` must return the same keys as before: Scrolls output keys, `CARDANO_VKEY`, `ETH_VERIFIER_PUBKEY`, or `METADATA_SIGNER_V16_PUBKEY`.

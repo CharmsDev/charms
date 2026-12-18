@@ -5,6 +5,10 @@ members = [
     "src/scrolls_cardano",
     "src/scrolls_ethereum",
     "src/charms_metadata",
+    "src/finality_pow",
+    "src/finality_bitcoin",
+    "src/finality_litecoin",
+    "src/finality_cardano",
 ]
 resolver = "2"
 

@@ -56,6 +56,11 @@ contract Demo is Script {
 
     address internal constant METADATA_SIGNER = 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC;
 
+    /// @dev x(G), the BIP-340 key of secret 1, stands in for both teeVM keys. The demo's spells
+    /// are native and it publishes no metadata, so nothing is signed under it.
+    bytes32 internal constant TEEVM_PUBKEY =
+        0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
+
     /// @dev Anvil account #1. Receives the vault charm and unwraps it.
     uint256 internal constant RECIPIENT_KEY =
         0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d;
@@ -93,16 +98,21 @@ contract Demo is Script {
 
         console2.log("=== 2. deploy Charms ===");
         console2.log("Charms locks ETH. A native spell carries an empty proof");
-        console2.log("call Deploy.run(factory, admin, metadataSigner)");
+        console2.log(
+            "call Deploy.run(factory, admin, metadataSigner, ethVerifierPubkey, metadataSignerV16)"
+        );
         console2.log("  factory", FACTORY);
         console2.log("  admin", HOLDER);
         console2.log("  metadataSigner", METADATA_SIGNER);
+        console2.log("  ethVerifierPubkey", vm.toString(TEEVM_PUBKEY));
+        console2.log("  metadataSignerV16", vm.toString(TEEVM_PUBKEY));
         Deploy deployScript = new Deploy();
-        Charms charms = deployScript.run(FACTORY, HOLDER, METADATA_SIGNER);
+        Charms charms =
+            deployScript.run(FACTORY, HOLDER, METADATA_SIGNER, TEEVM_PUBKEY, TEEVM_PUBKEY);
         console2.log("Charms (the proxy you call)", address(charms));
         console2.log("admin", charms.admin());
         console2.log("spell version", uint256(charms.SPELL_VERSION()));
-        console2.log("verifier", address(charms.APPLY().VERIFIER()));
+        console2.log("eth verifier pubkey", vm.toString(charms.APPLY().ETH_VERIFIER_PUBKEY()));
 
         console2.log("call Charms.vaultOf(address(0))");
         (ICharmsTypes.App memory vault, uint8 scale) = charms.vaultOf(address(0));

@@ -687,8 +687,9 @@ contract TokenTest is CharmsTestBase {
         s.outs[0] = Output(owner, _charms(_token(0, amount)));
         s.versionedApps = new Pin[](1);
         s.versionedApps[0] = Pin(app.vk, version, keccak256(abi.encodePacked("wasm", version)));
+        bytes memory proof = _proof(s);
         vm.prank(owner);
-        txId = charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        txId = charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function _page(App memory app, address owner) private view returns (UtxoRef[] memory page) {

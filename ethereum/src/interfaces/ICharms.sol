@@ -140,6 +140,8 @@ interface ICharmsErrors {
     error ProofNotRequired();
     error ProofRequired();
     error ProofsUnsupported();
+    error InvalidProof();
+    error InvalidPubkey();
     error BeamingUnsupported();
     error ProvedSpellWithoutInputs();
     error MalformedBlob();
@@ -180,9 +182,11 @@ interface ICharms is ICharmsErrors {
     /// @notice Spend `spell.ins` and create `spell.outs`. Returns the new `ethTxId`.
     /// @dev Wallets and the CLI call this for any spell that is not an ERC-20 `transfer` or a
     /// vault lock or unlock. `proof` is empty when the contract can check the spell itself, and
-    /// required otherwise. `salt` is used when `ins` is empty (a placeholder). Otherwise `salt`
-    /// is 0. `signatures` has one entry per input owner other than `msg.sender`, in order of first
-    /// appearance, over EIP-712 `Spend(bytes32 txId)`. ECDSA or ERC-1271 `staticcall`.
+    /// required otherwise. A required `proof` is the 32-byte `spellVk`, the 64-byte BIP-340
+    /// signature of `ETH_VERIFIER_VK`, and the 1280-byte Falcon-1024 proof, in that order.
+    /// `salt` is used when `ins` is empty (a placeholder). Otherwise `salt` is 0. `signatures` has
+    /// one entry per input owner other than `msg.sender`, in order of first appearance, over
+    /// EIP-712 `Spend(bytes32 txId)`. ECDSA or ERC-1271 `staticcall`.
     function transact(
         ICharmsTypes.Spell calldata spell,
         bytes32 salt,
@@ -225,17 +229,24 @@ interface ICharms is ICharmsErrors {
     /// @dev Immutable in this bytecode.
     function tokenImplementation() external view returns (address);
 
-    /// @notice Signer `setMetadata` accepts.
+    /// @notice Legacy ECDSA signer `setMetadata` accepts below version `1 << 63`.
     /// @dev Immutable in this bytecode. Not a proxy slot.
     function metadataSigner() external view returns (address);
+
+    /// @notice BIP-340 key of the `METADATA_VK` teeVM guest, which `setMetadata` accepts from
+    /// version `1 << 63`. Fixed across guest updates.
+    /// @dev Immutable in this bytecode. Not a proxy slot.
+    function metadataSignerV16() external view returns (bytes32);
 
     /// @notice Accepted publication. Indexers read `appKey`, `version`, and the hash.
     event MetadataSet(bytes32 indexed appKey, uint64 version, bytes32 metadataHash);
 
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app.
-    /// @dev Anyone may call. `version` is the Bitcoin block time `sign_metadata`
-    /// returned. It must exceed the stored version. The first success freezes
-    /// `decimals`.
+    /// @dev Anyone may call. `version` must exceed the stored version. The first success freezes
+    /// `decimals`. A 65-byte `sig` is `metadataSigner`'s `r || s || v`, and `version` is the
+    /// Bitcoin block time `sign_metadata` returned, below `1 << 63`. A 64-byte `sig` is
+    /// `metadataSignerV16`'s BIP-340 signature, and `version` is `(1 << 63)` plus the proven
+    /// Bitcoin block height.
     function setMetadata(
         ICharmsTypes.App calldata app,
         ICharmsTypes.Metadata calldata metadata,

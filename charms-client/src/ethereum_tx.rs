@@ -1,15 +1,15 @@
 use crate::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, V15,
-    tx::{self, EnchantedTx, Tx},
+    finality::verify_ed25519_finality,
+    tx::{self, EnchantedTx, Tx, VerificationPins},
     utxo_id_hash_with_nonce,
 };
 use anyhow::{Context, ensure};
 use charms_data::{App, B32, Data, NFT, NativeOutput, TOKEN, TxId, UtxoId, VersionedApp, util};
-use cml_chain::crypto::{Ed25519Signature, Vkey};
-use cml_core::serialization::RawBytesEncoding;
+use charms_teevm::crypto::FALCON_1024_SIG_LEN;
 use hex_literal::hex;
 use serde::{Deserialize, Serialize};
-use serde_with::{IfIsHumanReadable, hex::Hex, serde_as};
+use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};
 use sha2::Sha256;
 use sha3::{Digest, Keccak256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,11 +19,24 @@ pub const ENVELOPE_PREFIX: &[u8] = b"CHET";
 
 const MAX_OUTPUTS: usize = 64;
 
+/// `keccak256("charms/ethereum/eth-verifier/v16")`.
+pub const ETH_VERIFIER_DOMAIN: [u8; 32] =
+    hex!("a3f0c5c392564dc40ac36b14e1af3f9267650a30951feed07afc85e8d72a70fb");
+/// `keccak256("charms/ethereum/metadata/v16")`.
+pub const METADATA_V16_DOMAIN: [u8; 32] =
+    hex!("aebb4d158ab24eddac11def2b537fc9e6bafb5c328dafd84731845867e0103d2");
+/// A v16 metadata version is `V16_METADATA_VERSION_BIT + proven_block_height`.
+pub const V16_METADATA_VERSION_BIT: u64 = 1 << 63;
+/// A v16 record proof: the `ETH_VERIFIER_VK` BIP-340 signature `r || s`, then the Falcon proof.
+pub const ETH_V16_PROOF_LEN: usize = 64 + FALCON_1024_SIG_LEN;
+
 pub const TRANSACT_SIGNATURE: &str = "transact((uint32,(uint32,bytes32,bytes32)[],bytes[],(bytes32,uint32,bytes32)[],((bytes32,uint32),(uint32,uint64,bytes)[],(bytes32,uint32,bytes32)[])[],(bytes32,uint32)[],(address,(uint32,uint64,bytes)[])[],(uint32,bytes32)[],uint32[]),bytes32,bytes,bytes[])";
 
 /// One Ethereum Charms record. The id is `keccak256` of the CHIP-0020 preimage, not the
 /// Ethereum transaction hash. `anchor` is set only when `ins` is empty. `caller` and `salt`
 /// are not part of the id. `proof` is empty on the native path and is not part of the id.
+/// A v16 proved record carries the `spell_vk` its proof commits to and an
+/// [`ETH_V16_PROOF_LEN`]-byte `proof`.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct EthereumTx {
@@ -37,6 +50,9 @@ pub struct EthereumTx {
     pub spell: Vec<u8>,
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub proof: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
+    pub spell_vk: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex>>")]
     pub caller: Option<[u8; 20]>,
@@ -85,35 +101,6 @@ pub const ETHEREUM_FINALITY: EthereumFinality = EthereumFinality {
     charms: hex!("7f7ab9224782de7a20e89e6fc0de52ff6b48d8f0"),
 };
 
-#[cfg(test)]
-thread_local! {
-    static FINALITY_OVERRIDE: std::cell::Cell<Option<EthereumFinality>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub struct FinalityGuard;
-
-#[cfg(test)]
-pub fn set_finality_override(params: EthereumFinality) -> FinalityGuard {
-    FINALITY_OVERRIDE.with(|cell| cell.set(Some(params)));
-    FinalityGuard
-}
-
-#[cfg(test)]
-impl Drop for FinalityGuard {
-    fn drop(&mut self) {
-        FINALITY_OVERRIDE.with(|cell| cell.set(None));
-    }
-}
-
-fn ethereum_finality() -> EthereumFinality {
-    #[cfg(test)]
-    if let Some(params) = FINALITY_OVERRIDE.with(|cell| cell.get()) {
-        return params;
-    }
-    ETHEREUM_FINALITY
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum NativeFailure {
     #[error("app {index} has tag {tag}, not t or n")]
@@ -150,8 +137,6 @@ pub enum NativeFailure {
     OneSender,
     #[error("a native spell is version 16, not {version}")]
     Version { version: u32 },
-    #[error("a native spell is not a mock")]
-    Mock,
 }
 
 impl NativeFailure {
@@ -182,9 +167,6 @@ pub fn native_spell(spell: &NormalizedSpell, sources: &[InputSource]) -> Result<
         return Err(NativeFailure::Version {
             version: spell.version,
         });
-    }
-    if spell.mock {
-        return Err(NativeFailure::Mock);
     }
     let apps: Vec<&App> = spell.app_public_inputs.keys().collect();
     for (index, app) in apps.iter().enumerate() {
@@ -289,6 +271,7 @@ pub fn plan_native(spell: &NormalizedSpell, prev: &[Tx]) -> anyhow::Result<Nativ
         anchor: None,
         spell: util::write(spell).expect("spell CBOR"),
         proof: Vec::new(),
+        spell_vk: None,
         caller: None,
         salt: None,
         signature: None,
@@ -644,6 +627,7 @@ impl EthereumTx {
         &self,
         spell: &NormalizedSpell,
         spell_vk: &[u8; 32],
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
         // The proof does not cover the anchor. `transact` writes 32 zero
         // bytes when the spell spends an input, so any other anchor names
@@ -664,14 +648,29 @@ impl EthereumTx {
             self.spell == canonical,
             "ethereum spell CBOR is not canonical"
         );
-        let spell_vk = tx::spell_vk(spell.version, spell_vk, spell.mock)?;
+        let spell_vk = tx::spell_vk(spell.version, spell_vk)?;
+        let proof = match spell.version {
+            CURRENT_VERSION => {
+                ensure!(
+                    self.spell_vk.as_ref() == Some(spell_vk),
+                    "a v16 ethereum record must carry the spell VK it is proven under"
+                );
+                ensure!(
+                    self.proof.len() == ETH_V16_PROOF_LEN,
+                    "a v16 ethereum proof is {ETH_V16_PROOF_LEN} bytes, got {}",
+                    self.proof.len()
+                );
+                &self.proof[64..]
+            }
+            _ => &self.proof,
+        };
         let public_values = tx::to_serialized_pv(spell.version, spell_vk, spell);
-        tx::verify_snark_proof(
-            &self.proof,
+        tx::verify_spell_proof(
+            proof,
             &public_values,
             spell_vk,
             spell.version,
-            spell.mock,
+            pins.v16_falcon_pubkey.as_deref(),
         )?;
         Ok(spell.clone())
     }
@@ -699,15 +698,12 @@ impl EthereumTx {
 }
 
 impl EnchantedTx for EthereumTx {
-    fn extract_and_verify_spell(
+    fn extract_and_verify_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        mock: bool,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
         let spell = self.decode()?;
-        if !mock {
-            ensure!(!spell.mock, "spell is a mock, but we are not in mock mode");
-        }
         if let Ok((committed, _)) = committed_placeholder(&spell) {
             return self.accept_placeholder(committed);
         }
@@ -718,15 +714,18 @@ impl EnchantedTx for EthereumTx {
         if self.proof.is_empty() {
             return Err(committed_placeholder(&spell).expect_err("placeholder checks failed"));
         }
-        self.verify_proved_spell(&spell, spell_vk)
+        self.verify_proved_spell(&spell, spell_vk, pins)
     }
 
-    fn virtual_spell(
+    /// A record without a valid spell is not a transaction the Charms contract accepted, so it
+    /// has no virtual spell.
+    fn virtual_spell_with_pins(
         &self,
         spell_vk: &[u8; 32],
-        next_spell: &NormalizedSpell,
+        _next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
-        self.extract_and_verify_spell(spell_vk, next_spell.mock)
+        self.extract_and_verify_spell_with_pins(spell_vk, pins)
     }
 
     fn tx_outs_len(&self) -> usize {
@@ -757,9 +756,10 @@ impl EnchantedTx for EthereumTx {
             .context("ethereum spell is missing coins")
     }
 
-    fn proven_final(&self) -> bool {
-        self.signature
-            .is_some_and(|signature| signature_proves_final(self, &signature, &ethereum_finality()))
+    fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool {
+        self.signature.is_some_and(|signature| {
+            signature_proves_final(self, &signature, &pins.finality_vkeys.ethereum)
+        })
     }
 }
 
@@ -788,14 +788,50 @@ pub fn signature_proves_final(
     if tx.chain_id != params.chain_id || tx.charms != params.charms {
         return false;
     }
-    let Ok(vkey) = Vkey::from_raw_bytes(&params.vkey) else {
-        return false;
-    };
-    let Ok(signature) = Ed25519Signature::from_raw_bytes(signature) else {
-        return false;
-    };
     let message = finality_message(tx.chain_id, &tx.charms, &tx.eth_tx_id());
-    vkey.verify(message.as_slice(), &signature)
+    verify_ed25519_finality(&params.vkey, &message, signature)
+}
+
+/// What `ETH_VERIFIER_VK` signs and `CharmsApply._verifyProof` checks:
+/// `keccak256(abi.encode(ETH_VERIFIER_DOMAIN, chainId, charmsProxy, publicValues,
+/// keccak256(falconProof)))`.
+pub fn eth_verifier_digest(
+    chain_id: u64,
+    charms_proxy: &[u8; 20],
+    public_values: &[u8],
+    falcon_proof: &[u8],
+) -> [u8; 32] {
+    Keccak256::digest(tuple(vec![
+        Abi::Static(ETH_VERIFIER_DOMAIN.to_vec()),
+        Abi::Static(word(chain_id).to_vec()),
+        Abi::Static(address_word(*charms_proxy).to_vec()),
+        Abi::Dynamic(encode_bytes(public_values)),
+        Abi::Static(Keccak256::digest(falcon_proof).to_vec()),
+    ]))
+    .into()
+}
+
+/// What `METADATA_VK` signs and `CharmsMetadata.v16Digest` checks:
+/// `keccak256(abi.encode(METADATA_V16_DOMAIN, chainId, charms, appKey, version, metadataHash))`.
+pub fn metadata_v16_digest(
+    chain_id: u64,
+    charms_proxy: &[u8; 20],
+    app_key: &[u8; 32],
+    version: u64,
+    metadata_hash: &[u8; 32],
+) -> [u8; 32] {
+    Keccak256::digest(
+        [
+            METADATA_V16_DOMAIN,
+            word(chain_id),
+            address_word(*charms_proxy),
+            *app_key,
+            word(version),
+            *metadata_hash,
+        ]
+        .concat(),
+    )
+    .into()
 }
 
 /// `CHET` plus CBOR of the record.
@@ -898,6 +934,7 @@ pub fn record_with_proof(
     proof: Vec<u8>,
     chain_id: u64,
     charms: [u8; 20],
+    spell_vk: [u8; 32],
 ) -> anyhow::Result<EthereumTx> {
     Ok(EthereumTx {
         chain_id,
@@ -905,6 +942,7 @@ pub fn record_with_proof(
         anchor: None,
         spell: util::write(spell)?,
         proof,
+        spell_vk: Some(spell_vk),
         caller: None,
         salt: None,
         signature: None,
@@ -925,6 +963,7 @@ pub fn plan_placeholder(
         anchor: Some(anchor),
         spell: spell_cbor,
         proof: Vec::new(),
+        spell_vk: None,
         caller: Some(request.caller),
         salt: Some(request.salt),
         signature: None,
@@ -978,13 +1017,30 @@ pub fn transact_call(record: &EthereumTx) -> anyhow::Result<EthCall> {
         RecordKind::Native => native_sender(record)?,
         RecordKind::Proved => proved_sender(record)?,
     };
-    let data = transact_calldata_with(&spell, salt, &record.proof, &openings)?;
+    let data = transact_calldata_with(&spell, salt, &calldata_proof(record, &spell)?, &openings)?;
     Ok(EthCall {
         from: format!("0x{}", hex::encode(from)),
         to: format!("0x{}", hex::encode(record.charms)),
         data: format!("0x{}", hex::encode(data)),
         value: "0".to_string(),
     })
+}
+
+/// `transact`'s `proof` argument: `spellVk || r || s || falconProof` for a v16 proved record,
+/// the record proof otherwise.
+fn calldata_proof(record: &EthereumTx, spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> {
+    if record.proof.is_empty() || spell.version != CURRENT_VERSION {
+        return Ok(record.proof.clone());
+    }
+    let spell_vk = record
+        .spell_vk
+        .context("a v16 ethereum record must carry the spell VK it is proven under")?;
+    ensure!(
+        record.proof.len() == ETH_V16_PROOF_LEN,
+        "a v16 ethereum proof is {ETH_V16_PROOF_LEN} bytes, got {}",
+        record.proof.len()
+    );
+    Ok([spell_vk.as_slice(), &record.proof].concat())
 }
 
 fn native_sender(
@@ -1010,7 +1066,7 @@ fn native_sender(
 fn placeholder_sender(
     record: &EthereumTx,
 ) -> anyhow::Result<(NormalizedSpell, [u8; 20], [u8; 32])> {
-    let spell = record.extract_and_verify_spell(&[0u8; 32], false)?;
+    let spell = record.extract_and_verify_spell(&[0u8; 32])?;
     let caller = record
         .caller
         .context("ethereum placeholder is missing a caller")?;
@@ -1067,7 +1123,6 @@ fn committed_placeholder(
         spell.version == V15 || spell.version == CURRENT_VERSION,
         "placeholder spell version must be {V15} or {CURRENT_VERSION}"
     );
-    ensure!(!spell.mock, "a placeholder is not a mock spell");
     ensure!(
         spell.app_public_inputs.is_empty(),
         "a placeholder has no apps"
@@ -1368,24 +1423,16 @@ fn address_word(addr: [u8; 20]) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::bitcoin_tx::BitcoinTx;
-    use crate::tx::{Chain, EnchantedTx, Tx};
-    use crate::{NormalizedCharms, V14, is_correct};
-    use ark_bls12_381::Bls12_381;
-    use ark_ff::Field;
-    use ark_ff::ToConstraintField;
-    use ark_groth16::{Groth16, ProvingKey};
-    use ark_relations::{
-        gr1cs::{self, ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable},
-        lc,
+    use crate::finality::FinalityVkeys;
+    use crate::tx::{Chain, EnchantedTx, Tx, test_falcon};
+    use crate::{
+        BeamSource, NormalizedCharms, SpellProverInput, V14, is_correct_with_pins,
+        is_correct_with_trusted_pins,
     };
-    use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-    use ark_snark::SNARK;
-    use ark_std::rand::{SeedableRng, rngs::StdRng};
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
     use charms_data::{B32, Data, NFT, NativeOutput, UtxoId, VersionedApp};
-    use sha2::{Digest, Sha256};
     use std::str::FromStr;
 
     const CBOR: &str = "a36776657273696f6e10627478a363696e7380646f75747381a065636f696e7381a266616d6f756e74006464657374940102030405060708090a0b0c0d0e0f1011121314716170705f7075626c69635f696e70757473a0";
@@ -1393,6 +1440,35 @@ mod tests {
     const BEAM: &str = "07703e3d628141aaae43f70cafe8eaa764b9da77b076817be1c847e472665718";
     const BEAM_NONCE_1: &str = "c203c462cba325170ab8eb66e6b350d3a84bb4acf1545f680f471fa4278de2d7";
     const CALL: &str = "0x27485a9300000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000007000000000000000000000000000000000000000000000000000000000000032000000000000000000000000000000000000000000000000000000000000003400000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000012000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000160000000000000000000000000000000000000000000000000000000000000018000000000000000000000000000000000000000000000000000000000000001a000000000000000000000000000000000000000000000000000000000000001c00000000000000000000000000000000000000000000000000000000000000260000000000000000000000000000000000000000000000000000000000000028000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000200000000000000000000000000102030405060708090a0b0c0d0e0f1011121314000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+    /// [`is_correct_with_pins`] with the test key attested as `V16_FALCON_PUBKEY` for spell VK
+    /// `[0; 32]`.
+    fn check_with_pins(
+        spell: &NormalizedSpell,
+        prev_txs: &[Tx],
+        beamed: &BTreeMap<usize, BeamSource>,
+        pins: &VerificationPins,
+    ) -> anyhow::Result<bool> {
+        let input = SpellProverInput {
+            self_spell_vk: [0; 32],
+            prev_txs: prev_txs.to_vec(),
+            spell: spell.clone(),
+            tx_ins_beamed_source_utxos: beamed.clone(),
+            app_input: None,
+            v16_pubkey_attestation: Some(test_falcon::v16_key_attestation(&[0; 32])),
+            scroll_attestations: None,
+            scroll_chain: None,
+        };
+        is_correct_with_pins(&input, pins)
+    }
+
+    fn check(
+        spell: &NormalizedSpell,
+        prev_txs: &[Tx],
+        beamed: &BTreeMap<usize, BeamSource>,
+    ) -> anyhow::Result<bool> {
+        check_with_pins(spell, prev_txs, beamed, &test_falcon::attesting_pins())
+    }
 
     fn request(nonce: Option<u64>) -> PlaceholderRequest {
         let mut salt = [0u8; 32];
@@ -1600,14 +1676,13 @@ app_public_inputs: {}
             anchor: Some([7u8; 32]),
             spell: util::write(&carried).unwrap(),
             proof: Vec::new(),
+            spell_vk: None,
             caller: None,
             salt: None,
             signature: None,
             input_sources: Vec::new(),
         };
-        let err = record
-            .extract_and_verify_spell(&[0u8; 32], false)
-            .unwrap_err();
+        let err = record.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "a native ethereum spell's anchor must be zero"
@@ -1622,45 +1697,36 @@ app_public_inputs: {}
             anchor: Some([7u8; 32]),
             spell: util::write(&charm_only).unwrap(),
             proof: Vec::new(),
+            spell_vk: None,
             caller: None,
             salt: None,
             signature: None,
             input_sources: Vec::new(),
         };
-        let err = record
-            .extract_and_verify_spell(&[0u8; 32], false)
-            .unwrap_err();
+        let err = record.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
         assert_eq!(err.to_string(), "output 0 must carry an empty charm set");
     }
 
     #[test]
     fn a_placeholder_envelope_must_be_canonical() {
         let plan = plan_placeholder(&spell(1), &request(None)).unwrap();
-        plan.record
-            .extract_and_verify_spell(&[0u8; 32], false)
-            .unwrap();
+        plan.record.extract_and_verify_spell(&[0u8; 32]).unwrap();
 
         let mut proved = plan.record.clone();
         proved.proof = vec![1];
-        let err = proved
-            .extract_and_verify_spell(&[0u8; 32], false)
-            .unwrap_err();
+        let err = proved.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
         assert_eq!(err.to_string(), "ethereum placeholder proof must be empty");
 
         let mut unanchored = plan.record.clone();
         unanchored.anchor = None;
-        let err = unanchored
-            .extract_and_verify_spell(&[0u8; 32], false)
-            .unwrap_err();
+        let err = unanchored.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
         assert_eq!(err.to_string(), "ethereum placeholder is missing an anchor");
 
         let mut loose = spell(1);
         loose.tx.refs = Some(Vec::new());
         let mut record = plan.record.clone();
         record.spell = util::write(&loose).unwrap();
-        let err = record
-            .extract_and_verify_spell(&[0u8; 32], false)
-            .unwrap_err();
+        let err = record.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "ethereum spell CBOR is not the committed placeholder"
@@ -1721,14 +1787,19 @@ app_public_inputs: {}
     #[test]
     fn a_proved_claim_encodes_transact_with_a_zero_salt() {
         let source = plan_placeholder(&spell(1), &request(None)).unwrap().record;
-        let proof: Vec<u8> = (1..=100).collect();
+        let proof: Vec<u8> = (0..ETH_V16_PROOF_LEN).map(|i| i as u8).collect();
         let claim = token_claim(&source);
-        let record = record_with_proof(&claim, proof.clone(), 1, [0x33; 20]).unwrap();
+        let record = record_with_proof(&claim, proof.clone(), 1, [0x33; 20], [0x77; 32]).unwrap();
         let call = transact_call(&record).unwrap();
         let data = hex::decode(&call.data[2..]).unwrap();
         assert_eq!(hex::encode(&data[..4]), "27485a93");
         assert_eq!(data[36..68], [0u8; 32]);
-        assert!(call.data.contains(&hex::encode(&proof)));
+        let packed = [[0x77; 32].as_slice(), &proof].concat();
+        assert_eq!(packed.len(), 1376);
+        assert!(
+            call.data
+                .contains(&format!("{:064x}{}", 1376, hex::encode(&packed)))
+        );
         assert!(call.data.contains(&hex::encode(source.eth_tx_id())));
         assert_eq!(call.from, "0x4444444444444444444444444444444444444444");
         assert_eq!(call.to, "0x3333333333333333333333333333333333333333");
@@ -1809,7 +1880,8 @@ app_public_inputs: {}
     fn a_proved_claim_the_contract_would_reject_is_not_encoded() {
         let source = plan_placeholder(&spell(1), &request(None)).unwrap().record;
         let claim = token_claim(&source);
-        let mut record = record_with_proof(&claim, vec![1], 1, [0x33; 20]).unwrap();
+        let mut record =
+            record_with_proof(&claim, vec![1; ETH_V16_PROOF_LEN], 1, [0x33; 20], [0; 32]).unwrap();
         record.anchor = Some([0u8; 32]);
         transact_call(&record).expect("a zero anchor is the contract's anchor");
 
@@ -1830,7 +1902,8 @@ app_public_inputs: {}
 
         let mut beamed = claim.clone();
         beamed.tx.beamed_outs = Some(BTreeMap::from([(0, B32([5; 32]))]));
-        let record = record_with_proof(&beamed, vec![1], 1, [0x33; 20]).unwrap();
+        let record =
+            record_with_proof(&beamed, vec![1; ETH_V16_PROOF_LEN], 1, [0x33; 20], [0; 32]).unwrap();
         let err = transact_call(&record).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -1902,10 +1975,7 @@ app_public_inputs: {}
             ..Default::default()
         };
         let prev_txs = vec![Tx::Ethereum(plan.record)];
-        assert!(
-            is_correct(&claim, &prev_txs, None, &[0; 32], &BTreeMap::new(), None)
-                .expect("host accepts the deploy claim")
-        );
+        assert!(check(&claim, &prev_txs, &BTreeMap::new()).expect("host accepts the deploy claim"));
         let expected =
             hex::decode(include_str!("../../ethereum/test/vectors/v16-deploy-claim.hex").trim())
                 .unwrap();
@@ -1921,7 +1991,7 @@ app_public_inputs: {}
         let tx_id = plan.record.tx_id();
         let extracted = plan
             .record
-            .extract_and_verify_spell(&[0; 32], false)
+            .extract_and_verify_spell(&[0; 32])
             .expect("v15 placeholder");
         assert_eq!(extracted.version, V15);
         assert_eq!(util::write(&extracted).unwrap(), bytes);
@@ -1944,15 +2014,8 @@ app_public_inputs: {}
             content: None,
         }]);
         assert_eq!(claim.version, CURRENT_VERSION);
-        let ok = is_correct(
-            &claim,
-            &vec![Tx::Ethereum(plan.record)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .expect("v16 spell spends the v15 placeholder");
+        let ok = check(&claim, &vec![Tx::Ethereum(plan.record)], &BTreeMap::new())
+            .expect("v16 spell spends the v15 placeholder");
         assert!(ok);
     }
 
@@ -1971,15 +2034,7 @@ app_public_inputs: {}
     fn a_nonzero_amount_is_rejected_for_an_ethereum_spell() {
         let source = plan_placeholder(&spell(1), &request(None)).unwrap().record;
         let claim = claim_of(&source, 1, vec![1; 20]);
-        let err = is_correct(
-            &claim,
-            &vec![Tx::Ethereum(source)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap_err();
+        let err = check(&claim, &vec![Tx::Ethereum(source)], &BTreeMap::new()).unwrap_err();
         assert_eq!(err.to_string(), "coins[0].amount must be 0");
     }
 
@@ -1987,21 +2042,12 @@ app_public_inputs: {}
     fn a_short_destination_is_rejected_for_an_ethereum_spell() {
         let source = plan_placeholder(&spell(1), &request(None)).unwrap().record;
         let claim = claim_of(&source, 0, vec![1; 19]);
-        let err = is_correct(
-            &claim,
-            &vec![Tx::Ethereum(source)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap_err();
+        let err = check(&claim, &vec![Tx::Ethereum(source)], &BTreeMap::new()).unwrap_err();
         assert_eq!(err.to_string(), "coins[0].dest must be a 20-byte address");
     }
 
     fn proved_spell() -> NormalizedSpell {
         let mut spell = NormalizedSpell::default();
-        spell.mock = true;
         spell.tx.ins = Some(vec![UtxoId(charms_data::TxId([9; 32]), 0)]);
         spell.tx.outs = vec![NormalizedCharms::new()];
         spell.tx.coins = Some(vec![NativeOutput {
@@ -2012,25 +2058,9 @@ app_public_inputs: {}
         spell
     }
 
-    fn mock_proof(spell: &NormalizedSpell) -> Vec<u8> {
-        let vk = tx::spell_vk(spell.version, &[0; 32], true).unwrap();
-        let public_values = tx::to_serialized_pv(spell.version, vk, spell);
-        let field_elements = Sha256::digest(&public_values)
-            .to_field_elements()
-            .expect("public values hash");
-        let pk = ProvingKey::<Bls12_381>::deserialize_compressed(MOCK_GROTH16_PK)
-            .expect("mock groth16 proving key");
-        let proof = Groth16::<Bls12_381>::prove(
-            &pk,
-            MintCircuit {
-                a: Some(field_elements[0]),
-            },
-            &mut StdRng::seed_from_u64(1),
-        )
-        .expect("mock groth16 proof");
-        let mut bytes = Vec::new();
-        proof.serialize_compressed(&mut bytes).unwrap();
-        bytes
+    /// Stand-in `r || s`, then the test-key Falcon proof under spell VK `[0; 32]`.
+    fn v16_proof(spell: &NormalizedSpell) -> Vec<u8> {
+        [vec![0x5a; 64], test_falcon::prove(&[0; 32], spell)].concat()
     }
 
     fn proved_record(spell: &NormalizedSpell, proof: Vec<u8>) -> EthereumTx {
@@ -2040,6 +2070,7 @@ app_public_inputs: {}
             anchor: None,
             spell: util::write(spell).unwrap(),
             proof,
+            spell_vk: Some([0; 32]),
             caller: None,
             salt: None,
             signature: None,
@@ -2050,39 +2081,59 @@ app_public_inputs: {}
     #[test]
     fn a_valid_ethereum_proof_is_accepted() {
         let spell = proved_spell();
-        let record = proved_record(&spell, mock_proof(&spell));
+        let record = proved_record(&spell, v16_proof(&spell));
         let verified = record
-            .extract_and_verify_spell(&[0; 32], true)
+            .extract_and_verify_spell_with_pins(&[0; 32], &test_falcon::pins())
             .expect("valid proof");
         assert_eq!(verified, spell);
 
         let mut claim = NormalizedSpell::default();
-        claim.mock = true;
         claim.tx.ins = Some(vec![UtxoId(record.tx_id(), 0)]);
         claim.tx.coins = Some(Vec::new());
-        let ok = is_correct(
-            &claim,
-            &vec![Tx::Ethereum(record)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .expect("claim checks the source proof");
+        let ok = check(&claim, &vec![Tx::Ethereum(record)], &BTreeMap::new())
+            .expect("claim checks the source proof");
         assert_eq!(ok, true);
+    }
+
+    #[test]
+    fn trusted_pins_verify_a_proved_record_without_an_attestation() {
+        let spell = proved_spell();
+        let record = proved_record(&spell, v16_proof(&spell));
+        let mut claim = NormalizedSpell::default();
+        claim.tx.ins = Some(vec![UtxoId(record.tx_id(), 0)]);
+        claim.tx.coins = Some(Vec::new());
+        let input = SpellProverInput {
+            self_spell_vk: [0; 32],
+            prev_txs: vec![Tx::Ethereum(record)],
+            spell: claim,
+            tx_ins_beamed_source_utxos: BTreeMap::new(),
+            app_input: None,
+            v16_pubkey_attestation: None,
+            scroll_attestations: None,
+            scroll_chain: None,
+        };
+        let pins = test_falcon::pins();
+
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
+        let err = is_correct_with_pins(&input, &pins).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no v16 Falcon public key is pinned or attested"
+        );
     }
 
     #[test]
     fn a_proved_record_copies_the_host_and_verifies() {
         let source_spell = proved_spell();
-        let source = proved_record(&source_spell, mock_proof(&source_spell));
+        let source = proved_record(&source_spell, v16_proof(&source_spell));
         let mut claim = proved_spell();
         claim.tx.ins = Some(vec![UtxoId(source.tx_id(), 0)]);
         let (chain_id, charms) = hosting_chain(&claim, &[Tx::Ethereum(source.clone())]).unwrap();
         assert_eq!((chain_id, charms), (source.chain_id, source.charms));
-        let record = record_with_proof(&claim, mock_proof(&claim), chain_id, charms).unwrap();
+        let record =
+            record_with_proof(&claim, v16_proof(&claim), chain_id, charms, [0; 32]).unwrap();
         let verified = record
-            .extract_and_verify_spell(&[0; 32], true)
+            .extract_and_verify_spell_with_pins(&[0; 32], &test_falcon::pins())
             .expect("proof of the committed spell");
         assert_eq!(verified, claim);
         assert!(is_placeholder(&spell(1)));
@@ -2092,34 +2143,25 @@ app_public_inputs: {}
     #[test]
     fn a_bad_ethereum_proof_is_rejected() {
         let spell = proved_spell();
-        let proof = mock_proof(&spell);
+        let proof = v16_proof(&spell);
         let mut other = spell.clone();
         other.tx.coins.as_mut().unwrap()[0].dest[0] ^= 1;
         let record = proved_record(&other, proof);
         let err = record
-            .extract_and_verify_spell(&[0; 32], true)
+            .extract_and_verify_spell_with_pins(&[0; 32], &test_falcon::pins())
             .expect_err("bad proof");
-        assert_eq!(err.to_string(), "could not verify spell proof");
+        assert_eq!(err.to_string(), "could not verify v16 spell proof");
 
         let mut claim = NormalizedSpell::default();
-        claim.mock = true;
         claim.tx.ins = Some(vec![UtxoId(record.tx_id(), 0)]);
         claim.tx.coins = Some(Vec::new());
-        let err = is_correct(
-            &claim,
-            &vec![Tx::Ethereum(record)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .expect_err("claim rejects the source proof");
-        assert_eq!(err.to_string(), "could not verify spell proof");
+        let err = check(&claim, &vec![Tx::Ethereum(record)], &BTreeMap::new())
+            .expect_err("claim rejects the source proof");
+        assert_eq!(err.to_string(), "could not verify v16 spell proof");
     }
 
     fn claim_spending(records: &[EthereumTx]) -> NormalizedSpell {
         let mut claim = NormalizedSpell::default();
-        claim.mock = true;
         claim.tx.ins = Some(
             records
                 .iter()
@@ -2132,22 +2174,123 @@ app_public_inputs: {}
 
     fn check_claim(records: Vec<EthereumTx>) -> anyhow::Result<bool> {
         let claim = claim_spending(&records);
-        let prev_txs = records.into_iter().map(Tx::Ethereum).collect();
-        is_correct(&claim, &prev_txs, None, &[0; 32], &BTreeMap::new(), None)
+        let prev_txs: Vec<Tx> = records.into_iter().map(Tx::Ethereum).collect();
+        check(&claim, &prev_txs, &BTreeMap::new())
+    }
+
+    #[test]
+    fn a_v16_record_is_proven_under_its_own_spell_vk() {
+        let spell = proved_spell();
+        let pins = test_falcon::pins();
+        let mut record = proved_record(&spell, v16_proof(&spell));
+        record.proof[..64].fill(0xee);
+        assert_eq!(
+            record
+                .extract_and_verify_spell_with_pins(&[0; 32], &pins)
+                .unwrap(),
+            spell,
+            "r || s is checked on chain, not by the client"
+        );
+
+        let reject = |record: &EthereumTx| {
+            record
+                .extract_and_verify_spell_with_pins(&[0; 32], &pins)
+                .unwrap_err();
+            record
+                .virtual_spell_with_pins(&[0; 32], &NormalizedSpell::default(), &pins)
+                .unwrap_err();
+        };
+        let mut missing = record.clone();
+        missing.spell_vk = None;
+        reject(&missing);
+        let mut other_vk = record.clone();
+        other_vk.spell_vk = Some([1; 32]);
+        reject(&other_vk);
+        let mut short = record.clone();
+        short.proof.pop();
+        reject(&short);
+        let mut forged = record.clone();
+        forged.proof[64] ^= 1;
+        reject(&forged);
+
+        let unpinned = VerificationPins::default();
+        record
+            .extract_and_verify_spell_with_pins(&[0; 32], &unpinned)
+            .expect_err("no V16_FALCON_PUBKEY pinned");
+        let mut unproved = record.clone();
+        unproved.spell_vk = None;
+        assert!(
+            transact_call(&unproved).is_err(),
+            "the calldata needs the spell VK"
+        );
+    }
+
+    #[test]
+    fn v16_domains_are_the_keccak_of_their_tags() {
+        let keccak = |tag: &[u8]| <[u8; 32]>::from(Keccak256::digest(tag));
+        assert_eq!(
+            ETH_VERIFIER_DOMAIN,
+            keccak(b"charms/ethereum/eth-verifier/v16")
+        );
+        assert_eq!(METADATA_V16_DOMAIN, keccak(b"charms/ethereum/metadata/v16"));
+    }
+
+    fn padded(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out.resize(bytes.len().div_ceil(32) * 32, 0);
+        out
+    }
+
+    #[test]
+    fn eth_verifier_digest_is_the_abi_encoded_tuple() {
+        let public_values = [0xa1u8; 33];
+        let falcon_proof = [0xb2u8; FALCON_1024_SIG_LEN];
+        let encoded = [
+            ETH_VERIFIER_DOMAIN.to_vec(),
+            word(5).to_vec(),
+            address_word([0x33; 20]).to_vec(),
+            word(5 * 32).to_vec(),
+            Keccak256::digest(falcon_proof).to_vec(),
+            word(33).to_vec(),
+            padded(&public_values),
+        ]
+        .concat();
+        assert_eq!(
+            eth_verifier_digest(5, &[0x33; 20], &public_values, &falcon_proof),
+            <[u8; 32]>::from(Keccak256::digest(&encoded))
+        );
+    }
+
+    #[test]
+    fn metadata_v16_digest_is_the_abi_encoded_tuple() {
+        let version = V16_METADATA_VERSION_BIT | 9;
+        let encoded = [
+            METADATA_V16_DOMAIN.to_vec(),
+            word(5).to_vec(),
+            address_word([0x33; 20]).to_vec(),
+            [0x44; 32].to_vec(),
+            word(version).to_vec(),
+            [0x55; 32].to_vec(),
+        ]
+        .concat();
+        assert_eq!(
+            metadata_v16_digest(5, &[0x33; 20], &[0x44; 32], version, &[0x55; 32]),
+            <[u8; 32]>::from(Keccak256::digest(&encoded))
+        );
     }
 
     #[test]
     fn a_proved_spell_with_a_nonzero_anchor_is_rejected() {
         let spell = proved_spell();
-        let mut record = proved_record(&spell, mock_proof(&spell));
+        let mut record = proved_record(&spell, v16_proof(&spell));
         record.anchor = Some([0u8; 32]);
         record
-            .extract_and_verify_spell(&[0; 32], true)
+            .extract_and_verify_spell_with_pins(&[0; 32], &test_falcon::pins())
             .expect("a zero anchor is the contract's anchor");
 
         record.anchor = Some([7u8; 32]);
         let err = record
-            .extract_and_verify_spell(&[0; 32], true)
+            .extract_and_verify_spell_with_pins(&[0; 32], &test_falcon::pins())
             .expect_err("nonzero anchor");
         assert_eq!(
             err.to_string(),
@@ -2163,10 +2306,10 @@ app_public_inputs: {}
     #[test]
     fn a_record_from_another_host_is_rejected() {
         let host_spell = proved_spell();
-        let host = proved_record(&host_spell, mock_proof(&host_spell));
+        let host = proved_record(&host_spell, v16_proof(&host_spell));
         let mut sibling_spell = proved_spell();
         sibling_spell.tx.coins.as_mut().unwrap()[0].dest[0] = 2;
-        let sibling = proved_record(&sibling_spell, mock_proof(&sibling_spell));
+        let sibling = proved_record(&sibling_spell, v16_proof(&sibling_spell));
         assert!(check_claim(vec![host.clone(), sibling.clone()]).expect("same host"));
 
         let mut other_chain = sibling.clone();
@@ -2233,6 +2376,7 @@ app_public_inputs: {}
             anchor: Some(anchor),
             spell: util::write(&spell).unwrap(),
             proof: Vec::new(),
+            spell_vk: None,
             caller: None,
             salt: None,
             signature: None,
@@ -2256,6 +2400,7 @@ app_public_inputs: {}
             anchor: None,
             spell: util::write(spell).unwrap(),
             proof: Vec::new(),
+            spell_vk: None,
             caller: None,
             salt: None,
             signature: None,
@@ -2331,35 +2476,38 @@ app_public_inputs: {}
             content: None,
         }]);
         let beamed = BTreeMap::from([(0, BeamSource(UtxoId(beam.tx_id(), 0), None))]);
-        let _guard = set_finality_override(EthereumFinality {
-            vkey: signing.verifying_key().to_bytes(),
-            chain_id: 1,
-            charms,
-        });
-        let ok = is_correct(
+        let pins = VerificationPins {
+            finality_vkeys: FinalityVkeys {
+                ethereum: EthereumFinality {
+                    vkey: signing.verifying_key().to_bytes(),
+                    chain_id: 1,
+                    charms,
+                },
+                ..Default::default()
+            },
+            ..test_falcon::attesting_pins()
+        };
+        assert!(beam.proven_final_with_pins(&pins));
+        let ok = check_with_pins(
             &claim,
             &vec![Tx::Bitcoin(funding.clone()), Tx::Ethereum(beam.clone())],
-            None,
-            &[0; 32],
             &beamed,
-            None,
+            &pins,
         )
         .expect("beam claim");
         assert!(ok);
 
         let mut bare = beam;
         bare.input_sources.clear();
-        let ok = is_correct(
+        let ok = check_with_pins(
             &claim,
             &vec![
                 Tx::Bitcoin(funding),
                 Tx::Ethereum(bare),
                 Tx::Ethereum(creator),
             ],
-            None,
-            &[0; 32],
             &beamed,
-            None,
+            &pins,
         )
         .expect("beam claim filled from the creator");
         assert!(ok);
@@ -2464,13 +2612,10 @@ app_public_inputs: {}
             native_spell(&spend, &[]).unwrap_err(),
             NativeFailure::Refs
         ));
-        let ok = is_correct(
+        let ok = check(
             &spend,
             &vec![Tx::Ethereum(transfer_record)],
-            None,
-            &[0; 32],
             &BTreeMap::new(),
-            None,
         )
         .expect("proved spend of a proof-free transfer");
         assert!(ok);
@@ -2489,9 +2634,7 @@ app_public_inputs: {}
         assert_eq!(decoded, record);
         assert_eq!(record.decode().unwrap(), spell);
 
-        let err = record
-            .extract_and_verify_spell(&[0; 32], false)
-            .unwrap_err();
+        let err = record.extract_and_verify_spell(&[0; 32]).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<NativeFailure>(),
             Some(NativeFailure::Unbalanced {
@@ -2509,15 +2652,7 @@ app_public_inputs: {}
         claim.tx.ins = Some(vec![UtxoId(record.tx_id(), 0)]);
         claim.tx.outs = vec![NormalizedCharms::new()];
         claim.tx.coins = Some(vec![eth_coin([0x77; 20])]);
-        let err = is_correct(
-            &claim,
-            &vec![Tx::Ethereum(record)],
-            None,
-            &[0; 32],
-            &BTreeMap::new(),
-            None,
-        )
-        .unwrap_err();
+        let err = check(&claim, &vec![Tx::Ethereum(record)], &BTreeMap::new()).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<NativeFailure>(),
             Some(NativeFailure::Unbalanced { .. })
@@ -2591,20 +2726,5 @@ app_public_inputs: {}
                 charms: [0u8; 20],
             }
         ));
-    }
-
-    const MOCK_GROTH16_PK: &[u8] = include_bytes!("../../src/bin/mock-groth16-pk.bin");
-
-    struct MintCircuit<F: Field> {
-        a: Option<F>,
-    }
-
-    impl<F: Field> ConstraintSynthesizer<F> for MintCircuit<F> {
-        fn generate_constraints(self, cs: ConstraintSystemRef<F>) -> gr1cs::Result<()> {
-            let missing = SynthesisError::AssignmentMissing;
-            let a = cs.new_witness_variable(|| self.a.ok_or(missing))?;
-            let c = cs.new_input_variable(|| self.a.ok_or(missing))?;
-            cs.enforce_r1cs_constraint(|| lc!() + a, || lc!() + Variable::One, || lc!() + c)
-        }
     }
 }

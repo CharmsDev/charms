@@ -1,0 +1,26 @@
+[package]
+name = "charms-scrolls-guest-common"
+description = "Spend verification shared by the Bitcoin and Litecoin Scrolls teeVM guests"
+
+version = "16.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+# Spend fixtures for the guest crates' tests.
+test-support = ["dep:rand_chacha"]
+
+[dependencies]
+anyhow = "1.0.104"
+bitcoin = "0.32"
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false }
+charms-data = { path = "../charms-data", version = "16.0.0" }
+charms-teevm = { path = "../charms-teevm" }
+rand_chacha = { version = "0.3.1", optional = true }
+
+[dev-dependencies]
+bitcoinconsensus = "0.106.0"
+rand_chacha = "0.3.1"

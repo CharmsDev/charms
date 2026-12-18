@@ -10,6 +10,7 @@ import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/Reentrancy
 import {CharmsApply} from "./CharmsApply.sol";
 import {CharmsAuth} from "./CharmsAuth.sol";
 import {ICharmTokenHooks, ICharms, ICharmsLedger} from "./interfaces/ICharms.sol";
+import {Bip340} from "./libraries/Bip340.sol";
 import {CharmTokenClone, appKey} from "./libraries/CharmTokenClone.sol";
 import {CharmsIds} from "./libraries/CharmsIds.sol";
 import {CharmsMetadata} from "./libraries/CharmsMetadata.sol";
@@ -31,6 +32,7 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
     uint32 public immutable SPELL_VERSION;
     address public immutable tokenImplementation;
     address public immutable metadataSigner;
+    bytes32 public immutable metadataSignerV16;
 
     struct Pick {
         Head head;
@@ -54,13 +56,22 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
         uint64 amount;
     }
 
-    constructor(CharmsApply applier, address tokenImplementation_, address metadataSigner_) {
-        if (tokenImplementation_ == address(0)) revert NoTokenImplementation();
-        if (metadataSigner_ == address(0)) revert ZeroMetadataSigner();
+    constructor(
+        CharmsApply applier,
+        address tokenImplementation_,
+        address metadataSigner_,
+        bytes32 metadataSignerV16_
+    ) {
+        if (tokenImplementation_ == address(0)) {
+            revert NoTokenImplementation();
+        }
+        if (metadataSigner_ == address(0) || metadataSignerV16_ == 0) revert ZeroMetadataSigner();
+        if (!Bip340.isValidPubkey(metadataSignerV16_)) revert InvalidPubkey();
         APPLY = applier;
         SPELL_VERSION = applier.SPELL_VERSION();
         tokenImplementation = tokenImplementation_;
         metadataSigner = metadataSigner_;
+        metadataSignerV16 = metadataSignerV16_;
         _disableInitializers();
     }
 
@@ -297,10 +308,7 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
             metadata.image,
             metadata.imageHash
         );
-        bytes32 metadataDigest = CharmsMetadata.digest(key, version, metadataHash);
-        if (_recoverMetadata(metadataDigest, sig) != metadataSigner) {
-            revert InvalidMetadataSignature();
-        }
+        _checkMetadataSignature(key, version, metadataHash, sig);
         rec.version = version;
         rec.decimals = metadata.decimals;
         rec.imageHash = metadata.imageHash;
@@ -566,14 +574,22 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
         return appKey(app);
     }
 
-    /// @dev 65-byte `r || s || v`, `v` 27 or 28. Raw `ecrecover`, the same primitive `Spend` uses,
-    /// without the EIP-712 wrapper that `Spend` adds.
-    function _recoverMetadata(bytes32 metadataDigest, bytes calldata sig)
-        private
-        pure
-        returns (address)
-    {
-        if (sig.length != 65) revert InvalidMetadataSignature();
+    /// @dev Here rather than in `CharmsAuth`: `CharmsInitializer`'s bytecode fixes the proxy's
+    /// CREATE2 address.
+    function _authorizeUpgrade(address next) internal view override {
+        super._authorizeUpgrade(next);
+        (bool ok, bytes memory data) =
+            next.staticcall(abi.encodeCall(ICharms.metadataSignerV16, ()));
+        if (!ok || data.length != 32 || bytes32(data) == 0) revert ZeroMetadataSigner();
+    }
+
+    /// @dev Each signer is held to its own version range, so the stored version orders both.
+    function _checkMetadataSignature(
+        bytes32 key,
+        uint64 version,
+        bytes32 metadataHash,
+        bytes calldata sig
+    ) private view {
         bytes32 r;
         bytes32 s;
         uint8 v;
@@ -582,8 +598,16 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
             s := calldataload(add(sig.offset, 32))
             v := shr(248, calldataload(add(sig.offset, 64)))
         }
-        if (v != 27 && v != 28) revert InvalidMetadataSignature();
-        return ecrecover(metadataDigest, v, r, s);
+        bool v16 = version >= CharmsMetadata.V16_METADATA_VERSION_BIT;
+        if (v16 && sig.length == 64) {
+            bytes32 digest =
+                CharmsMetadata.v16Digest(block.chainid, address(this), key, version, metadataHash);
+            if (APPLY.verifyBip340(metadataSignerV16, digest, r, s)) return;
+        } else if (!v16 && sig.length == 65 && (v == 27 || v == 28)) {
+            address signer = ecrecover(CharmsMetadata.digest(key, version, metadataHash), v, r, s);
+            if (signer != address(0) && signer == metadataSigner) return;
+        }
+        revert InvalidMetadataSignature();
     }
 
     function _apply(Spell memory s, Context memory c) private returns (bytes32) {

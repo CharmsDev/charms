@@ -21,8 +21,9 @@ contract UtxosOfTest is CharmsTestBase {
         for (uint256 i; i < 5; ++i) {
             s.outs[i] = Output(alice, _charms(_token(0, uint64(10 + i))));
         }
+        bytes memory proof = _proof(s);
         vm.prank(bob);
-        bytes32 txId = charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        bytes32 txId = charms.transact(s, bytes32(0), proof, new bytes[](0));
         for (uint32 i; i < 5; ++i) {
             receipts.push(UtxoRef(txId, i));
         }

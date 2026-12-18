@@ -1,21 +1,27 @@
-use crate::{spell, spell::CharmsFee};
-use anyhow::bail;
+use crate::spell::prove::clear_inputs_and_coins;
+use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::consensus::encode::serialize;
 use bitcoin::{
-    self, Address, Amount, FeeRate, Network, OutPoint, PubkeyHash, Script, ScriptBuf, ScriptHash,
-    Transaction, TxIn, TxOut, Txid, Weight, WitnessProgram, WitnessVersion, absolute::LockTime,
-    hashes::Hash, opcodes::all::OP_RETURN, script::Builder, script::PushBytesBuf,
-    transaction::Version,
+    self, Amount, FeeRate, Network, OutPoint, PubkeyHash, Script, ScriptBuf, ScriptHash, Sequence,
+    Transaction, TxIn, TxOut, Txid, Weight, Witness, WitnessProgram, WitnessVersion,
+    absolute::LockTime, hashes::Hash, opcodes::all::OP_RETURN, script::Builder,
+    script::PushBytesBuf, transaction::Version,
 };
 use charms_client::{
     NormalizedSpell, NormalizedTransaction,
     bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
+    scrolls::{SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell},
     tx::{Chain, Tx},
 };
-use charms_data::{TxId, UtxoId};
+use charms_data::{TxId, UtxoId, util};
+use charms_teevm::crypto::FALCON_1024_SIG_LEN;
 use std::{collections::BTreeMap, str::FromStr};
 
 pub(crate) const DUST_LIMIT: Amount = Amount::from_sat(300);
+
+/// Witness of a Taproot key-path spend by the user's wallet.
+pub const KEY_PATH_WITNESS_WEIGHT_UNITS: u64 = 65;
+pub(crate) const CHANGE_OUTPUT_WEIGHT_UNITS: u64 = 172;
 
 const LTC_MAIN_PUBKEY_VERSION: u8 = 48;
 const LTC_MAIN_SCRIPT_VERSIONS: [u8; 2] = [5, 50];
@@ -90,7 +96,7 @@ fn litecoin_witness_address(
 
 fn litecoin_base58_address(address: &str) -> anyhow::Result<LitecoinAddress> {
     let payload =
-        base58ck::decode_check(address).map_err(|_| anyhow::anyhow!("invalid Litecoin address"))?;
+        base58ck::decode_check(address).map_err(|_| anyhow!("invalid Litecoin address"))?;
     if payload.len() != 21 {
         bail!("invalid Litecoin address");
     }
@@ -116,15 +122,14 @@ fn litecoin_base58_address(address: &str) -> anyhow::Result<LitecoinAddress> {
     })
 }
 
-pub(crate) fn litecoin_fee_key<'a>(networks: &'a [&'a str], mock: bool) -> anyhow::Result<&'a str> {
+/// The one Litecoin network an address selects. Base58 test and regtest addresses share a
+/// prefix and select `test`.
+pub(crate) fn litecoin_fee_key<'a>(networks: &'a [&'a str]) -> anyhow::Result<&'a str> {
     if let [fee_key] = networks {
-        if *fee_key == "regtest" && !mock {
-            bail!("regtest change address requires mock");
-        }
         return Ok(*fee_key);
     }
     if networks.len() == 2 && networks.contains(&"test") && networks.contains(&"regtest") {
-        return Ok(if mock { "regtest" } else { "test" });
+        return Ok("test");
     }
     bail!("litecoin change address does not select one network");
 }
@@ -134,7 +139,7 @@ pub(crate) fn ensure_litecoin_coin_dust(spell: &NormalizedSpell) -> anyhow::Resu
         .tx
         .coins
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("coins must be present"))?;
+        .ok_or_else(|| anyhow!("coins must be present"))?;
     let scrolls = spell.tx.scrolls.clone().unwrap_or_default();
     for (i, coin) in coins.iter().enumerate() {
         if scrolls.contains(&(i as u32)) && coin.dest.is_empty() {
@@ -178,143 +183,173 @@ pub(crate) fn litecoin_output_script_ok(script: &Script) -> bool {
     WitnessProgram::new(version, &script.as_bytes()[2..]).is_ok()
 }
 
-pub(crate) fn prevout_amount(prev: &Tx, vout: u32) -> Option<Amount> {
+pub(crate) fn prevout(prev: &Tx, vout: u32) -> Option<&TxOut> {
     let outputs = match prev {
         Tx::Bitcoin(tx) => &tx.inner().output,
         Tx::Litecoin(tx) => &tx.inner().output,
         Tx::Cardano(_) | Tx::Ethereum(_) => return None,
     };
-    outputs.get(vout as usize).map(|output| output.value)
+    outputs.get(vout as usize)
 }
 
-/// Adds spell data to a Bitcoin transaction via OP_RETURN output.
-///
-/// # Arguments
-/// * `tx` - Base (unsigned) transaction to add the spell data to (includes all spell inputs)
-/// * `spell_data` - Raw byte data of the spell to commit
-/// * `change_pubkey` - Script pubkey for change output
-/// * `fee_rate` - Fee rate to calculate transaction fees
-/// * `prev_txs` - Map of previous transactions referenced by the spell
-/// * `charms_fee_pubkey` - Optional script pubkey for charms fee output
-/// * `charms_fee` - Amount of charms fee to pay
-///
-/// # Returns
-/// Returns a single transaction with spell data in OP_RETURN output (before change output).
+pub(crate) fn prevout_amount(prev: &Tx, vout: u32) -> Option<Amount> {
+    prevout(prev, vout).map(|output| output.value)
+}
+
+/// The change `scriptPubKey` for `change_address` on `chain` and the smallest change output
+/// worth adding.
+pub(crate) fn change_script(
+    chain: Chain,
+    change_address: &str,
+) -> anyhow::Result<(ScriptBuf, Amount)> {
+    match chain {
+        Chain::Bitcoin => {
+            let address = bitcoin::Address::from_str(change_address)?;
+            let network = bitcoin_network(&address)
+                .ok_or_else(|| anyhow!("Unsupported network of change address: {address:?}"))?;
+            Ok((
+                address.require_network(network)?.script_pubkey(),
+                DUST_LIMIT,
+            ))
+        }
+        Chain::Litecoin => {
+            let decoded = decode_litecoin_address(change_address)?;
+            litecoin_fee_key(&decoded.networks).map_err(|_| {
+                anyhow!("Unsupported network of change address: {change_address:?}")
+            })?;
+            let dust = litecoin_dust(&decoded.script_pubkey);
+            Ok((decoded.script_pubkey, dust))
+        }
+        Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
+    }
+}
+
+pub(crate) fn bitcoin_network(
+    address: &bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+) -> Option<Network> {
+    [Network::Bitcoin, Network::Testnet4, Network::Regtest]
+        .into_iter()
+        .find(|&network| address.is_valid_for_network(network))
+}
+
+pub(crate) fn spell_op_return(spell_data: &[u8]) -> anyhow::Result<ScriptBuf> {
+    let spell_marker = PushBytesBuf::try_from(SPELL_MARKER.to_vec())
+        .map_err(|_| anyhow!("failed to create spell marker"))?;
+    let spell_payload = PushBytesBuf::try_from(spell_data.to_vec())
+        .map_err(|_| anyhow!("spell data too large for OP_RETURN"))?;
+    Ok(Builder::new()
+        .push_opcode(OP_RETURN)
+        .push_slice(&spell_marker)
+        .push_slice(&spell_payload)
+        .into_script())
+}
+
+/// `OP_RETURN` payload of `spell` with a Falcon-1024-sized placeholder proof.
+pub fn estimated_spell_data(spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> {
+    let proof = vec![0xff; FALCON_1024_SIG_LEN];
+    Ok(util::write(&(
+        clear_inputs_and_coins(spell.clone()),
+        proof,
+    ))?)
+}
+
+/// Appends the spell `OP_RETURN` and, when at least `change_dust`, the change output. The fee
+/// covers `scrolls_inputs` Scrolls witnesses (see [`compute_change_amount`]).
 pub fn add_spell(
-    tx: Transaction,
+    mut tx: Transaction,
     spell_data: &[u8],
     change_pubkey: ScriptBuf,
     fee_rate: FeeRate,
     prev_txs: &BTreeMap<TxId, Tx>,
-    charms_fee_pubkey: Option<ScriptBuf>,
-    charms_fee: Amount,
-    fee_dust: Amount,
     change_dust: Amount,
-) -> anyhow::Result<Vec<Transaction>> {
-    let mut tx = tx;
-
-    // Add charms fee output if needed
-    if let Some(charms_fee_pubkey) = charms_fee_pubkey {
-        let existing_fee_amount: Amount = tx
-            .output
-            .iter()
-            .filter(|txout| txout.script_pubkey == charms_fee_pubkey)
-            .map(|txout| txout.value)
-            .sum();
-
-        if existing_fee_amount < charms_fee {
-            let additional_fee = charms_fee - existing_fee_amount + fee_dust;
-            tx.output.push(TxOut {
-                value: additional_fee,
-                script_pubkey: charms_fee_pubkey,
-            });
-        }
-    }
-
-    // Add OP_RETURN output with spell data (split into marker and payload pushes)
-    let spell_marker = PushBytesBuf::try_from(SPELL_MARKER.to_vec())
-        .map_err(|_| anyhow::anyhow!("failed to create spell marker"))?;
-    let spell_payload = PushBytesBuf::try_from(spell_data.to_vec())
-        .map_err(|_| anyhow::anyhow!("spell data too large for OP_RETURN"))?;
-
-    let op_return_script = Builder::new()
-        .push_opcode(OP_RETURN)
-        .push_slice(&spell_marker)
-        .push_slice(&spell_payload)
-        .into_script();
-
+    scrolls_inputs: usize,
+) -> anyhow::Result<Transaction> {
     tx.output.push(TxOut {
         value: Amount::ZERO,
-        script_pubkey: op_return_script,
+        script_pubkey: spell_op_return(spell_data)?,
     });
-
-    // Calculate change amount from spell inputs
-    let change_amount = compute_change_amount(fee_rate, &tx, prev_txs);
-
-    // Add change output if above dust limit
+    let change_amount = compute_change_amount(fee_rate, &tx, prev_txs, scrolls_inputs)?;
     if change_amount >= change_dust {
         tx.output.push(TxOut {
             value: change_amount,
             script_pubkey: change_pubkey,
         });
     }
-
-    Ok(vec![tx])
+    Ok(tx)
 }
 
-/// Calculate change amount for the transaction with OP_RETURN output.
-/// All inputs are spell inputs - fees come from the difference between inputs and outputs.
-fn compute_change_amount(
+/// Inputs minus outputs minus the fee for `tx` with its witnesses and a change output:
+/// [`SCROLLS_WITNESS_WEIGHT_UNITS`] per Scrolls input and [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per
+/// other input.
+pub fn compute_change_amount(
     fee_rate: FeeRate,
     tx: &Transaction,
     prev_txs: &BTreeMap<TxId, Tx>,
-) -> Amount {
-    // OP_RETURN output is already included in tx.output
-    let change_output_weight = Weight::from_wu(172);
-    let signatures_weight = Weight::from_wu(65) * tx.input.len() as u64;
+    scrolls_inputs: usize,
+) -> anyhow::Result<Amount> {
+    let key_path_inputs = tx
+        .input
+        .len()
+        .checked_sub(scrolls_inputs)
+        .ok_or_else(|| anyhow!("more Scrolls inputs than inputs"))?;
+    let witness_weight = Weight::from_wu(SCROLLS_WITNESS_WEIGHT_UNITS)
+        .checked_mul(scrolls_inputs as u64)
+        .zip(Weight::from_wu(KEY_PATH_WITNESS_WEIGHT_UNITS).checked_mul(key_path_inputs as u64))
+        .and_then(|(scrolls, key_path)| scrolls.checked_add(key_path))
+        .ok_or_else(|| anyhow!("witness weight overflow"))?;
+    let total_weight = (tx.weight().checked_add(witness_weight))
+        .and_then(|weight| weight.checked_add(Weight::from_wu(CHANGE_OUTPUT_WEIGHT_UNITS)))
+        .ok_or_else(|| anyhow!("transaction weight overflow"))?;
+    let fee = fee_rate
+        .fee_wu(total_weight)
+        .ok_or_else(|| anyhow!("fee overflow"))?;
 
-    let total_tx_weight = tx.weight() + signatures_weight + change_output_weight;
-
-    let fee = fee_rate.fee_wu(total_tx_weight).unwrap();
-
-    // All inputs are spell inputs
-    let tx_amount_in = tx_total_amount_in(prev_txs, tx);
-    let tx_amount_out = tx.output.iter().map(|tx_out| tx_out.value).sum::<Amount>();
-
-    tx_amount_in - tx_amount_out - fee
-}
-
-pub fn tx_total_amount_in(prev_txs: &BTreeMap<TxId, Tx>, tx: &Transaction) -> Amount {
-    tx.input
-        .iter()
-        .map(|tx_in| (tx_in.previous_output.txid, tx_in.previous_output.vout))
-        .map(|(tx_id, i)| {
-            let txid = TxId(tx_id.to_byte_array());
-            match prevout_amount(&prev_txs[&txid], i) {
-                Some(value) => value,
-                None => unreachable!(),
-            }
+    let amount_in = tx_total_amount_in(prev_txs, tx)?;
+    let amount_out = tx_total_amount_out(tx)?;
+    amount_in
+        .checked_sub(amount_out)
+        .and_then(|change| change.checked_sub(fee))
+        .ok_or_else(|| {
+            anyhow!(
+                "spell inputs must have sufficient value to cover outputs and fees: \
+                 in {amount_in}, out {amount_out}, fee {fee}"
+            )
         })
-        .sum::<Amount>()
 }
 
-pub fn tx_total_amount_out(tx: &Transaction) -> Amount {
-    tx.output.iter().map(|tx_out| tx_out.value).sum::<Amount>()
+pub fn tx_total_amount_in(
+    prev_txs: &BTreeMap<TxId, Tx>,
+    tx: &Transaction,
+) -> anyhow::Result<Amount> {
+    tx.input.iter().try_fold(Amount::ZERO, |total, tx_in| {
+        let out_point = tx_in.previous_output;
+        let amount = prev_txs
+            .get(&TxId(out_point.txid.to_byte_array()))
+            .and_then(|prev| prevout_amount(prev, out_point.vout))
+            .ok_or_else(|| anyhow!("utxo not found in prev_txs: {out_point}"))?;
+        total
+            .checked_add(amount)
+            .ok_or_else(|| anyhow!("total input amount overflow"))
+    })
+}
+
+pub fn tx_total_amount_out(tx: &Transaction) -> anyhow::Result<Amount> {
+    tx.output.iter().try_fold(Amount::ZERO, |total, tx_out| {
+        total
+            .checked_add(tx_out.value)
+            .ok_or_else(|| anyhow!("total output amount overflow"))
+    })
 }
 
 pub fn tx_output(tx: &NormalizedTransaction) -> anyhow::Result<Vec<TxOut>> {
-    let tx_outputs = (tx.coins.as_ref().expect("coins should be provided"))
+    let coins = tx.coins.as_ref().context("coins should be provided")?;
+    Ok(coins
         .iter()
-        .map(|u| {
-            let value = Amount::from_sat(u.amount);
-            let script_pubkey = ScriptBuf::from_bytes(u.dest.to_vec());
-            Ok(TxOut {
-                value,
-                script_pubkey,
-            })
+        .map(|coin| TxOut {
+            value: Amount::from_sat(coin.amount),
+            script_pubkey: ScriptBuf::from_bytes(coin.dest.to_vec()),
         })
-        .collect::<anyhow::Result<_>>()?;
-    Ok(tx_outputs)
+        .collect())
 }
 
 pub fn tx_input(ins: &[UtxoId]) -> Vec<TxIn> {
@@ -331,401 +366,372 @@ pub fn tx_input(ins: &[UtxoId]) -> Vec<TxIn> {
         .collect()
 }
 
-pub fn from_spell(spell: &NormalizedSpell) -> anyhow::Result<BitcoinTx> {
-    let input = tx_input(&spell.tx.ins.as_ref().expect("inputs are expected"));
-    let output = tx_output(&spell.tx)?;
+/// The coinbase input of a coinbase-hosted spell: the BIP34 height push and the witness
+/// reserved value.
+fn coinbase_input(utxo_id: &UtxoId) -> TxIn {
+    let height = u32::from_le_bytes(utxo_id.0.0[..4].try_into().expect("4 bytes"));
+    TxIn {
+        previous_output: OutPoint::null(),
+        script_sig: Builder::new().push_int(height as i64).into_script(),
+        sequence: Sequence::MAX,
+        witness: Witness::from_slice(&[[0u8; 32]]),
+    }
+}
 
-    let tx = Transaction {
+/// The unsigned transaction spending `spell.tx.ins` into `spell.tx.coins`.
+pub fn from_spell(spell: &NormalizedSpell) -> anyhow::Result<Transaction> {
+    let ins = spell.tx.ins.as_ref().context("inputs are expected")?;
+    let input = match is_coinbase_hosted_spell(spell) {
+        true => vec![coinbase_input(&ins[0])],
+        false => tx_input(ins),
+    };
+    Ok(Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
         input,
-        output,
-    };
-    Ok(BitcoinTx::Simple(tx))
+        output: tx_output(&spell.tx)?,
+    })
 }
 
-pub fn make_transactions(
+/// The v16 Bitcoin or Litecoin transaction: coin outputs, the spell `OP_RETURN` and change.
+/// A coinbase-hosted spell yields the miner's coinbase template without change.
+/// `scrolls_inputs` counts the inputs spending Scrolls outputs.
+pub fn make_transaction(
     chain: Chain,
     spell: &NormalizedSpell,
-    change_address: &String,
+    change_address: &str,
     prev_txs_by_id: &BTreeMap<TxId, Tx>,
     spell_data: &[u8],
     fee_rate: f64,
-    charms_fee: Option<CharmsFee>,
-    total_cycles: u64,
-    mock: bool,
-) -> anyhow::Result<Vec<Tx>> {
-    let (change_pubkey, charms_fee_pubkey, fee_dust, change_dust) = match chain {
-        Chain::Bitcoin => {
-            let change_address = bitcoin::Address::from_str(change_address)?;
-
-            let network = match &change_address {
-                a if a.is_valid_for_network(Network::Bitcoin) => Network::Bitcoin.to_core_arg(),
-                a if a.is_valid_for_network(Network::Testnet4) => Network::Testnet4.to_core_arg(),
-                a if a.is_valid_for_network(Network::Regtest) => Network::Regtest.to_core_arg(),
-                _ => bail!("Invalid change address: {:?}", change_address),
-            };
-
-            let change_pubkey = change_address.assume_checked().script_pubkey();
-
-            let charms_fee_pubkey = charms_fee
-                .as_ref()
-                .and_then(|charms_fee| charms_fee.fee_address(&Chain::Bitcoin, network))
-                .and_then(|fee_address| {
-                    Address::from_str(fee_address)
-                        .ok()
-                        .map(|a| a.assume_checked().script_pubkey())
-                });
-            (change_pubkey, charms_fee_pubkey, DUST_LIMIT, DUST_LIMIT)
-        }
-        Chain::Litecoin => {
-            ensure_litecoin_coin_dust(spell)?;
-            let decoded = decode_litecoin_address(change_address)?;
-            let fee_key = litecoin_fee_key(&decoded.networks, mock)
-                .map_err(|_| anyhow::anyhow!("Invalid change address: {:?}", change_address))?;
-            let change_pubkey = decoded.script_pubkey;
-            let charms_fee_pubkey = match charms_fee
-                .as_ref()
-                .and_then(|fee| fee.fee_address(&Chain::Litecoin, fee_key))
-            {
-                Some(fee_address) => Some(decode_litecoin_address(fee_address)?.script_pubkey),
-                None => None,
-            };
-            let fee_dust = charms_fee_pubkey
-                .as_ref()
-                .map(|script| litecoin_dust(script))
-                .unwrap_or(Amount::ZERO);
-            let change_dust = litecoin_dust(&change_pubkey);
-            (change_pubkey, charms_fee_pubkey, fee_dust, change_dust)
-        }
-        Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
-    };
-
-    // Calculate fee
-    let charms_fee = spell::get_charms_fee(&charms_fee, total_cycles);
-
-    // Parse fee rate
-    let fee_rate = FeeRate::from_sat_per_kwu((fee_rate * 250.0) as u64);
-
+    scrolls_inputs: usize,
+) -> anyhow::Result<Tx> {
+    if chain == Chain::Litecoin {
+        ensure_litecoin_coin_dust(spell)?;
+    }
     let tx = from_spell(spell)?;
-    let BitcoinTx::Simple(tx) = tx else {
-        bail!("expected simple transaction")
+    let tx = match tx.is_coinbase() {
+        true => {
+            let mut tx = tx;
+            tx.output.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: spell_op_return(spell_data)?,
+            });
+            tx
+        }
+        false => {
+            let (change_pubkey, change_dust) = change_script(chain, change_address)?;
+            ensure!(fee_rate >= 0.0, "fee rate must not be negative");
+            let fee_rate = FeeRate::from_sat_per_kwu((fee_rate * 250.0) as u64);
+            add_spell(
+                tx,
+                spell_data,
+                change_pubkey,
+                fee_rate,
+                prev_txs_by_id,
+                change_dust,
+                scrolls_inputs,
+            )?
+        }
     };
-
-    // Call the add_spell function
-    let transactions = add_spell(
-        tx,
-        spell_data,
-        change_pubkey,
-        fee_rate,
-        prev_txs_by_id,
-        charms_fee_pubkey,
-        charms_fee,
-        fee_dust,
-        change_dust,
-    )?;
-    Ok(transactions
-        .into_iter()
-        .map(|tx| match chain {
-            Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(tx)),
-            Chain::Litecoin => Tx::Litecoin(LitecoinTx::new(tx).into()),
-            Chain::Cardano | Chain::Ethereum => unreachable!(),
-        })
-        .collect())
+    Ok(match chain {
+        Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(tx)),
+        Chain::Litecoin => Tx::Litecoin(LitecoinTx::new(tx).into()),
+        Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::consensus::encode::serialize;
     use bitcoin::opcodes::all::{OP_ENDIF, OP_IF, OP_PUSHBYTES_0};
     use bitcoin::script::Instruction;
-    use bitcoin::{
-        OutPoint, ScriptBuf, TxIn, Txid, WPubkeyHash, Witness, absolute::LockTime, hashes::Hash,
-        transaction::Version,
-    };
+    use bitcoin::{WPubkeyHash, XOnlyPublicKey};
     use charms_client::bitcoin_tx::parse_spell_and_proof_from_op_return;
+    use charms_client::scrolls::{coinbase_utxo_id, scrolls_p2tr_script_pubkey};
     use charms_client::tx::EnchantedTx;
     use charms_data::{NativeOutput, util};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
-    #[test]
-    fn test_add_spell_op_return() {
-        // Create a previous transaction with an output that provides funding
-        let prev_txid_bytes = [1u8; 32];
-        let prev_txid = Txid::from_byte_array(prev_txid_bytes);
-        let prev_tx = Transaction {
+    fn funding_tx(sats: u64, script_pubkey: ScriptBuf) -> Transaction {
+        Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![],
             output: vec![TxOut {
-                value: Amount::from_sat(100_000), // 100k sats for fees
-                script_pubkey: ScriptBuf::new(),
+                value: Amount::from_sat(sats),
+                script_pubkey,
             }],
-        };
+        }
+    }
 
-        let mut prev_txs: BTreeMap<TxId, Tx> = BTreeMap::new();
-        prev_txs.insert(
-            TxId(prev_txid_bytes),
-            Tx::Bitcoin(BitcoinTx::Simple(prev_tx)),
+    fn coin_spell(ins: Vec<UtxoId>, coins: Vec<NativeOutput>) -> NormalizedSpell {
+        NormalizedSpell {
+            tx: NormalizedTransaction {
+                ins: Some(ins),
+                outs: vec![Default::default(); coins.len()],
+                coins: Some(coins),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn assert_spell_op_return(script: &Script, payload: &[u8]) {
+        let mut instructions = script.instructions();
+        assert_eq!(
+            instructions.next().unwrap().unwrap(),
+            Instruction::Op(OP_RETURN)
         );
+        match instructions.next().unwrap().unwrap() {
+            Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), b"spell"),
+            other => panic!("spell marker: {other:?}"),
+        }
+        match instructions.next().unwrap().unwrap() {
+            Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), payload),
+            other => panic!("spell payload: {other:?}"),
+        }
+        assert!(instructions.next().is_none());
+    }
 
-        // Create the spell transaction with one input referencing the prev tx
-        let dummy_tx = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: prev_txid,
-                    vout: 0,
-                },
-                script_sig: Default::default(),
-                sequence: Default::default(),
-                witness: Default::default(),
-            }],
-            output: vec![],
-        };
-
-        let spell_data = b"spell";
-        let change_pubkey = ScriptBuf::new();
-        let fee_rate = FeeRate::from_sat_per_vb(1).unwrap();
-        let charms_fee_pubkey = None;
-        let charms_fee = Amount::ZERO;
-
-        let txs = add_spell(
-            dummy_tx,
-            spell_data,
-            change_pubkey,
-            fee_rate,
-            &prev_txs,
-            charms_fee_pubkey,
-            charms_fee,
-            DUST_LIMIT,
-            DUST_LIMIT,
-        )
-        .unwrap();
-
-        // Should only return one transaction now
-        assert_eq!(txs.len(), 1);
-
-        let spell_tx = &txs[0];
-
-        // Find OP_RETURN output
-        let op_return_output = spell_tx
-            .output
-            .iter()
-            .find(|out| out.script_pubkey.is_op_return());
-
-        assert!(op_return_output.is_some());
-        assert_eq!(op_return_output.unwrap().value, Amount::ZERO);
+    fn change_address(network: Network) -> String {
+        let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x99; 20]));
+        bitcoin::Address::from_script(&script, network)
+            .unwrap()
+            .to_string()
     }
 
     #[test]
-    fn litecoin_spell_is_one_op_return() {
-        let fee_address =
-            bech32::segwit::encode_v0(bech32::Hrp::parse("ltc").unwrap(), &[0x11; 20]).unwrap();
+    fn bitcoin_v16_outputs_are_coins_then_the_spell_then_change() {
+        let regtest_change = change_address(Network::Regtest);
+        let coin_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
+        let prev = funding_tx(100_000, ScriptBuf::new());
+        let txid = TxId(prev.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([(txid, Tx::Bitcoin(BitcoinTx::Simple(prev)))]);
+        let spell = coin_spell(
+            vec![UtxoId(txid, 0)],
+            vec![NativeOutput {
+                amount: 50_000,
+                dest: coin_script.to_bytes(),
+                content: None,
+            }],
+        );
+        let spell_data = estimated_spell_data(&spell).unwrap();
+        let Tx::Bitcoin(built) = make_transaction(
+            Chain::Bitcoin,
+            &spell,
+            &regtest_change,
+            &prev_txs,
+            &spell_data,
+            2.0,
+            0,
+        )
+        .unwrap() else {
+            panic!("a bitcoin tx");
+        };
+        let tx = built.inner();
+        assert_eq!(tx.output.len(), 3);
+        assert_eq!(tx.output[0].script_pubkey, coin_script);
+        assert_eq!(tx.output[0].value.to_sat(), 50_000);
+        assert_eq!(tx.output[1].value, Amount::ZERO);
+        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_data);
+        let (change, _) = change_script(Chain::Bitcoin, &regtest_change).unwrap();
+        assert_eq!(tx.output[2].script_pubkey, change);
+
+        let mut without_change = tx.clone();
+        without_change.output.pop();
+        let weight = without_change.weight().to_wu()
+            + KEY_PATH_WITNESS_WEIGHT_UNITS
+            + CHANGE_OUTPUT_WEIGHT_UNITS;
+        let fee = FeeRate::from_sat_per_kwu(500)
+            .fee_wu(Weight::from_wu(weight))
+            .unwrap();
+        assert_eq!(tx.output[2].value.to_sat(), 100_000 - 50_000 - fee.to_sat());
+        assert!(spell_data.len() > FALCON_1024_SIG_LEN);
+    }
+
+    #[test]
+    fn mainnet_testnet4_and_regtest_change_addresses_are_accepted() {
+        for network in [Network::Bitcoin, Network::Testnet4, Network::Regtest] {
+            change_script(Chain::Bitcoin, &change_address(network)).unwrap();
+        }
+        assert!(change_script(Chain::Bitcoin, "not-an-address").is_err());
+    }
+
+    #[test]
+    fn short_inputs_are_an_error_not_a_panic() {
+        let prev = funding_tx(1_000, ScriptBuf::new());
+        let txid = TxId(prev.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([(txid, Tx::Bitcoin(BitcoinTx::Simple(prev)))]);
+        let spell = coin_spell(
+            vec![UtxoId(txid, 0)],
+            vec![NativeOutput {
+                amount: 999,
+                dest: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])).to_bytes(),
+                content: None,
+            }],
+        );
+        let err = make_transaction(
+            Chain::Bitcoin,
+            &spell,
+            &change_address(Network::Regtest),
+            &prev_txs,
+            &estimated_spell_data(&spell).unwrap(),
+            10.0,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sufficient value"), "{err}");
+    }
+
+    #[test]
+    fn scrolls_inputs_weigh_135_and_key_path_inputs_65() {
+        let pubkey = XOnlyPublicKey::from_slice(&[
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+            0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b,
+            0x16, 0xf8, 0x17, 0x98,
+        ])
+        .unwrap();
+        let mut creating = funding_tx(40_000, scrolls_p2tr_script_pubkey(&pubkey));
+        creating.input = tx_input(&[UtxoId(TxId([7; 32]), 0)]);
+        let user = funding_tx(60_000, ScriptBuf::new());
+        let creating_id = TxId(creating.compute_txid().to_byte_array());
+        let user_id = TxId(user.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([
+            (creating_id, Tx::Bitcoin(BitcoinTx::Simple(creating))),
+            (user_id, Tx::Bitcoin(BitcoinTx::Simple(user))),
+        ]);
+        let spell = coin_spell(
+            vec![UtxoId(creating_id, 0), UtxoId(user_id, 0)],
+            vec![NativeOutput {
+                amount: 90_000,
+                dest: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20])).to_bytes(),
+                content: None,
+            }],
+        );
+        let tx = from_spell(&spell).unwrap();
+        let fee_rate = FeeRate::from_sat_per_kwu(1_000);
+        let change = compute_change_amount(fee_rate, &tx, &prev_txs, 1).unwrap();
+        let expected_weight = tx.weight().to_wu()
+            + SCROLLS_WITNESS_WEIGHT_UNITS
+            + KEY_PATH_WITNESS_WEIGHT_UNITS
+            + 172;
+        assert_eq!(
+            change.to_sat(),
+            10_000
+                - fee_rate
+                    .fee_wu(Weight::from_wu(expected_weight))
+                    .unwrap()
+                    .to_sat()
+        );
+        let all_key_path = compute_change_amount(fee_rate, &tx, &prev_txs, 0).unwrap();
+        assert_eq!(change + Amount::from_sat(70), all_key_path);
+    }
+
+    #[test]
+    fn a_coinbase_hosted_spell_builds_a_coinbase_template() {
+        let spell = coin_spell(
+            vec![coinbase_utxo_id(840_000)],
+            vec![NativeOutput {
+                amount: 1_000,
+                dest: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([3; 20])).to_bytes(),
+                content: None,
+            }],
+        );
+        let Tx::Bitcoin(built) = make_transaction(
+            Chain::Bitcoin,
+            &spell,
+            &change_address(Network::Regtest),
+            &BTreeMap::new(),
+            b"spell-bytes",
+            1.0,
+            0,
+        )
+        .unwrap() else {
+            panic!("a bitcoin tx");
+        };
+        let tx = built.inner();
+        assert!(tx.is_coinbase());
+        assert_eq!(tx.output.len(), 2);
+        assert_eq!(
+            charms_client::bitcoin_tx::spell_ins_for_spell(tx).unwrap(),
+            vec![coinbase_utxo_id(840_000)]
+        );
+    }
+
+    #[test]
+    fn litecoin_spell_is_one_op_return_without_a_fee_output() {
         let mut change_payload = vec![LTC_MAIN_PUBKEY_VERSION];
         change_payload.extend_from_slice(&[0x22; 20]);
         let change_address = base58ck::encode_check(&change_payload);
-        let fee_script = decode_litecoin_address(&fee_address).unwrap().script_pubkey;
         let change_script = decode_litecoin_address(&change_address)
             .unwrap()
             .script_pubkey;
-        let witness_program =
-            WitnessProgram::new(WitnessVersion::V1, &[0x44; 32]).expect("32-byte program");
-        let long_witness = ScriptBuf::new_witness_program(&witness_program);
-        let op_return = Builder::new().push_opcode(OP_RETURN).into_script();
-        let witness_dust = litecoin_dust(&fee_script).to_sat();
         let legacy_dust = litecoin_dust(&change_script).to_sat();
-        assert_eq!(fee_script.len(), 22);
-        assert_eq!(long_witness.len(), 34);
-        assert_eq!(witness_dust, 2940);
-        assert_eq!(litecoin_dust(&long_witness).to_sat(), 3300);
         assert_eq!(legacy_dust, 5460);
-        assert_eq!(litecoin_dust(&op_return).to_sat(), 0);
-        assert_ne!(witness_dust, 300);
-        assert_ne!(legacy_dust, 300);
-        assert!(fee_script.is_witness_program());
-        assert!(!change_script.is_witness_program());
-        assert!(!change_script.is_op_return());
         let coin_script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
-        assert_ne!(coin_script, fee_script);
-        assert_ne!(coin_script, change_script);
+        assert_eq!(litecoin_dust(&coin_script).to_sat(), 2940);
+        let witness_program = WitnessProgram::new(WitnessVersion::V1, &[0x44; 32]).unwrap();
+        assert_eq!(
+            litecoin_dust(&ScriptBuf::new_witness_program(&witness_program)).to_sat(),
+            3300
+        );
 
         let spell_cbor = b"litecoin spell payload 9f3ac7e1-cbor".to_vec();
         let coin_sats = 50_000u64;
-        let fee_sats = 1_000u64;
-        let paid_input = coin_sats + fee_sats + witness_dust + legacy_dust;
-
-        let kept = litecoin_spell_tx(
-            paid_input,
-            &change_address,
-            &fee_address,
-            &coin_script,
-            coin_sats,
-            fee_sats,
-            &spell_cbor,
-        );
-        assert_eq!(kept.len(), 1);
-        let json = serde_json::to_value(&kept).unwrap();
-        assert!(
-            json[0]
-                .get("litecoin")
-                .and_then(|value| value.as_str())
-                .is_some()
-        );
-        let Tx::Litecoin(litecoin_tx) = &kept[0] else {
-            panic!("litecoin tx");
-        };
-        assert!(!litecoin_tx.proven_final());
-        let tx = litecoin_tx.inner();
-        assert_eq!(tx.output.len(), 4);
-        assert_eq!(
-            tx.output
-                .iter()
-                .filter(|out| out.script_pubkey.is_op_return())
-                .count(),
-            1
-        );
-        assert_eq!(tx.output[0].script_pubkey, coin_script);
-        assert_eq!(tx.output[0].value.to_sat(), coin_sats);
-        assert_eq!(tx.output[1].script_pubkey, fee_script);
-        assert_eq!(tx.output[1].value.to_sat(), fee_sats + witness_dust);
-        assert_ne!(tx.output[1].value.to_sat(), fee_sats + 300);
-        assert_eq!(tx.output[2].value, Amount::ZERO);
-        assert_spell_op_return(&tx.output[2].script_pubkey, &spell_cbor);
-        assert_eq!(tx.output[3].script_pubkey, change_script);
-        assert_eq!(tx.output[3].value.to_sat(), legacy_dust);
-        for output in tx
-            .output
-            .iter()
-            .filter(|out| !out.script_pubkey.is_op_return())
-        {
-            let raw = serialize(output);
-            assert!(
-                !raw.windows(spell_cbor.len())
-                    .any(|window| window == spell_cbor)
+        let built = |input_sats| {
+            let prev = funding_tx(input_sats, ScriptBuf::new());
+            let txid = TxId(prev.compute_txid().to_byte_array());
+            let prev_txs = BTreeMap::from([(txid, Tx::Litecoin(LitecoinTx::new(prev).into()))]);
+            let spell = coin_spell(
+                vec![UtxoId(txid, 0)],
+                vec![NativeOutput {
+                    amount: coin_sats,
+                    dest: coin_script.to_bytes(),
+                    content: None,
+                }],
             );
-        }
+            make_transaction(
+                Chain::Litecoin,
+                &spell,
+                &change_address,
+                &prev_txs,
+                &spell_cbor,
+                0.0,
+                0,
+            )
+            .unwrap()
+        };
 
-        let omitted = litecoin_spell_tx(
-            paid_input - 1,
-            &change_address,
-            &fee_address,
-            &coin_script,
-            coin_sats,
-            fee_sats,
-            &spell_cbor,
-        );
-        let Tx::Litecoin(omitted_tx) = &omitted[0] else {
+        let kept = built(coin_sats + legacy_dust);
+        let json = serde_json::to_value(&kept).unwrap();
+        assert!(json.get("litecoin").and_then(|v| v.as_str()).is_some());
+        let Tx::Litecoin(litecoin_tx) = &kept else {
             panic!("litecoin tx");
         };
-        let omitted_tx = omitted_tx.inner();
-        assert_eq!(omitted_tx.output.len(), 3);
-        assert_eq!(omitted_tx.output[0].script_pubkey, coin_script);
-        assert_eq!(omitted_tx.output[1].script_pubkey, fee_script);
-        assert_eq!(omitted_tx.output[1].value.to_sat(), fee_sats + witness_dust);
-        assert_spell_op_return(&omitted_tx.output[2].script_pubkey, &spell_cbor);
-        assert!(
-            omitted_tx
-                .output
-                .iter()
-                .all(|out| out.script_pubkey != change_script)
-        );
+        let tx = litecoin_tx.inner();
+        assert_eq!(tx.output.len(), 3);
+        assert_eq!(tx.output[0].script_pubkey, coin_script);
+        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_cbor);
+        assert_eq!(tx.output[2].script_pubkey, change_script);
+        assert_eq!(tx.output[2].value.to_sat(), legacy_dust);
+
+        let Tx::Litecoin(omitted) = built(coin_sats + legacy_dust - 1) else {
+            panic!("litecoin tx");
+        };
+        assert_eq!(omitted.inner().output.len(), 2);
 
         let mut doubled = tx.clone();
-        doubled.output.push(tx.output[2].clone());
-        let doubled_err = parse_spell_and_proof_from_op_return(&doubled).unwrap_err();
+        doubled.output.push(tx.output[1].clone());
+        let err = parse_spell_and_proof_from_op_return(&doubled).unwrap_err();
         assert!(
-            doubled_err
-                .to_string()
+            err.to_string()
                 .contains("expected exactly one spell OP_RETURN")
         );
 
         let witnessed = witness_only_spell();
-        let extracted = witnessed
-            .extract_and_verify_spell(&[9u8; 32], true)
-            .unwrap_err();
+        let extracted = witnessed.extract_and_verify_spell(&[9u8; 32]).unwrap_err();
         let parsed = parse_spell_and_proof_from_op_return(witnessed.inner()).unwrap_err();
         assert_eq!(extracted.to_string(), parsed.to_string());
-        assert!(
-            parsed
-                .to_string()
-                .contains("expected exactly one spell OP_RETURN")
-        );
-
-        fn assert_spell_op_return(script: &Script, payload: &[u8]) {
-            let mut instructions = script.instructions();
-            assert_eq!(
-                instructions.next().unwrap().unwrap(),
-                Instruction::Op(OP_RETURN)
-            );
-            match instructions.next().unwrap().unwrap() {
-                Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), b"spell"),
-                other => panic!("spell marker: {other:?}"),
-            }
-            match instructions.next().unwrap().unwrap() {
-                Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), payload),
-                other => panic!("spell payload: {other:?}"),
-            }
-            assert!(instructions.next().is_none());
-        }
-
-        fn litecoin_spell_tx(
-            input_sats: u64,
-            change_address: &str,
-            fee_address: &str,
-            coin_script: &ScriptBuf,
-            coin_sats: u64,
-            fee_sats: u64,
-            spell_cbor: &[u8],
-        ) -> Vec<Tx> {
-            let prev = Transaction {
-                version: Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![],
-                output: vec![TxOut {
-                    value: Amount::from_sat(input_sats),
-                    script_pubkey: ScriptBuf::new(),
-                }],
-            };
-            let txid = prev.compute_txid().to_byte_array();
-            let mut prev_txs = BTreeMap::new();
-            prev_txs.insert(TxId(txid), Tx::Litecoin(LitecoinTx::new(prev).into()));
-            let spell = NormalizedSpell {
-                tx: NormalizedTransaction {
-                    ins: Some(vec![UtxoId(TxId(txid), 0)]),
-                    outs: vec![Default::default()],
-                    coins: Some(vec![NativeOutput {
-                        amount: coin_sats,
-                        dest: coin_script.to_bytes(),
-                        content: None,
-                    }]),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut networks = BTreeMap::new();
-            networks.insert("main".to_string(), fee_address.to_string());
-            let mut fee_addresses = BTreeMap::new();
-            fee_addresses.insert(Chain::Litecoin, networks);
-            make_transactions(
-                Chain::Litecoin,
-                &spell,
-                &change_address.to_string(),
-                &prev_txs,
-                spell_cbor,
-                0.0,
-                Some(CharmsFee {
-                    fee_addresses,
-                    fee_rate: 0,
-                    fee_base: fee_sats,
-                }),
-                0,
-                false,
-            )
-            .unwrap()
-        }
 
         fn witness_only_spell() -> LitecoinTx {
             let spell_bytes = util::write(&(NormalizedSpell::default(), vec![1u8, 2, 3])).unwrap();
@@ -740,186 +746,57 @@ mod tests {
                 .into_script();
             let mut control = vec![0xc0];
             control.extend_from_slice(&[4u8; 32]);
-            let witness = Witness::from_slice(&[leaf.as_bytes(), &control]);
-            LitecoinTx::new(Transaction {
-                version: Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: Txid::from_byte_array([9u8; 32]),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: bitcoin::Sequence::MAX,
-                    witness,
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(10_000),
-                    script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([5u8; 20])),
-                }],
-            })
+            let mut tx = funding_tx(
+                10_000,
+                ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([5u8; 20])),
+            );
+            tx.input = tx_input(&[UtxoId(TxId([9; 32]), 0)]);
+            tx.input[0].witness = Witness::from_slice(&[leaf.as_bytes(), &control]);
+            LitecoinTx::new(tx)
         }
     }
 
     #[test]
-    fn shared_prefix_p2pkh_selects_test_outside_mock_and_regtest_in_mock() {
+    fn litecoin_networks_are_unambiguous() {
         let mut payload = vec![LTC_TEST_PUBKEY_VERSION];
         payload.extend_from_slice(&[0x55; 20]);
-        let change = base58ck::encode_check(&payload);
-        let decoded = decode_litecoin_address(&change).unwrap();
-        assert_eq!(litecoin_fee_key(&decoded.networks, false).unwrap(), "test");
-        assert_eq!(
-            litecoin_fee_key(&decoded.networks, true).unwrap(),
-            "regtest"
-        );
+        let shared = base58ck::encode_check(&payload);
+        let decoded = decode_litecoin_address(&shared).unwrap();
+        assert_eq!(litecoin_fee_key(&decoded.networks).unwrap(), "test");
 
-        let test_fee =
-            bech32::segwit::encode_v0(bech32::Hrp::parse("tltc").unwrap(), &[0x11; 20]).unwrap();
-        let regtest_fee =
-            bech32::segwit::encode_v0(bech32::Hrp::parse("rltc").unwrap(), &[0x22; 20]).unwrap();
-        let test_script = decode_litecoin_address(&test_fee).unwrap().script_pubkey;
-        let regtest_script = decode_litecoin_address(&regtest_fee).unwrap().script_pubkey;
-        let coin = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
-        let mut fees = BTreeMap::new();
-        fees.insert("test".to_string(), test_fee);
-        fees.insert("regtest".to_string(), regtest_fee);
-        let outside =
-            litecoin_built(&change, &coin, 2_940, 6_880, fees.clone(), 1_000, false).unwrap();
-        let inside = litecoin_built(&change, &coin, 2_940, 6_880, fees, 1_000, true).unwrap();
-        let outside_scripts = output_scripts(&outside);
-        let inside_scripts = output_scripts(&inside);
-        assert!(outside_scripts.contains(&test_script));
-        assert!(!outside_scripts.contains(&regtest_script));
-        assert!(inside_scripts.contains(&regtest_script));
-        assert!(!inside_scripts.contains(&test_script));
-
-        let tltc =
-            bech32::segwit::encode_v0(bech32::Hrp::parse("tltc").unwrap(), &[0x66; 20]).unwrap();
-        let rltc =
-            bech32::segwit::encode_v0(bech32::Hrp::parse("rltc").unwrap(), &[0x66; 20]).unwrap();
-        assert_eq!(
-            litecoin_fee_key(&decode_litecoin_address(&tltc).unwrap().networks, false).unwrap(),
-            "test"
-        );
-        assert_eq!(
-            litecoin_fee_key(&decode_litecoin_address(&tltc).unwrap().networks, true).unwrap(),
-            "test"
-        );
-        assert_eq!(
-            litecoin_fee_key(&decode_litecoin_address(&rltc).unwrap().networks, true).unwrap(),
-            "regtest"
-        );
-        assert!(
-            litecoin_fee_key(&decode_litecoin_address(&rltc).unwrap().networks, false).is_err()
-        );
+        for (hrp, network) in [("ltc", "main"), ("tltc", "test"), ("rltc", "regtest")] {
+            let address =
+                bech32::segwit::encode_v0(bech32::Hrp::parse(hrp).unwrap(), &[0x66; 20]).unwrap();
+            let decoded = decode_litecoin_address(&address).unwrap();
+            assert_eq!(litecoin_fee_key(&decoded.networks).unwrap(), network);
+            change_script(Chain::Litecoin, &address).unwrap();
+        }
     }
 
     #[test]
     fn litecoin_p2wpkh_coin_dust_rejects_300_and_accepts_2940() {
         let coin = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
-        let low = coin_spell(&coin, 300, None);
+        let spell = |amount| {
+            coin_spell(
+                vec![UtxoId(TxId([1; 32]), 0)],
+                vec![NativeOutput {
+                    amount,
+                    dest: coin.to_bytes(),
+                    content: None,
+                }],
+            )
+        };
         assert!(
-            ensure_litecoin_coin_dust(&low)
+            ensure_litecoin_coin_dust(&spell(300))
                 .unwrap_err()
                 .to_string()
                 .contains("below the Litecoin dust limit")
         );
-        ensure_litecoin_coin_dust(&coin_spell(&coin, 2_940, None)).unwrap();
+        ensure_litecoin_coin_dust(&spell(2_940)).unwrap();
 
-        let mut payload = vec![LTC_MAIN_PUBKEY_VERSION];
-        payload.extend_from_slice(&[0x22; 20]);
-        let change = base58ck::encode_check(&payload);
-        assert!(litecoin_built(&change, &coin, 300, 10_000, BTreeMap::new(), 0, false).is_err());
-        assert!(litecoin_built(&change, &coin, 2_940, 2_940, BTreeMap::new(), 0, false).is_ok());
-
-        let exempt = coin_spell(&coin, 0, Some(BTreeSet::from([0])));
-        let mut exempt = exempt;
+        let mut exempt = spell(0);
+        exempt.tx.scrolls = Some(BTreeSet::from([0]));
         exempt.tx.coins.as_mut().unwrap()[0].dest.clear();
         ensure_litecoin_coin_dust(&exempt).unwrap();
-    }
-
-    fn coin_spell(
-        coin: &ScriptBuf,
-        amount: u64,
-        scrolls: Option<BTreeSet<u32>>,
-    ) -> NormalizedSpell {
-        NormalizedSpell {
-            tx: NormalizedTransaction {
-                ins: Some(vec![UtxoId(TxId([1; 32]), 0)]),
-                outs: vec![Default::default()],
-                coins: Some(vec![NativeOutput {
-                    amount,
-                    dest: coin.to_bytes(),
-                    content: None,
-                }]),
-                scrolls,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    fn output_scripts(txs: &[Tx]) -> Vec<ScriptBuf> {
-        let Tx::Litecoin(tx) = &txs[0] else {
-            panic!("litecoin tx");
-        };
-        tx.inner()
-            .output
-            .iter()
-            .map(|output| output.script_pubkey.clone())
-            .collect()
-    }
-
-    fn litecoin_built(
-        change: &str,
-        coin: &ScriptBuf,
-        coin_sats: u64,
-        input_sats: u64,
-        fees: BTreeMap<String, String>,
-        fee_sats: u64,
-        mock: bool,
-    ) -> anyhow::Result<Vec<Tx>> {
-        let prev = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![],
-            output: vec![TxOut {
-                value: Amount::from_sat(input_sats),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        };
-        let txid = prev.compute_txid().to_byte_array();
-        let mut prev_txs = BTreeMap::new();
-        prev_txs.insert(TxId(txid), Tx::Litecoin(LitecoinTx::new(prev).into()));
-        let spell = NormalizedSpell {
-            tx: NormalizedTransaction {
-                ins: Some(vec![UtxoId(TxId(txid), 0)]),
-                outs: vec![Default::default()],
-                coins: Some(vec![NativeOutput {
-                    amount: coin_sats,
-                    dest: coin.to_bytes(),
-                    content: None,
-                }]),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut fee_addresses = BTreeMap::new();
-        fee_addresses.insert(Chain::Litecoin, fees);
-        make_transactions(
-            Chain::Litecoin,
-            &spell,
-            &change.to_string(),
-            &prev_txs,
-            b"spell-bytes",
-            0.0,
-            Some(CharmsFee {
-                fee_addresses,
-                fee_rate: 0,
-                fee_base: fee_sats,
-            }),
-            0,
-            mock,
-        )
     }
 }

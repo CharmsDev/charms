@@ -1,0 +1,160 @@
+//! A proven spend of one Scrolls output, for the Scrolls guests' tests.
+
+use crate::ScrollsPins;
+use bitcoin::{
+    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, WPubkeyHash, Witness,
+    absolute::LockTime,
+    consensus::serialize,
+    hashes::Hash,
+    key::{Keypair, Secp256k1},
+    opcodes::all::OP_RETURN,
+    script::{PushBytes, PushBytesBuf},
+    transaction::Version,
+};
+use charms_client::{
+    CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
+    bitcoin_tx::{BitcoinTx, SPELL_MARKER},
+    scrolls::{ScrollsSpendInput, scrolls_p2tr_script_pubkey},
+    tx::{Tx, extract_spell_for_display, to_serialized_pv},
+};
+use charms_data::util;
+use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
+use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+
+pub const SPELL_VK: [u8; 32] = [0x16; 32];
+
+/// `(secret_key, public_key)` of a deterministic Falcon-1024 key.
+pub fn falcon_key(seed: u64) -> (Vec<u8>, Vec<u8>) {
+    let (secret_key, public_key) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(seed));
+    (secret_key.to_vec(), public_key)
+}
+
+/// teeVM's key for the Scrolls output being spent.
+pub fn scrolls_key(seed: u8) -> Keypair {
+    Keypair::from_seckey_slice(&Secp256k1::new(), &[seed; 32]).unwrap()
+}
+
+pub fn spending(outpoint: OutPoint) -> TxIn {
+    TxIn {
+        previous_output: outpoint,
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::MAX,
+        witness: Witness::new(),
+    }
+}
+
+/// A transaction spending `input` whose output 0 is the Scrolls output of [`scrolls_key`]`(0x42)`.
+pub fn creating_tx(input: Vec<TxIn>) -> Transaction {
+    let pubkey = scrolls_key(0x42).x_only_public_key().0;
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input,
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: scrolls_p2tr_script_pubkey(&pubkey),
+        }],
+    }
+}
+
+pub fn coinbase(script_sig: &[u8]) -> TxIn {
+    TxIn {
+        script_sig: ScriptBuf::from_bytes(script_sig.to_vec()),
+        ..spending(OutPoint::null())
+    }
+}
+
+/// `tx` with a trailing spell `OP_RETURN` carrying `(spell, proof)`.
+pub fn with_spell(mut tx: Transaction, spell: &NormalizedSpell, proof: &[u8]) -> Transaction {
+    let payload = util::write(&(spell, proof.to_vec())).unwrap();
+    let script_pubkey = ScriptBuf::builder()
+        .push_opcode(OP_RETURN)
+        .push_slice(<&PushBytes>::try_from(SPELL_MARKER).unwrap())
+        .push_slice(PushBytesBuf::try_from(payload).unwrap())
+        .into_script();
+    tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey,
+    });
+    tx
+}
+
+pub fn empty_spell() -> NormalizedSpell {
+    let mut spell = NormalizedSpell::default();
+    spell.tx.outs = vec![NormalizedCharms::new()];
+    spell
+}
+
+/// A spend of a Scrolls output whose Scrolls input is not signed yet.
+pub struct Spend {
+    pub pins: ScrollsPins,
+    pub spending_tx: Transaction,
+    pub prevouts: Vec<TxOut>,
+    pub input: ScrollsSpendInput,
+}
+
+impl Spend {
+    pub fn stdin(&self) -> Vec<u8> {
+        util::write(&self.input).unwrap()
+    }
+}
+
+/// A spend of output 0 of `creating_tx` (input 0) and a user output (input 1), carrying
+/// `spell` proven under [`SPELL_VK`].
+pub fn spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+    let (secret_key, public_key) = falcon_key(16);
+    let user = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0);
+    let unsigned = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            spending(OutPoint::new(creating_tx.compute_txid(), 0)),
+            spending(user),
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(9_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let committed = extract_spell_for_display(&Tx::Bitcoin(BitcoinTx::Simple(with_spell(
+        unsigned.clone(),
+        spell,
+        &[],
+    ))))
+    .unwrap();
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let mut rng = ChaCha20Rng::seed_from_u64(1);
+    let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
+    let spending_tx = with_spell(unsigned, spell, &proof);
+    let prevouts = vec![
+        creating_tx.output[0].clone(),
+        TxOut {
+            value: Amount::from_sat(50_000),
+            script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()),
+        },
+    ];
+    let input = ScrollsSpendInput {
+        spending_tx: serialize(&spending_tx),
+        input_index: 0,
+        creating_tx: serialize(&creating_tx),
+        prevouts: (prevouts.iter())
+            .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
+            .collect(),
+        scrolls_pubkey: scrolls_key(0x42).x_only_public_key().0.serialize(),
+    };
+    Spend {
+        pins: ScrollsPins {
+            spell_vk: SPELL_VK,
+            v16_falcon_pubkey: Some(public_key),
+        },
+        spending_tx,
+        prevouts,
+        input,
+    }
+}
+
+/// A proven spend of a Scrolls output created by an ordinary transaction.
+pub fn spend() -> Spend {
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    spend_with(creating_tx(vec![spending(funding)]), &empty_spell())
+}

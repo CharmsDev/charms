@@ -3,7 +3,7 @@
 ---
 [![crates.io](https://img.shields.io/crates/v/charms)](https://crates.io/crates/charms)
 
-`charms` is a library, CLI tool and web API for programmable tokens and NFTs on top of Bitcoin (and Cardano).
+`charms` is a library and CLI tool for programmable tokens and NFTs on Bitcoin, Litecoin, Cardano, and Ethereum.
 
 _Charms_ are bundles of tokens, NFTs and arbitrary app state, enchanting UTXOs, that can be used to build
 **apps** directly on Bitcoin — no extra chains or layer-2s required.
@@ -13,8 +13,31 @@ supply is stored in the NFT state, and you can only mint the token when updating
 transaction).
 
 Charms are created using _spells_ — special messages added to transactions, manifesting creation and
-**transformation** of charms. Their correctness is enforced by recursive zero-knowledge proofs (SP1 → Groth16), so the
-base chain needs no changes. As of v15, the same charms can also live on Cardano and move across chains via _beaming_.
+**transformation** of charms. The same charms can live on several chains and move between them via _beaming_.
+
+## How version 16 verifies spells
+
+A spell is correct when it carries a Falcon-1024 signature from the Charms spell checker. The spell checker is an
+immutable WASI module that runs inside [teeVM](https://github.com/teevm/teevm), a canister on the Internet Computer.
+It runs the apps' contracts, checks every previous transaction the spell depends on, and prints the spell's public
+values. teeVM signs that output with a key that only this module can use, so the base chain needs no changes. Spells
+from versions 0 through 15 keep their Groth16 proofs, and the spell checker still verifies them.
+
+Five developer-signed teeVM modules carry spells onto each chain:
+
+- **Bitcoin and Litecoin.** The spell sits in an `OP_RETURN` output. Scrolls outputs are Taproot outputs whose key
+  teeVM derives per output. The Scrolls module for each chain signs a spend only for a transaction with a valid spell.
+- **Cardano.** Charms are plain Cardano native tokens, so ordinary transfers need no script. Mints, burns, and Scrolls
+  spends go through one Aiken validator, which requires a signature from the Cardano module.
+- **Ethereum.** The `Charms` contract verifies BIP-340 signatures from the Ethereum verifier module for spells and from
+  the metadata module for v16 token metadata.
+
+Beams between chains need the source transaction to be final. A dedicated finality canister on the Internet Computer
+certifies this for each chain: proof-of-work headers for Bitcoin and Litecoin, Mithril certificates for Cardano, and the
+beacon chain for Ethereum. The spell checker verifies the canister's Ed25519 signature.
+
+The `charms` crate builds as a native Rust library and CLI, as a Wasm module for browsers, Node, and Bun, and as a WASI
+CLI for Wasmtime. Every build calls teeVM directly.
 
 ## Get Started
 
@@ -40,6 +63,9 @@ Now head on to [docs.charms.dev](https://docs.charms.dev) to learn more!
 Concepts and guides: [docs.charms.dev](https://docs.charms.dev)
 
 A recorded Bitcoin-to-Ethereum eBTC beam: [docs/ebtc-ethereum-beam.md](docs/ebtc-ethereum-beam.md).
+
+Version 16 design: [docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md](docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md).
+Version 16 deploy runbook: [scrolls/BITCOIN-V16.md](scrolls/BITCOIN-V16.md).
 
 Charms CLI:
 

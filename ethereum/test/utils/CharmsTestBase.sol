@@ -9,10 +9,9 @@ import {CharmsApply} from "../../src/CharmsApply.sol";
 import {CharmsInitializer} from "../../src/CharmsInitializer.sol";
 import {CharmsProxy} from "../../src/CharmsProxy.sol";
 import {ICharmsLedger, ICharmsTypes} from "../../src/interfaces/ICharms.sol";
-import {ISP1Verifier} from "../../src/interfaces/ISP1Verifier.sol";
 import {CharmsIds} from "../../src/libraries/CharmsIds.sol";
 import {SpellCodec} from "../../src/libraries/SpellCodec.sol";
-import {MockVerifier} from "./Mocks.sol";
+import {Bip340Signer} from "./Bip340Signer.sol";
 
 abstract contract CharmsTestBase is Test, ICharmsTypes {
     uint32 internal constant T = 0x74;
@@ -20,27 +19,31 @@ abstract contract CharmsTestBase is Test, ICharmsTypes {
     uint32 internal constant S = 0x73;
     uint32 internal constant X = 0x78;
     bytes internal constant NULL = hex"f6";
-    bytes internal constant PROOF = hex"c0ffee";
-    bytes32 internal constant PROGRAM_VKEY = keccak256("v16 program vk");
     bytes32 internal constant VAULT_VK = sha256("charms/ethereum/vault/v1");
+    bytes32 internal constant SPELL_VK = keccak256("v16 spell vk");
+    bytes32 internal constant ETH_VERIFIER_DOMAIN = keccak256("charms/ethereum/eth-verifier/v16");
+    uint256 internal constant ETH_VERIFIER_KEY = uint256(keccak256("eth verifier key"));
+    uint256 internal constant METADATA_V16_KEY = uint256(keccak256("metadata v16 key"));
 
     address internal admin = makeAddr("admin");
     address internal metadataSigner = makeAddr("metadataSigner");
-    MockVerifier internal verifier;
+    bytes32 internal ethVerifierPubkey;
+    bytes32 internal metadataSignerV16;
     Charms internal charms;
 
     uint256 internal salts;
 
     function setUp() public virtual {
-        verifier = new MockVerifier();
-        charms = _deploy(16, PROGRAM_VKEY, verifier);
+        ethVerifierPubkey = Bip340Signer.pubkey(ETH_VERIFIER_KEY);
+        metadataSignerV16 = Bip340Signer.pubkey(METADATA_V16_KEY);
+        charms = _deploy(16, ethVerifierPubkey);
     }
 
-    function _deploy(uint32 version, bytes32 vk, ISP1Verifier v) internal returns (Charms) {
-        CharmsApply applier = new CharmsApply(version, vk, v);
+    function _deploy(uint32 version, bytes32 verifierPubkey) internal returns (Charms) {
+        CharmsApply applier = new CharmsApply(version, verifierPubkey);
         (CharmsInitializer initializer, address predicted) = _beginBoot();
         CharmToken token = new CharmToken(ICharmsLedger(predicted));
-        Charms impl = new Charms(applier, address(token), metadataSigner);
+        Charms impl = new Charms(applier, address(token), metadataSigner, metadataSignerV16);
         return _finishBoot(initializer, predicted, address(impl));
     }
 
@@ -64,7 +67,61 @@ abstract contract CharmsTestBase is Test, ICharmsTypes {
     }
 
     function _deployPhase1() internal {
-        charms = _deploy(15, bytes32(0), ISP1Verifier(address(0)));
+        charms = _deploy(15, bytes32(0));
+    }
+
+    /// @dev What `ETH_VERIFIER_VK` returns for `s` on this chain and proxy.
+    function _proof(Spell memory s) internal returns (bytes memory) {
+        return _proof(s, SPELL_VK, _falconProof(), block.chainid, address(charms));
+    }
+
+    function _proof(
+        Spell memory s,
+        bytes32 spellVk,
+        bytes memory falconProof,
+        uint256 chainId,
+        address proxy
+    ) internal returns (bytes memory) {
+        bytes32 digest = _proofDigest(s, spellVk, falconProof, chainId, proxy);
+        (bytes32 r, bytes32 sig) = Bip340Signer.sign(ETH_VERIFIER_KEY, digest);
+        return bytes.concat(spellVk, r, sig, falconProof);
+    }
+
+    /// @dev Computed from the design rather than read from the contract.
+    function _proofDigest(
+        Spell memory s,
+        bytes32 spellVk,
+        bytes memory falconProof,
+        uint256 chainId,
+        address proxy
+    ) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                ETH_VERIFIER_DOMAIN,
+                chainId,
+                proxy,
+                _publicValues(s, spellVk),
+                keccak256(falconProof)
+            )
+        );
+    }
+
+    /// @dev CBOR of `([u8; 32] spellVk, spell)`.
+    function _publicValues(Spell memory s, bytes32 spellVk) internal pure returns (bytes memory) {
+        return bytes.concat(hex"82", _uintArray(spellVk), SpellCodec.encode(s));
+    }
+
+    function _falconProof() internal pure returns (bytes memory) {
+        return bytes.concat(keccak256("falcon proof"), new bytes(1280 - 32));
+    }
+
+    /// @dev `[u8; 32]` in ciborium's serde: `0x98 0x20`, then each byte as a shortest-form uint.
+    function _uintArray(bytes32 b) internal pure returns (bytes memory out) {
+        out = hex"9820";
+        for (uint256 i; i < 32; ++i) {
+            uint8 x = uint8(b[i]);
+            out = x < 24 ? bytes.concat(out, bytes1(x)) : bytes.concat(out, hex"18", bytes1(x));
+        }
     }
 
     function _app(uint32 tag, string memory label) internal pure returns (App memory) {
@@ -175,8 +232,9 @@ abstract contract CharmsTestBase is Test, ICharmsTypes {
         Spell memory s = _spell(apps, 1, 0);
         s.ins[0].utxo = UtxoRef(placeholder, 0);
         s.outs = outs;
+        bytes memory proof = _proof(s);
         vm.prank(owner);
-        txId = charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        txId = charms.transact(s, bytes32(0), proof, new bytes[](0));
     }
 
     function _mintOne(address owner, App[] memory apps, Charm[] memory held)
@@ -194,6 +252,49 @@ abstract contract CharmsTestBase is Test, ICharmsTypes {
 
     function _key(App memory app) internal pure returns (bytes32) {
         return keccak256(abi.encode(app.tag, app.identity, app.vk));
+    }
+
+    function _metadataHash(Metadata memory metadata) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                metadata.name,
+                metadata.symbol,
+                metadata.decimals,
+                metadata.description,
+                metadata.url,
+                metadata.image,
+                metadata.imageHash
+            )
+        );
+    }
+
+    function _metadataV16Digest(
+        App memory app,
+        uint64 version,
+        bytes32 metadataHash,
+        uint256 chainId,
+        address proxy
+    ) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256("charms/ethereum/metadata/v16"),
+                chainId,
+                proxy,
+                _key(app),
+                version,
+                metadataHash
+            )
+        );
+    }
+
+    function _signMetadataV16(uint256 key, App memory app, uint64 version, bytes32 metadataHash)
+        internal
+        returns (bytes memory)
+    {
+        bytes32 digest =
+            _metadataV16Digest(app, version, metadataHash, block.chainid, address(charms));
+        (bytes32 r, bytes32 s) = Bip340Signer.sign(key, digest);
+        return bytes.concat(r, s);
     }
 
     /// @dev `vaults` is slot 8 of the frozen layout, and `locked` is the third word of a `Vault`.

@@ -9,7 +9,7 @@ use charms_data::{TxId, UtxoId, is_null_outpoint, signed_scroll_script_pubkeys_p
 use charms_lib::{
     CURRENT_VERSION, NormalizedSpell, SPELL_VK,
     bitcoin_tx::LitecoinTx,
-    extract_and_verify_spell,
+    compiled_pins,
     tx::{Tx, UnsupportedSpellVersion, committed_normalized_spell},
 };
 use getrandom::register_custom_getrandom;
@@ -255,12 +255,21 @@ pub fn deposit_cycles() -> Result<u128, String> {
     Ok(ic_cdk::api::canister_cycle_balance())
 }
 
+/// `mock` stays in the Candid signature for wire compatibility; `true` is rejected.
 #[ic_cdk::update]
 pub async fn verify_spell(tx: String, mock: bool) -> Result<String, String> {
-    let spell = verify_spell_impl(tx, mock, None, Vec::new())
+    reject_mock(mock)?;
+    let spell = verify_spell_impl(tx, None, Vec::new())
         .await
         .map_err(|e| e.to_string())?;
     spell_to_hex(spell)
+}
+
+fn reject_mock(mock: bool) -> Result<(), String> {
+    match mock {
+        true => Err("Input error: mock mode was removed in v16".to_string()),
+        false => Ok(()),
+    }
 }
 
 #[ic_cdk::update]
@@ -270,7 +279,8 @@ pub async fn verify_spell_delegated(
     spell_version: u32,
     seen: Vec<String>,
 ) -> Result<String, String> {
-    let spell = verify_spell_impl(tx, mock, Some(spell_version), seen)
+    reject_mock(mock)?;
+    let spell = verify_spell_impl(tx, Some(spell_version), seen)
         .await
         .map_err(|e| e.to_string())?;
     spell_to_hex(spell)
@@ -278,29 +288,28 @@ pub async fn verify_spell_delegated(
 
 async fn verify_spell_impl(
     tx: String,
-    mock: bool,
     spell_version: Option<u32>,
     seen: Vec<String>,
 ) -> anyhow::Result<NormalizedSpell> {
     if let Some(v) = spell_version
         && v > CURRENT_VERSION
     {
-        return decode_delegated_spell(tx, mock, v, seen).await;
+        return decode_delegated_spell(tx, v, seen).await;
     }
-    match verify_spell_locally(&tx, mock) {
+    match verify_spell_locally(&tx) {
         Ok(spell) => Ok(spell),
         Err(e) => match e.downcast_ref::<UnsupportedSpellVersion>() {
-            Some(&UnsupportedSpellVersion(v)) => decode_delegated_spell(tx, mock, v, seen).await,
+            Some(&UnsupportedSpellVersion(v)) => decode_delegated_spell(tx, v, seen).await,
             None => Err(e),
         },
     }
 }
 
-fn verify_spell_locally(tx_hex: &str, mock: bool) -> anyhow::Result<NormalizedSpell> {
+fn verify_spell_locally(tx_hex: &str) -> anyhow::Result<NormalizedSpell> {
     let parsed =
         LitecoinTx::from_hex(tx_hex).map_err(|e| anyhow!("Input error: parsing tx: {e}"))?;
     let tx = Tx::from(parsed);
-    committed_normalized_spell(&SPELL_VK, &tx, mock).map_err(|e| {
+    committed_normalized_spell(&SPELL_VK, &tx, &compiled_pins()).map_err(|e| {
         if e.is::<UnsupportedSpellVersion>() {
             e
         } else {
@@ -311,7 +320,6 @@ fn verify_spell_locally(tx_hex: &str, mock: bool) -> anyhow::Result<NormalizedSp
 
 async fn delegate_to_next(
     tx: String,
-    mock: bool,
     spell_version: u32,
     mut seen: Vec<String>,
 ) -> anyhow::Result<String> {
@@ -339,7 +347,7 @@ async fn delegate_to_next(
         .context("System error: parsing NEXT_SCROLLS_LITECOIN_CANISTER_ID")?;
 
     let response = Call::unbounded_wait(principal, "verify_spell_delegated")
-        .with_args(&(tx, mock, spell_version, seen))
+        .with_args(&(tx, false, spell_version, seen))
         .await
         .map_err(|e| anyhow!("System error: inter-canister call failed: {e}"))?;
 
@@ -355,11 +363,10 @@ async fn delegate_to_next(
 
 async fn decode_delegated_spell(
     tx: String,
-    mock: bool,
     spell_version: u32,
     seen: Vec<String>,
 ) -> anyhow::Result<NormalizedSpell> {
-    let spell_hex = delegate_to_next(tx, mock, spell_version, seen).await?;
+    let spell_hex = delegate_to_next(tx, spell_version, seen).await?;
     let spell_bytes = hex::decode(&spell_hex)
         .map_err(|e| anyhow!("System error: decoding spell hex from next canister: {e}"))?;
     let spell: NormalizedSpell = util::read(spell_bytes.as_slice())
@@ -532,10 +539,9 @@ async fn do_sign(
     check_existing_witnesses(&litecoin_tx, &signing)?;
 
     let prev_txs = txid_to_tx(&litecoin_tx, prev_txs)?;
-    let spell = verify_spell_impl(tx_to_sign, true, None, Vec::new())
+    verify_spell_impl(tx_to_sign, None, Vec::new())
         .await
         .map_err(|e| anyhow!("Input error: extracting and verifying spell: {e}"))?;
-    check_prev_txs_mock(&prev_txs, spell.mock)?;
     check_fee(network, &prev_txs, &litecoin_tx)?;
 
     let signed_tx = sign_tx(sign_inputs, &prev_txs, litecoin_tx).await?;
@@ -712,22 +718,6 @@ fn check_network(network: &str) -> anyhow::Result<LitecoinNetwork> {
         bail!("Input error: unsupported network: {network}");
     }
     Ok(parsed)
-}
-
-fn check_prev_txs_mock(
-    prev_txs: &BTreeMap<Txid, Transaction>,
-    spell_mock: bool,
-) -> anyhow::Result<()> {
-    if !spell_mock {
-        return Ok(());
-    }
-    for prev_tx in prev_txs.values() {
-        let prev_tx = Tx::from(LitecoinTx::new(prev_tx.clone()));
-        if extract_and_verify_spell(&prev_tx, false).is_ok() {
-            bail!("Input error: mock=true but prev_tx contains a non-mock spell");
-        }
-    }
-    Ok(())
 }
 
 fn check_fee(
@@ -972,9 +962,9 @@ mod tests {
         CONFIG, HRP_MAIN, HRP_TEST, LITECOINSPACE_MAINNET_BROADCAST_URL,
         LITECOINSPACE_TESTNET_BROADCAST_URL, LitecoinNetwork, MIN_DEPOSIT_CYCLES, NETWORK_MAIN,
         NETWORK_TEST, NEXT_SCROLLS_LITECOIN_CANISTER_ID, VETKD_SECRET_PREFIX_CONTEXT,
-        VETKD_SECRET_PREFIX_DOMAIN_SEP, VETKD_SECRET_PREFIX_INPUT, check_network, config,
-        insufficient_deposit, is_tx_already_in_chain_error, litecoin_fee_script,
-        addresses_impl, litecoinspace_broadcast_url, verify_spell_locally,
+        VETKD_SECRET_PREFIX_DOMAIN_SEP, VETKD_SECRET_PREFIX_INPUT, addresses_impl, check_network,
+        config, insufficient_deposit, is_tx_already_in_chain_error, litecoin_fee_script,
+        litecoinspace_broadcast_url, verify_spell_locally,
     };
     use bitcoin::{
         Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, WPubkeyHash,

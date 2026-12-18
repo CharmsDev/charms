@@ -66,8 +66,9 @@ contract SpentUtxosTest is CharmsTestBase {
         for (uint256 i; i < count; ++i) {
             s.outs[i] = Output(alice, _charms(_token(0, 1)));
         }
+        bytes memory proof = _proof(s);
         vm.prank(bob);
-        bytes32 txId = charms.transact(s, bytes32(0), PROOF, new bytes[](0));
+        bytes32 txId = charms.transact(s, bytes32(0), proof, new bytes[](0));
         for (uint256 i; i < count; ++i) {
             receipts.push(UtxoRef(txId, uint32(i)));
         }

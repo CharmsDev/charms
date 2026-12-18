@@ -4,13 +4,12 @@ mod validate;
 
 pub use charms_client::request;
 
-// Re-export public API to preserve existing `crate::spell::*` imports.
-pub use prove::{MockProver, Prove, Prover};
-pub use prove_spell_tx::{ProveSpellTx, ProveSpellTxImpl, committed_data_hash};
-pub use request::{CharmsFee, FeeAddressForNetwork, ProveRequest};
+pub use prove::{TeeVmSpellProver, TeeVmTransport, deployment_pins};
+pub use prove_spell_tx::{ProveSpellTxImpl, is_teevm_failure};
+pub use request::ProveRequest;
 pub use validate::{
     adjust_coin_contents, ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
-    ensure_versioned_apps_have_signatures,
+    ensure_versioned_apps_have_signatures, host_prev_spells, validate_prove_request,
 };
 
 pub use charms_client::{
@@ -20,7 +19,6 @@ pub use charms_client::{
 };
 
 use anyhow::Context;
-use bitcoin::Amount;
 use charms_data::{App, Data};
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, serde_as};
@@ -51,19 +49,10 @@ pub fn from_strings(prev_txs: &[String]) -> anyhow::Result<Vec<Tx>> {
         .collect()
 }
 
-pub fn get_charms_fee(charms_fee: &Option<CharmsFee>, total_cycles: u64) -> Amount {
-    charms_fee
-        .as_ref()
-        .map(|charms_fee| {
-            Amount::from_sat(total_cycles * charms_fee.fee_rate / 1000000 + charms_fee.fee_base)
-        })
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
-    use charms_client::{cardano_tx::CardanoTx, tx::EnchantedTx};
+    use charms_client::{bitcoin_tx::BitcoinTx, cardano_tx::CardanoTx, tx::EnchantedTx};
 
     #[test]
     fn txs_from_strings() {
@@ -73,7 +62,11 @@ mod test {
         let Tx::Bitcoin(tx) = &txs[0] else {
             unreachable!()
         };
-        assert!(tx.proven_final());
+        assert!(matches!(tx, BitcoinTx::WithBlockProof { .. }));
+        assert!(
+            !tx.proven_final(),
+            "v16 takes Bitcoin finality from a finality canister certificate"
+        );
 
         let raw = Tx::try_from(tx.hex().as_str()).unwrap();
         assert!(matches!(raw, Tx::Bitcoin(_)));
@@ -95,9 +88,12 @@ mod test {
         let Tx::Cardano(tx) = &txs[0] else {
             unreachable!()
         };
-        assert!(tx.proven_final());
+        assert!(
+            !tx.proven_final(),
+            "the zero CARDANO_FINALITY_VKEY proves nothing final"
+        );
 
-        let CardanoTx::WithFinalityProof { tx, .. } = tx else {
+        let CardanoTx::WithFinalityCert { tx, .. } = tx else {
             unreachable!()
         };
         let str = serde_yaml::to_string(&tx.body.outputs[0].amount()).unwrap();

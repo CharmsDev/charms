@@ -1,0 +1,252 @@
+use super::{test_support::*, *};
+use bitcoin::{
+    OutPoint, Txid,
+    consensus::serialize,
+    hashes::Hash,
+    key::{Keypair, Secp256k1},
+    secp256k1::Message,
+};
+use charms_client::scrolls::scrolls_witness;
+
+const CHAINS: [ScrollsChain; 2] = [ScrollsChain::Bitcoin, ScrollsChain::Litecoin];
+
+fn run(spend: &Spend, chain: ScrollsChain) -> anyhow::Result<[u8; 32]> {
+    verify_and_sighash(&spend.stdin(), &spend.pins, chain)
+}
+
+fn assert_rejected(spend: &Spend, expected: &str) {
+    for chain in CHAINS {
+        let err = run(spend, chain).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(expected),
+            "`{err:#}` should mention `{expected}`"
+        );
+    }
+}
+
+fn with_input(spend: &Spend, edit: impl FnOnce(&mut ScrollsSpendInput)) -> Spend {
+    let mut input = spend.input.clone();
+    edit(&mut input);
+    Spend {
+        pins: spend.pins.clone(),
+        spending_tx: spend.spending_tx.clone(),
+        prevouts: spend.prevouts.clone(),
+        input,
+    }
+}
+
+/// The spending transaction with the Scrolls input signed by `key` over `sighash`.
+fn signed(spend: &Spend, sighash: [u8; 32], key: &Keypair) -> Vec<u8> {
+    let secp = Secp256k1::new();
+    let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash), key);
+    let mut tx = spend.spending_tx.clone();
+    let pubkey = scrolls_key(0x42).x_only_public_key().0;
+    tx.input[0].witness = scrolls_witness(sig.as_ref(), &pubkey);
+    serialize(&tx)
+}
+
+fn consensus_verify(tx: &[u8], prevouts: &[bitcoin::TxOut]) -> Result<(), bitcoinconsensus::Error> {
+    let utxos: Vec<bitcoinconsensus::Utxo> = (prevouts.iter())
+        .map(|out| bitcoinconsensus::Utxo {
+            script_pubkey: out.script_pubkey.as_bytes().as_ptr(),
+            script_pubkey_len: out.script_pubkey.len() as u32,
+            value: out.value.to_sat() as i64,
+        })
+        .collect();
+    bitcoinconsensus::verify_with_flags(
+        prevouts[0].script_pubkey.as_bytes(),
+        prevouts[0].value.to_sat(),
+        tx,
+        Some(&utxos),
+        0,
+        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT | bitcoinconsensus::VERIFY_TAPROOT,
+    )
+}
+
+#[test]
+fn a_proven_spend_yields_the_sighash_that_unlocks_the_scrolls_output() {
+    let spend = spend();
+    let pubkey = scrolls_key(0x42).x_only_public_key().0;
+    let expected =
+        scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
+    for chain in CHAINS {
+        assert_eq!(run(&spend, chain).unwrap(), expected);
+    }
+
+    let sighash = run(&spend, ScrollsChain::Bitcoin).unwrap();
+    consensus_verify(
+        &signed(&spend, sighash, &scrolls_key(0x42)),
+        &spend.prevouts,
+    )
+    .unwrap();
+    assert!(
+        consensus_verify(
+            &signed(&spend, sighash, &scrolls_key(0x43)),
+            &spend.prevouts
+        )
+        .is_err()
+    );
+    let mut other_tx = spend.spending_tx.clone();
+    other_tx.output[0].value -= bitcoin::Amount::from_sat(1);
+    let replayed = Spend {
+        spending_tx: other_tx,
+        ..with_input(&spend, |_| {})
+    };
+    let replayed = signed(&replayed, sighash, &scrolls_key(0x42));
+    assert!(consensus_verify(&replayed, &spend.prevouts).is_err());
+}
+
+#[test]
+fn unfinalized_pins_fail_closed() {
+    let spend = spend();
+    let cases = [
+        (ScrollsPins::default(), "SPELL_VK is not pinned"),
+        (
+            ScrollsPins {
+                spell_vk: [0; 32],
+                ..spend.pins.clone()
+            },
+            "SPELL_VK is not pinned",
+        ),
+        (
+            ScrollsPins {
+                v16_falcon_pubkey: None,
+                ..spend.pins.clone()
+            },
+            "V16_FALCON_PUBKEY is not pinned",
+        ),
+    ];
+    for (pins, expected) in cases {
+        let unpinned = Spend {
+            pins,
+            ..with_input(&spend, |_| {})
+        };
+        assert_rejected(&unpinned, expected);
+    }
+}
+
+#[test]
+fn the_spell_must_be_proven_under_the_pinned_keys() {
+    let spend = spend();
+    for pins in [
+        ScrollsPins {
+            spell_vk: [0x17; 32],
+            ..spend.pins.clone()
+        },
+        ScrollsPins {
+            v16_falcon_pubkey: Some(falcon_key(99).1),
+            ..spend.pins.clone()
+        },
+    ] {
+        let other = Spend {
+            pins,
+            ..with_input(&spend, |_| {})
+        };
+        assert_rejected(&other, "the spending spell does not verify");
+    }
+
+    let mut tampered = spend.spending_tx.clone();
+    tampered.output[0].value -= bitcoin::Amount::from_sat(1);
+    let tampered = with_input(&spend, |input| input.spending_tx = serialize(&tampered));
+    assert_rejected(&tampered, "the spending spell does not verify");
+}
+
+#[test]
+fn the_spending_tx_must_carry_one_v16_spell() {
+    let spend = spend();
+    let mut no_spell = spend.spending_tx.clone();
+    no_spell.output.pop();
+    let no_spell = with_input(&spend, |input| input.spending_tx = serialize(&no_spell));
+    assert_rejected(&no_spell, "expected exactly one spell OP_RETURN output");
+
+    let mut two_spells = spend.spending_tx.clone();
+    two_spells.output.push(two_spells.output[1].clone());
+    let two_spells = with_input(&spend, |input| input.spending_tx = serialize(&two_spells));
+    assert_rejected(&two_spells, "expected exactly one spell OP_RETURN output");
+
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    let mut v15 = empty_spell();
+    v15.version = 15;
+    let v15 = spend_with(creating_tx(vec![spending(funding)]), &v15);
+    assert_rejected(&v15, "must be v16, got v15");
+}
+
+#[test]
+fn the_scrolls_input_must_spend_the_attested_output() {
+    let spend = spend();
+    let other_creator = creating_tx(vec![spending(OutPoint::new(
+        Txid::from_byte_array([0xcc; 32]),
+        0,
+    ))]);
+    let cases: [(fn(&mut ScrollsSpendInput), &str); 6] = [
+        (
+            |input| input.input_index = 2,
+            "input_index 2 is out of range",
+        ),
+        (
+            |input| {
+                input.prevouts.pop();
+            },
+            "prevouts must list every input",
+        ),
+        (
+            |input| input.prevouts[0].0 += 1,
+            "is not the output the Scrolls input spends",
+        ),
+        (
+            |input| input.input_index = 1,
+            "creating_tx did not create the Scrolls input",
+        ),
+        (
+            |input| input.scrolls_pubkey = scrolls_key(0x43).x_only_public_key().0.serialize(),
+            "does not pay the Taproot output of scrolls_pubkey",
+        ),
+        (
+            |input| input.scrolls_pubkey = [0xff; 32],
+            "invalid scrolls_pubkey",
+        ),
+    ];
+    for (edit, expected) in cases {
+        assert_rejected(&with_input(&spend, edit), expected);
+    }
+    let foreign = with_input(&spend, |input| {
+        input.creating_tx = serialize(&other_creator)
+    });
+    assert_rejected(&foreign, "creating_tx did not create the Scrolls input");
+}
+
+#[test]
+fn a_coinbase_creator_needs_a_bip34_height() {
+    let at_840000 = creating_tx(vec![coinbase(&[0x03, 0x40, 0xd1, 0x0c])]);
+    let spend = spend_with(at_840000, &empty_spell());
+    for chain in CHAINS {
+        run(&spend, chain).unwrap();
+    }
+
+    let pre_bip34 = creating_tx(vec![coinbase(&[0x4f])]);
+    assert_rejected(
+        &spend_with(pre_bip34, &empty_spell()),
+        "does not start with a height push",
+    );
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    let not_coinbase = creating_tx(vec![coinbase(&[0x03, 0x40, 0xd1, 0x0c]), spending(funding)]);
+    assert_rejected(
+        &spend_with(not_coinbase, &empty_spell()),
+        "null outpoint in a non-coinbase creating_tx",
+    );
+}
+
+#[test]
+fn malformed_input_is_rejected() {
+    let spend = spend();
+    for chain in CHAINS {
+        let err = verify_and_sighash(&[0xff, 0x00], &spend.pins, chain).unwrap_err();
+        assert!(format!("{err:#}").contains("could not decode ScrollsSpendInput"));
+    }
+    let trailing = with_input(&spend, |input| input.spending_tx.push(0));
+    assert_rejected(&trailing, "could not decode spending_tx");
+    let truncated = with_input(&spend, |input| {
+        input.creating_tx.pop();
+    });
+    assert_rejected(&truncated, "could not decode creating_tx");
+}
