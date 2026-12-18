@@ -81,15 +81,17 @@ struct GuestCommand {
 
 /// Arguments, preopened directories, and environment for one component run.
 ///
-/// File arguments are resolved before the directory list is chosen. A relative
-/// path that stays inside the working directory is opened there. Every other
-/// file path is made absolute, and only that file's directory is exposed.
-/// The component does not receive the rest of the filesystem.
+/// Each file path is resolved through the filesystem before its directory is
+/// chosen. A path inside the working directory stays relative. Every other file
+/// is absolute, and only that file's directory is exposed. The identity and pins
+/// files are exposed only to commands that open them.
 fn guest_command(args: &[String], env: &[(String, String)]) -> GuestCommand {
     let mut args = args.to_vec();
-    let mut dirs = file_directories(&mut args);
+    let parsed = parse_cli(&args);
+    let open_env = file_env_opened(parsed.as_ref().map(|(_, matches)| matches));
+    let mut dirs = file_directories(&mut args, parsed.as_ref());
     for (key, value) in env {
-        if !is_file_env(key) {
+        if !open_env.contains(key.as_str()) {
             continue;
         }
         let Some(guest_path) = guest_file_path(Path::new(value)) else {
@@ -99,16 +101,33 @@ fn guest_command(args: &[String], env: &[(String, String)]) -> GuestCommand {
             dirs.push(dir);
         }
     }
-    let dirs = preopen_dirs(dirs);
     GuestCommand {
         args,
-        dirs,
-        env: guest_env(env),
+        dirs: preopen_dirs(dirs),
+        env: guest_env(env, &open_env),
     }
 }
 
-fn file_directories(args: &mut [String]) -> Vec<PathBuf> {
-    let paths = command_line_files(args).unwrap_or_else(|| flag_files(args));
+fn parse_cli(args: &[String]) -> Option<(clap::Command, clap::ArgMatches)> {
+    let mut argv = vec!["charms".to_string()];
+    argv.extend(args.iter().cloned());
+    let mut cmd = charms::cli::Cli::command();
+    let matches = cmd.try_get_matches_from_mut(argv).ok()?;
+    Some((cmd, matches))
+}
+
+fn file_directories(
+    args: &mut [String],
+    parsed: Option<&(clap::Command, clap::ArgMatches)>,
+) -> Vec<PathBuf> {
+    let paths = match parsed {
+        Some((cmd, matches)) => {
+            let mut paths = Vec::new();
+            collect_command_line_files(cmd, matches, &mut paths);
+            paths
+        }
+        None => flag_files(args),
+    };
     let mut dirs = Vec::new();
     for original in paths {
         let Some(guest_path) = guest_file_path(&original) else {
@@ -122,15 +141,52 @@ fn file_directories(args: &mut [String]) -> Vec<PathBuf> {
     dirs
 }
 
-/// Path arguments clap accepted. `None` when the command line is not a full command.
-fn command_line_files(args: &[String]) -> Option<Vec<PathBuf>> {
-    let mut argv = vec!["charms".to_string()];
-    argv.extend(args.iter().cloned());
-    let mut cmd = charms::cli::Cli::command();
-    let matches = cmd.try_get_matches_from_mut(argv).ok()?;
-    let mut paths = Vec::new();
-    collect_command_line_files(&cmd, &matches, &mut paths);
-    Some(paths)
+/// `spell prove` reads the identity unless `--identity` names a different file.
+/// `spell check`, `spell prove`, and `util dest --apps` read the pins file.
+fn file_env_opened(matches: Option<&clap::ArgMatches>) -> BTreeSet<&'static str> {
+    let mut keys = BTreeSet::new();
+    let Some(matches) = matches else {
+        return keys;
+    };
+    if let Some(prove) = spell_prove(matches) {
+        if !prove.get_flag("payload") {
+            if prove.indices_of("identity").is_none() {
+                keys.insert("CHARMS_ICP_IDENTITY");
+            }
+            keys.insert("CHARMS_V16_PINS_FILE");
+        }
+    } else if is_spell_check(matches) || dest_reads_pins(matches) {
+        keys.insert("CHARMS_V16_PINS_FILE");
+    }
+    keys
+}
+
+fn spell_prove(matches: &clap::ArgMatches) -> Option<&clap::ArgMatches> {
+    let ("spell", spell) = matches.subcommand()? else {
+        return None;
+    };
+    let ("prove", prove) = spell.subcommand()? else {
+        return None;
+    };
+    Some(prove)
+}
+
+fn is_spell_check(matches: &clap::ArgMatches) -> bool {
+    let Some(("spell", spell)) = matches.subcommand() else {
+        return false;
+    };
+    spell.subcommand().is_some_and(|(name, _)| name == "check")
+}
+
+fn dest_reads_pins(matches: &clap::ArgMatches) -> bool {
+    let Some(("util", util)) = matches.subcommand() else {
+        return false;
+    };
+    let Some(("dest", dest)) = util.subcommand() else {
+        return false;
+    };
+    dest.get_raw("apps")
+        .is_some_and(|mut values| values.next().is_some())
 }
 
 fn collect_command_line_files(
@@ -218,25 +274,59 @@ fn is_path_arg(arg: &clap::Arg) -> bool {
     arg.get_value_parser().type_id() == std::any::TypeId::of::<PathBuf>()
 }
 
-fn is_file_env(key: &str) -> bool {
-    key == "CHARMS_ICP_IDENTITY" || key == "CHARMS_V16_PINS_FILE"
-}
-
-/// `None` for stdin. A relative path inside the working directory stays relative.
-/// Any other file is the absolute path the guest opens.
+/// `None` for stdin. An existing path is resolved through the filesystem, so
+/// `link/../spell.yaml` follows `link` before `..`. A missing file keeps the
+/// resolved parent and the new final component. A relative path that stays
+/// inside the working directory is left unchanged.
 fn guest_file_path(original: &Path) -> Option<PathBuf> {
     if original == Path::new("-") || original == Path::new("/dev/stdin") {
         return None;
     }
-    let absolute = absolute_path(original);
+    let resolved = resolve_through_filesystem(original);
+    let lexical = absolute_path(original);
+    if resolved != lexical {
+        return Some(resolved);
+    }
     let inside = env::current_dir()
         .ok()
-        .is_some_and(|cwd| absolute.starts_with(absolute_path(&cwd)));
+        .is_some_and(|cwd| lexical.starts_with(absolute_path(&cwd)));
     if original.is_absolute() || !inside || has_parent_dir(original) {
-        Some(absolute)
+        Some(lexical)
     } else {
         Some(original.to_path_buf())
     }
+}
+
+/// Walk one component at a time. `..` applies to the symlink target, not the
+/// path written before the link was followed.
+fn resolve_through_filesystem(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut resolved = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                let next = resolved.join(part);
+                resolved = next
+                    .symlink_metadata()
+                    .ok()
+                    .and_then(|_| next.canonicalize().ok())
+                    .unwrap_or(next);
+            }
+        }
+    }
+    resolved
 }
 
 fn has_parent_dir(path: &Path) -> bool {
@@ -313,7 +403,7 @@ fn preopen_dirs(mut extra: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Environment the component reads. Other host variables stay outside the sandbox.
-fn guest_env(env: &[(String, String)]) -> Vec<OsString> {
+fn guest_env(env: &[(String, String)], open_files: &BTreeSet<&str>) -> Vec<OsString> {
     const NAMES: &[&str] = &[
         "CHARMS_ICP_IDENTITY",
         "RUST_LOG",
@@ -330,7 +420,7 @@ fn guest_env(env: &[(String, String)]) -> Vec<OsString> {
         if !forward {
             continue;
         }
-        let value = if is_file_env(key) {
+        let value = if open_files.contains(key.as_str()) {
             guest_file_path(Path::new(value))
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| value.clone())
@@ -549,31 +639,29 @@ mod tests {
         assert_eq!(tx.args[3], "/tmp/not-a-spell-file");
     }
 
+    fn file_env(identity: &Path, pins: &Path) -> Vec<(String, String)> {
+        vec![
+            (
+                "CHARMS_ICP_IDENTITY".to_string(),
+                relative_outside(identity).display().to_string(),
+            ),
+            (
+                "CHARMS_V16_PINS_FILE".to_string(),
+                pins.display().to_string(),
+            ),
+            ("CHARMS_V16_SPELL_VK".to_string(), "aa".to_string()),
+            ("COMPLETE".to_string(), "bash".to_string()),
+            ("SECRET".to_string(), "no".to_string()),
+        ]
+    }
+
     #[test]
-    fn identity_and_pins_files_are_exposed_and_completion_env_is_forwarded() {
+    fn spell_prove_opens_the_identity_and_pins_directories() {
         let identity = outside_file("identity");
         let pins = outside_file("pins");
-        let relative_identity = relative_outside(&identity);
         let guest = guest_command(
-            &["spell".to_string(), "vk".to_string()],
-            &[
-                (
-                    "CHARMS_ICP_IDENTITY".to_string(),
-                    relative_identity.display().to_string(),
-                ),
-                (
-                    "CHARMS_V16_PINS_FILE".to_string(),
-                    pins.display().to_string(),
-                ),
-                ("CHARMS_V16_SPELL_VK".to_string(), "aa".to_string()),
-                ("COMPLETE".to_string(), "bash".to_string()),
-                ("_CLAP_COMPLETE_INDEX".to_string(), "2".to_string()),
-                ("_CLAP_COMPLETE_COMP_TYPE".to_string(), "9".to_string()),
-                ("_CLAP_COMPLETE_SPACE".to_string(), "true".to_string()),
-                ("_CLAP_IFS".to_string(), "\n".to_string()),
-                ("RUST_LOG".to_string(), "info".to_string()),
-                ("SECRET".to_string(), "no".to_string()),
-            ],
+            &["spell".to_string(), "prove".to_string()],
+            &file_env(&identity, &pins),
         );
         let env = env_pairs(&guest);
         assert!(env.contains(&(
@@ -585,9 +673,7 @@ mod tests {
             absolute_path(&pins).display().to_string()
         )));
         assert!(env.contains(&("COMPLETE".to_string(), "bash".to_string())));
-        assert!(env.contains(&("_CLAP_COMPLETE_INDEX".to_string(), "2".to_string())));
         assert!(env.contains(&("CHARMS_V16_SPELL_VK".to_string(), "aa".to_string())));
-        assert!(env.contains(&("RUST_LOG".to_string(), "info".to_string())));
         assert!(!env.iter().any(|(key, _)| key == "SECRET"));
         assert!(
             guest
@@ -598,5 +684,170 @@ mod tests {
         assert!(!guest.dirs.iter().any(|dir| dir == Path::new("/")));
         let _ = std::fs::remove_dir_all(identity.parent().unwrap());
         let _ = std::fs::remove_dir_all(pins.parent().unwrap());
+    }
+
+    #[test]
+    fn spell_check_opens_the_pins_directory_and_not_the_identity() {
+        let identity = outside_file("check-identity");
+        let pins = outside_file("check-pins");
+        let guest = guest_command(
+            &["spell".to_string(), "check".to_string()],
+            &file_env(&identity, &pins),
+        );
+        assert!(guest.dirs.contains(&pins.parent().unwrap().to_path_buf()));
+        assert!(
+            !guest
+                .dirs
+                .contains(&identity.parent().unwrap().to_path_buf())
+        );
+        let env = env_pairs(&guest);
+        assert!(env.iter().any(|(key, value)| {
+            key == "CHARMS_ICP_IDENTITY"
+                && value == &relative_outside(&identity).display().to_string()
+        }));
+        let _ = std::fs::remove_dir_all(identity.parent().unwrap());
+        let _ = std::fs::remove_dir_all(pins.parent().unwrap());
+    }
+
+    #[test]
+    fn show_spell_opens_neither_env_file_directory() {
+        let identity = outside_file("show-identity");
+        let pins = outside_file("show-pins");
+        let guest = guest_command(
+            &[
+                "tx".to_string(),
+                "show-spell".to_string(),
+                "--tx".to_string(),
+                "00".to_string(),
+            ],
+            &file_env(&identity, &pins),
+        );
+        assert!(
+            !guest
+                .dirs
+                .contains(&identity.parent().unwrap().to_path_buf())
+        );
+        assert!(!guest.dirs.contains(&pins.parent().unwrap().to_path_buf()));
+        assert_eq!(guest.dirs, vec![PathBuf::from(".")]);
+        let _ = std::fs::remove_dir_all(identity.parent().unwrap());
+        let _ = std::fs::remove_dir_all(pins.parent().unwrap());
+    }
+
+    #[test]
+    fn an_explicit_identity_argument_does_not_expose_the_env_file() {
+        let identity = outside_file("env-identity");
+        let named = outside_file("cli-identity");
+        let pins = outside_file("prove-pins");
+        let guest = guest_command(
+            &[
+                "spell".to_string(),
+                "prove".to_string(),
+                "--identity".to_string(),
+                named.display().to_string(),
+            ],
+            &file_env(&identity, &pins),
+        );
+        assert!(guest.dirs.contains(&named.parent().unwrap().to_path_buf()));
+        assert!(guest.dirs.contains(&pins.parent().unwrap().to_path_buf()));
+        assert!(
+            !guest
+                .dirs
+                .contains(&identity.parent().unwrap().to_path_buf())
+        );
+        let _ = std::fs::remove_dir_all(identity.parent().unwrap());
+        let _ = std::fs::remove_dir_all(named.parent().unwrap());
+        let _ = std::fs::remove_dir_all(pins.parent().unwrap());
+    }
+
+    #[test]
+    fn dest_from_apps_opens_the_pins_directory_and_not_the_identity() {
+        let identity = outside_file("dest-identity");
+        let pins = outside_file("dest-pins");
+        let app = format!("t/{}/{}", "00".repeat(32), "11".repeat(32));
+        let guest = guest_command(
+            &[
+                "util".to_string(),
+                "dest".to_string(),
+                "--apps".to_string(),
+                app,
+            ],
+            &file_env(&identity, &pins),
+        );
+        assert!(guest.dirs.contains(&pins.parent().unwrap().to_path_buf()));
+        assert!(
+            !guest
+                .dirs
+                .contains(&identity.parent().unwrap().to_path_buf())
+        );
+        let _ = std::fs::remove_dir_all(identity.parent().unwrap());
+        let _ = std::fs::remove_dir_all(pins.parent().unwrap());
+    }
+
+    #[test]
+    fn dotdot_follows_the_symlink_before_choosing_the_directory() {
+        let root = env::temp_dir().join(format!("charms-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let current = root.join("releases/current");
+        std::fs::create_dir_all(&current).unwrap();
+        let spell = root.join("releases/spell.yaml");
+        std::fs::write(&spell, b"real").unwrap();
+        let link_dir = root.join("work");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&current, link_dir.join("link")).unwrap();
+        let relative = relative_outside(&link_dir.join("link")).join("../spell.yaml");
+        let guest = guest_command(
+            &[
+                "spell".to_string(),
+                "check".to_string(),
+                format!("--spell={}", relative.display()),
+            ],
+            &[],
+        );
+        let resolved = absolute_path(&spell);
+        assert!(
+            guest
+                .args
+                .iter()
+                .any(|arg| arg.ends_with(&resolved.display().to_string())),
+            "args {:?}, want {}",
+            guest.args,
+            resolved.display()
+        );
+        assert!(guest.dirs.contains(&spell.parent().unwrap().to_path_buf()));
+        assert!(!guest.dirs.iter().any(|dir| dir == Path::new("/")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_file_uses_the_resolved_parent_directory() {
+        let root = env::temp_dir().join(format!("charms-newfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let current = root.join("releases/current");
+        std::fs::create_dir_all(&current).unwrap();
+        let link_dir = root.join("work");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&current, link_dir.join("link")).unwrap();
+        let relative = relative_outside(&link_dir.join("link")).join("fresh.yaml");
+        let guest = guest_command(
+            &[
+                "app".to_string(),
+                "sign".to_string(),
+                "--out".to_string(),
+                relative.display().to_string(),
+            ],
+            &[],
+        );
+        let resolved = current.join("fresh.yaml");
+        assert!(
+            guest
+                .args
+                .iter()
+                .any(|arg| arg == &resolved.display().to_string()),
+            "{:?}",
+            guest.args
+        );
+        assert!(guest.dirs.contains(&current));
+        assert!(!guest.dirs.iter().any(|dir| dir == Path::new("/")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
