@@ -91,8 +91,40 @@ fn wasm_path() -> Result<String> {
         .and_then(|package| package.get("name"))
         .and_then(|name| name.as_str())
         .ok_or_else(|| anyhow!("Cargo.toml should set a package name"))?;
-    let prefix = workspace_target_prefix()?;
-    Ok(format!("{prefix}target/wasm32-wasip1/release/{name}.wasm"))
+    #[cfg(target_os = "wasi")]
+    {
+        let root = find_workspace_root(&host_start_dir()?)?;
+        return Ok(root
+            .join("target/wasm32-wasip1/release")
+            .join(format!("{name}.wasm"))
+            .display()
+            .to_string());
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let prefix = workspace_target_prefix()?;
+        Ok(format!("{prefix}target/wasm32-wasip1/release/{name}.wasm"))
+    }
+}
+
+/// Directory the host preopens so `app sign` and `app verify` can read the
+/// workspace `Cargo.toml` files and the shared `target` directory.
+pub fn workspace_preopen_dir(start: &Path) -> Option<PathBuf> {
+    let start = crate::utils::resolve_user_path(start);
+    let root = find_workspace_root(&start).ok()?;
+    if root.as_os_str().is_empty() || root == Path::new("/") {
+        None
+    } else {
+        Some(root)
+    }
+}
+
+#[cfg(target_os = "wasi")]
+fn host_start_dir() -> Result<PathBuf> {
+    match std::env::var("CHARMS_HOST_CWD") {
+        Ok(cwd) if !cwd.is_empty() => Ok(PathBuf::from(cwd)),
+        _ => std::env::current_dir().context("failed to get current directory"),
+    }
 }
 
 /// Relative path prefix from the current crate directory to the workspace root,
@@ -198,7 +230,7 @@ fn resolve_app_vk(path: Option<PathBuf>, pubkey: Option<PathBuf>) -> Result<B32>
         }
         None => match path {
             Some(path) => {
-                let binary = fs::read(path)?;
+                let binary = fs::read(crate::utils::open_path(&path))?;
                 Ok(B32(Sha256::digest(&binary).into()))
             }
             None => app_vk_from_key_or_wasm(&default_app_key_path()),
@@ -230,7 +262,7 @@ pub fn binaries_by_vk(
     let binaries: BTreeMap<B32, Vec<u8>> = app_bins
         .iter()
         .map(|path| {
-            let binary = std::fs::read(path)?;
+            let binary = std::fs::read(crate::utils::open_path(path))?;
             let vk = app_runner.vk(&binary);
             Ok((vk, binary))
         })
@@ -343,13 +375,14 @@ pub fn sign(key: PathBuf, bin: Option<PathBuf>, out: Option<PathBuf>) -> Result<
     let (vk, app_sig) = sign_wasm_at(&key, &wasm_path)?;
     match out {
         Some(p) => {
+            let dest = crate::utils::open_path(&p);
             if p.extension()
                 .is_some_and(|ext| ext == "yaml" || ext == "yml")
             {
-                write_signed_wasm(&p, vk, app_sig)?;
+                write_signed_wasm(&dest, vk, app_sig)?;
             } else {
                 let s = serde_json::to_string_pretty(&app_sig)?;
-                fs::write(&p, s.as_bytes())
+                fs::write(&dest, s.as_bytes())
                     .with_context(|| format!("failed to write {}", p.display()))?;
             }
         }
@@ -371,7 +404,7 @@ pub fn verify(bin: Option<PathBuf>, sig: Option<PathBuf>) -> Result<()> {
 }
 
 fn verify_wasm_at(wasm_path: &Path, sig_path: &Path) -> Result<()> {
-    let binary = fs::read(wasm_path)
+    let binary = fs::read(crate::utils::open_path(wasm_path))
         .with_context(|| format!("failed to read wasm binary: {}", wasm_path.display()))?;
     let binary_hash: [u8; 32] = Sha256::digest(&binary).into();
     let msg = Message::from_digest(binary_hash);
@@ -413,7 +446,7 @@ fn sign_wasm_at(key_path: &Path, wasm_path: &Path) -> Result<(B32, AppSignature)
     let (keypair, vk) = load_keypair(&secp, key_path)?;
     let (xonly_pk, _parity) = keypair.x_only_public_key();
 
-    let binary = fs::read(wasm_path)
+    let binary = fs::read(crate::utils::open_path(wasm_path))
         .with_context(|| format!("failed to read wasm binary: {}", wasm_path.display()))?;
     let binary_hash: [u8; 32] = Sha256::digest(&binary).into();
     let msg = Message::from_digest(binary_hash);
@@ -444,7 +477,7 @@ fn write_app_signatures(path: &Path, entries: &[(B32, AppSignature)]) -> Result<
 }
 
 fn read_app_keypair(path: &Path) -> Result<AppKeypair> {
-    let s = fs::read_to_string(path)
+    let s = fs::read_to_string(crate::utils::open_path(path))
         .with_context(|| format!("failed to read keypair file: {}", path.display()))?;
     serde_json::from_str(&s)
         .with_context(|| format!("failed to parse keypair JSON: {}", path.display()))
@@ -491,7 +524,7 @@ fn load_keypair<C: secp256k1::Signing>(secp: &Secp256k1<C>, path: &Path) -> Resu
 /// Raw binary input is rejected to avoid ambiguity (a 32-byte file could plausibly be a
 /// raw key, a hex string of a 16-byte key, or truncated text).
 fn read_public_key(path: &Path) -> Result<[u8; 32]> {
-    let s = fs::read_to_string(path)
+    let s = fs::read_to_string(crate::utils::open_path(path))
         .with_context(|| format!("failed to read public key file: {}", path.display()))?;
     let s = s.trim();
     let pk_hex = if s.starts_with('{') {
@@ -507,7 +540,7 @@ fn read_public_key(path: &Path) -> Result<[u8; 32]> {
 }
 
 fn read_signature_entries(path: &Path) -> Result<BTreeMap<B32, AppSignature>> {
-    let bytes = fs::read(path)
+    let bytes = fs::read(crate::utils::open_path(path))
         .with_context(|| format!("failed to read signature file: {}", path.display()))?;
     if path.extension().is_some_and(|ext| ext == "json") {
         let app_sig: AppSignature = serde_json::from_slice(&bytes)

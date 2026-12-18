@@ -61,7 +61,8 @@ fn read_spell(path: &std::path::Path) -> Result<Vec<u8>> {
             .context("reading the spell from stdin")?;
         return Ok(bytes);
     }
-    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+    std::fs::read(crate::utils::open_path(path))
+        .with_context(|| format!("reading {}", path.display()))
 }
 
 impl SpellCli {
@@ -309,7 +310,7 @@ impl TeeVmParams {
     /// A prover calling teeVM over `wasi:http` as `--identity`.
     pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<WasiTeeVmClient<WasiHttp>>> {
         let path = self.identity_path()?;
-        let pem = std::fs::read_to_string(path)
+        let pem = std::fs::read_to_string(crate::utils::open_path(path))
             .with_context(|| format!("reading ICP identity {}", path.display()))?;
         let identity =
             PemIdentity::from_pem(&pem).map_err(|e| anyhow!("{}: {e}", path.display()))?;
