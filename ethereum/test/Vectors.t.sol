@@ -70,6 +70,28 @@ contract VectorsTest is Test {
         }
     }
 
+    /// @notice v15 and v16 commit the same CBOR pair: `programVKey` as an array of 32 uints, then
+    /// the spell CBOR byte for byte.
+    function test_publicValuesFrameTheSpellCborTheSameForV15AndV16() public view {
+        SpellVector[] memory vectors = _spells();
+        uint256[2] memory perVersion;
+        for (uint256 i; i < vectors.length; ++i) {
+            SpellVector memory v = vectors[i];
+            assertTrue(v.spell.version == 15 || v.spell.version == 16, v.name);
+            ++perVersion[v.spell.version - 15];
+            bytes memory key = hex"9820";
+            for (uint256 b; b < 32; ++b) {
+                uint8 x = uint8(v.programVKey[b]);
+                key = x < 24 ? abi.encodePacked(key, x) : abi.encodePacked(key, uint8(0x18), x);
+            }
+            assertEq(v.publicValues, abi.encodePacked(hex"82", key, v.spellCbor), v.name);
+            assertTrue(CborWellFormed.isSingleItem(v.spellCbor), v.name);
+            assertTrue(CborWellFormed.isSingleItem(v.publicValues), v.name);
+        }
+        assertGt(perVersion[0], 0);
+        assertGt(perVersion[1], 0);
+    }
+
     function test_everyRustBlobIsOneWellFormedItem() public view {
         SpellVector[] memory vectors = _spells();
         uint256 blobs;
