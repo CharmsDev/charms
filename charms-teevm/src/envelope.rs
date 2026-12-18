@@ -2,8 +2,8 @@
 //! HKDF-SHA256, and ChaCha20-Poly1305. The wire format is `encapsulated key || ciphertext`.
 
 use hpke::{
-    aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::MlKem1024P384, rand_core::CryptoRng,
-    Deserializable as _, OpModeS, Serializable as _,
+    Deserializable as _, OpModeS, Serializable as _, aead::ChaCha20Poly1305, kdf::HkdfSha256,
+    kem::MlKem1024P384, rand_core::CryptoRng,
 };
 
 use crate::TeeVmError;
@@ -49,7 +49,7 @@ fn info(vk: &[u8; 32], nonce: &[u8; 32], caller: &[u8]) -> Result<Vec<u8>, TeeVm
 #[cfg(test)]
 mod tests {
     use hpke::{Kem as _, OpModeR};
-    use rand_chacha_010::{rand_core::SeedableRng, ChaCha20Rng};
+    use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
     use sha2::{Digest, Sha256};
 
     use super::*;

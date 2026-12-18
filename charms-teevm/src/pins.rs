@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use serde_with::{hex::Hex, serde_as};
 
 use crate::{
-    crypto::FALCON_1024_PUBKEY_LEN, types::PRODUCTION_TEEVM_CANISTER_ID_BYTES, TeeVmError,
+    TeeVmError, crypto::FALCON_1024_PUBKEY_LEN, types::PRODUCTION_TEEVM_CANISTER_ID_BYTES,
 };
 
 /// Path of a JSON file holding [`V16DeploymentPins`].

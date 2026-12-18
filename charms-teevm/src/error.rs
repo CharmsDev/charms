@@ -1,6 +1,6 @@
+use crate::SignatureScheme;
 #[cfg(feature = "candid")]
 use crate::types::CanisterError;
-use crate::SignatureScheme;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TeeVmError {

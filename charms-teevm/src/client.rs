@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use candid::{decode_one, encode_args, encode_one, CandidType, Principal};
+use candid::{CandidType, Principal, decode_one, encode_args, encode_one};
 use hpke::rand_core::CryptoRng;
 use ic_agent::Agent;
 use serde::de::DeserializeOwned;
 use serde_bytes::ByteBuf;
 
 use crate::{
+    SignatureScheme, TeeVmError,
     crypto::SignedDeploy,
     envelope::seal_private_input,
     types::{
@@ -18,7 +19,6 @@ use crate::{
         PublicKeyAttestation, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
         RunResult,
     },
-    SignatureScheme, TeeVmError,
 };
 
 pub fn ensure_authenticated_principal(principal: Principal) -> Result<(), TeeVmError> {
@@ -192,8 +192,8 @@ fn bytes(value: &[u8; 32]) -> ByteBuf {
 #[cfg(test)]
 mod tests {
     use ic_agent::{
-        identity::{AnonymousIdentity, BasicIdentity},
         Identity,
+        identity::{AnonymousIdentity, BasicIdentity},
     };
 
     use super::*;

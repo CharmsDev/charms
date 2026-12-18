@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_with::{hex::Hex, serde_as, Bytes, IfIsHumanReadable};
+use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};
 
-use crate::{crypto::verify_public_keys_attestation, SignatureScheme};
+use crate::{SignatureScheme, crypto::verify_public_keys_attestation};
 
 pub const PRODUCTION_TEEVM_CANISTER_ID: &str = "tacke-5iaaa-aaaay-aae4q-cai";
 pub const PRODUCTION_TEEVM_SUBNET: &str =
@@ -58,7 +58,7 @@ mod wire {
     use serde_bytes::ByteBuf;
 
     use super::PublicKeyAttestation;
-    use crate::{crypto::SignedDeploy, SignatureScheme};
+    use crate::{SignatureScheme, crypto::SignedDeploy};
 
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct Signed {
@@ -212,8 +212,8 @@ mod wire {
         use std::{collections::HashSet, path::Path};
 
         use candid::{
-            types::{internal::TypeContainer, subtype::equal, FuncMode, Type, TypeEnv},
             Principal,
+            types::{FuncMode, Type, TypeEnv, internal::TypeContainer, subtype::equal},
         };
         use candid_parser::utils::CandidSource;
 
@@ -342,7 +342,7 @@ mod wire {
 
 #[cfg(test)]
 mod tests {
-    use rand_chacha_03::{rand_core::SeedableRng, ChaCha20Rng};
+    use rand_chacha_03::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
     use crate::crypto::{

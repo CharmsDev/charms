@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use fn_dsa::{
-    sign_key_size, signature_size, vrfy_key_size, CryptoRng, DomainContext, KeyPairGenerator as _,
+    CryptoRng, DOMAIN_NONE, DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _,
     KeyPairGenerator1024, RngCore, SigningKey as _, SigningKey1024, VerifyingKey as _,
-    VerifyingKey1024, DOMAIN_NONE, FN_DSA_LOGN_1024, HASH_ID_RAW,
+    VerifyingKey1024, sign_key_size, signature_size, vrfy_key_size,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -301,7 +301,7 @@ fn verify_with_domain(
 
 #[cfg(test)]
 mod tests {
-    use rand_chacha_03::{rand_core::SeedableRng, ChaCha20Rng};
+    use rand_chacha_03::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
     use crate::SignatureScheme::{Ecdsa_Secp256k1, Ed25519, Fn_Dsa_1024_V0_4_0, Schnorr_Secp256k1};
