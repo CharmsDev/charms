@@ -43,9 +43,20 @@ thread_local! {
         RefCell::new(VerifiedChain::new(MITHRIL_GENESIS_VK, MITHRIL_NETWORK));
 }
 
+const MAX_CERTIFICATES_PER_CALL: usize = 16;
+const MAX_CERT_JSON_BYTES: usize = 262_144;
+const MAX_TX_BYTES: usize = 65_536;
+const MAX_TRANSACTIONS_PROOF_BYTES: usize = 262_144;
+#[cfg(not(test))]
+const VERIFY_CYCLES_PER_CERT: u128 = 5_000_000_000;
+#[cfg(not(test))]
+const VERIFY_CYCLES_BASE: u128 = 5_000_000_000;
+
 /// Verifies and caches Mithril certificate JSON, for chains too large for one `certify_final`.
 #[ic_cdk::update]
 fn add_certificates(certificates: Vec<String>) -> Result<(), String> {
+    check_certificates_bounds(&certificates).map_err(input_error)?;
+    charge_verify_cycles(certificates.len())?;
     CHAIN
         .with_borrow_mut(|chain| add(chain, &certificates))
         .map_err(input_error)
@@ -58,10 +69,39 @@ fn is_verified(certificate_hash: String) -> bool {
 
 #[ic_cdk::update]
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
+    check_proof_bounds(&proof).map_err(input_error)?;
+    charge_certify_cycles(proof.certificates.len())?;
     let tx_body_hash = CHAIN
         .with_borrow_mut(|chain| verify_final(chain, &proof))
         .map_err(input_error)?;
     certify(tx_body_hash).await
+}
+
+fn check_certificates_bounds(certificates: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        certificates.len() <= MAX_CERTIFICATES_PER_CALL,
+        "too many certificates: {} > {MAX_CERTIFICATES_PER_CALL}",
+        certificates.len()
+    );
+    for certificate in certificates {
+        anyhow::ensure!(
+            certificate.len() <= MAX_CERT_JSON_BYTES,
+            "certificate JSON exceeds {MAX_CERT_JSON_BYTES} bytes"
+        );
+    }
+    Ok(())
+}
+
+fn check_proof_bounds(proof: &FinalityProof) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        proof.tx.len() <= MAX_TX_BYTES,
+        "tx exceeds {MAX_TX_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        proof.transactions_proof.len() <= MAX_TRANSACTIONS_PROOF_BYTES,
+        "transactions_proof exceeds {MAX_TRANSACTIONS_PROOF_BYTES} bytes"
+    );
+    check_certificates_bounds(&proof.certificates)
 }
 
 #[ic_cdk::update]
@@ -128,6 +168,42 @@ async fn public_key() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(test))]
+fn accept_cycles(required: u128, label: &str) -> Result<(), String> {
+    let available = ic_cdk::api::msg_cycles_available();
+    if available < required {
+        return Err(format!(
+            "Input error: {label} requires {required} cycles, attached {available}"
+        ));
+    }
+    if ic_cdk::api::msg_cycles_accept(required) < required {
+        return Err(format!("Input error: could not accept cycles for {label}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn charge_verify_cycles(cert_count: usize) -> Result<(), String> {
+    let required = VERIFY_CYCLES_BASE
+        .saturating_add(VERIFY_CYCLES_PER_CERT.saturating_mul(cert_count as u128));
+    accept_cycles(required, "verification")
+}
+
+#[cfg(not(test))]
+fn charge_certify_cycles(cert_count: usize) -> Result<(), String> {
+    let probe = SignWithSchnorrArgs {
+        message: vec![0u8; 32],
+        derivation_path: derivation_path(),
+        key_id: key_id(),
+        aux: None,
+    };
+    let sign_cost =
+        cost_sign_with_schnorr(&probe).map_err(|e| format!("System error: signing cost: {e}"))?;
+    let verify_cost = VERIFY_CYCLES_BASE
+        .saturating_add(VERIFY_CYCLES_PER_CERT.saturating_mul(cert_count as u128));
+    accept_cycles(sign_cost.saturating_add(verify_cost), "certification")
+}
+
+#[cfg(not(test))]
 async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
     let args = SignWithSchnorrArgs {
         message: message.to_vec(),
@@ -135,21 +211,20 @@ async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
         key_id: key_id(),
         aux: None,
     };
-    let cycles =
-        cost_sign_with_schnorr(&args).map_err(|e| format!("System error: signing cost: {e}"))?;
-    let available = ic_cdk::api::msg_cycles_available();
-    if available < cycles {
-        return Err(format!(
-            "Input error: signing requires {cycles} cycles, attached {available}"
-        ));
-    }
-    if ic_cdk::api::msg_cycles_accept(cycles) < cycles {
-        return Err("Input error: could not accept cycles for signing".into());
-    }
     let result = sign_with_schnorr(&args)
         .await
         .map_err(|e| format!("System error: signing: {e}"))?;
     Ok(result.signature)
+}
+
+#[cfg(test)]
+fn charge_verify_cycles(_cert_count: usize) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn charge_certify_cycles(_cert_count: usize) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -282,6 +357,13 @@ mod tests {
             err.starts_with("Input error: invalid certificate JSON"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn too_many_certificates_are_rejected_before_parsing() {
+        let batch = vec!["{}".to_string(); MAX_CERTIFICATES_PER_CALL + 1];
+        let err = add_certificates(batch).unwrap_err();
+        assert!(err.contains("too many certificates"), "{err}");
     }
 
     #[test]

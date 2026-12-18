@@ -15,6 +15,13 @@ use ic_cdk_management_canister::{
 };
 use verify::{litecoin_finality_work, verify_litecoin_finality};
 
+const MAX_HEADERS: usize = 256;
+const MAX_TX_BYTES: usize = 1_000_000;
+const MAX_PROOF_BYTES: usize = 512_000;
+const HEADER_BYTES: usize = 80;
+#[cfg(not(test))]
+const VERIFY_CYCLES_FEE: u128 = 5_000_000_000;
+
 /// Consensus-encoded Litecoin data proving `tx` final: `coinbase_proof` places `coinbase_tx`
 /// first in the block `tx_proof` places `tx` in, and `headers` extend that block.
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -35,6 +42,8 @@ struct FinalityCert {
 
 #[ic_cdk::update]
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
+    check_bounds(&proof).map_err(|e| format!("Input error: {e}"))?;
+    charge_certify_cycles()?;
     let (message, block_height) = finality_message(&proof, litecoin_finality_work())
         .map_err(|e| format!("Input error: {e}"))?;
     let signature = sign(&message).await?;
@@ -42,6 +51,35 @@ async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
         block_height,
         signature,
     })
+}
+
+fn check_bounds(proof: &FinalityProof) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        proof.headers.len() <= MAX_HEADERS,
+        "too many headers: {} > {MAX_HEADERS}",
+        proof.headers.len()
+    );
+    anyhow::ensure!(
+        proof.tx.len() <= MAX_TX_BYTES,
+        "tx exceeds {MAX_TX_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        proof.coinbase_tx.len() <= MAX_TX_BYTES,
+        "coinbase_tx exceeds {MAX_TX_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        proof.coinbase_proof.len() <= MAX_PROOF_BYTES,
+        "coinbase_proof exceeds {MAX_PROOF_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        proof.tx_proof.len() <= MAX_PROOF_BYTES,
+        "tx_proof exceeds {MAX_PROOF_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        proof.headers.iter().all(|h| h.len() == HEADER_BYTES),
+        "each header must be {HEADER_BYTES} bytes"
+    );
+    Ok(())
 }
 
 #[ic_cdk::update]
@@ -98,6 +136,29 @@ async fn public_key() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(test))]
+fn charge_certify_cycles() -> Result<(), String> {
+    let probe = SignWithSchnorrArgs {
+        message: vec![0u8; 32],
+        derivation_path: derivation_path(),
+        key_id: key_id(),
+        aux: None,
+    };
+    let sign_cost =
+        cost_sign_with_schnorr(&probe).map_err(|e| format!("System error: signing cost: {e}"))?;
+    let required = sign_cost.saturating_add(VERIFY_CYCLES_FEE);
+    let available = ic_cdk::api::msg_cycles_available();
+    if available < required {
+        return Err(format!(
+            "Input error: certification requires {required} cycles, attached {available}"
+        ));
+    }
+    if ic_cdk::api::msg_cycles_accept(required) < required {
+        return Err("Input error: could not accept cycles for certification".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
 async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
     let args = SignWithSchnorrArgs {
         message: message.to_vec(),
@@ -105,21 +166,15 @@ async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
         key_id: key_id(),
         aux: None,
     };
-    let cycles =
-        cost_sign_with_schnorr(&args).map_err(|e| format!("System error: signing cost: {e}"))?;
-    let available = ic_cdk::api::msg_cycles_available();
-    if available < cycles {
-        return Err(format!(
-            "Input error: signing requires {cycles} cycles, attached {available}"
-        ));
-    }
-    if ic_cdk::api::msg_cycles_accept(cycles) < cycles {
-        return Err("Input error: could not accept cycles for signing".into());
-    }
     let result = sign_with_schnorr(&args)
         .await
         .map_err(|e| format!("System error: signing: {e}"))?;
     Ok(result.signature)
+}
+
+#[cfg(test)]
+fn charge_certify_cycles() -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -217,6 +272,14 @@ mod tests {
         proof.headers.pop();
         let err = block_on(certify_final(proof)).unwrap_err();
         assert_eq!(err, "Input error: insufficient work");
+    }
+
+    #[test]
+    fn too_many_headers_are_rejected_before_deserializing() {
+        let mut proof = mainnet_proof();
+        proof.headers = vec![vec![0; HEADER_BYTES]; MAX_HEADERS + 1];
+        let err = block_on(certify_final(proof)).unwrap_err();
+        assert!(err.contains("too many headers"), "{err}");
     }
 
     #[test]
