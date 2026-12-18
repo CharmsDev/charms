@@ -3,7 +3,7 @@
 use super::{
     prove::{TeeVmSpellProver, TeeVmTransport, clear_inputs_and_coins},
     request::ProveRequest,
-    validate::validate_prove_request,
+    validate::{ensure_hosted_tx_builds, validate_prove_request, validate_request_structure},
 };
 use crate::tx::{
     bitcoin_tx,
@@ -35,24 +35,38 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
     pub async fn prove_spell_tx(&self, mut prove_request: ProveRequest) -> anyhow::Result<Vec<Tx>> {
         let prover = &self.prover;
         let spell_vk = prover.spell_vk()?;
+        validate_request_structure(&mut prove_request, &prover.verification_pins())?;
         let attestation = prover
             .v16_pubkey_attestation(&prove_request.prev_txs)
             .await?;
         let pins = attested_pins(&prover.verification_pins(), &spell_vk, attestation.as_ref())?;
+        validate_prove_request(&mut prove_request, &spell_vk, &pins, 0)?;
+
         let scrolls_inputs = match prove_request.chain {
             chain @ (Chain::Bitcoin | Chain::Litecoin) => {
-                scrolls_bitcoin::detect_scrolls_inputs(
+                let prev_txs_by_id = by_txid(&prove_request.prev_txs);
+                let detected = scrolls_bitcoin::detect_scrolls_inputs(
                     &prover.transport,
                     &prover.pins,
                     chain,
                     &hosted_inputs(&prove_request.spell),
-                    &by_txid(&prove_request.prev_txs),
+                    &prev_txs_by_id,
                 )
-                .await?
+                .await?;
+                if !detected.is_empty() && !is_coinbase_hosted_spell(&prove_request.spell) {
+                    ensure_hosted_tx_builds(
+                        chain,
+                        &prove_request.spell,
+                        &prove_request.change_address,
+                        &prev_txs_by_id,
+                        prove_request.fee_rate,
+                        detected.len(),
+                    )?;
+                }
+                detected
             }
             Chain::Cardano | Chain::Ethereum => Default::default(),
         };
-        validate_prove_request(&mut prove_request, &spell_vk, &pins, scrolls_inputs.len())?;
 
         let ProveRequest {
             spell: mut norm_spell,
@@ -815,5 +829,86 @@ app_public_inputs: {}
             scroll_chain: None,
         };
         assert!(is_correct_with_pins(&input, &pins).unwrap());
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_oversized_taproot_inputs_make_zero_teevm_calls() {
+        let prove_spell_tx = prove_spell_tx();
+        let first_in = UtxoId(TxId([0x71; 32]), 0);
+        let nonce = scrolls_signing_nonce(&first_in, 0);
+        let key = FakeTeeVm::schnorr_keypair(&[0x52; 32], &nonce)
+            .x_only_public_key()
+            .0;
+        let creator = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(first_in.0.0),
+                    vout: first_in.1,
+                },
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: scrolls_p2tr_script_pubkey(&key),
+            }],
+        };
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(creator));
+        let repeated = UtxoId(prev.tx_id(), 0);
+        let change_spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20]));
+        let change_addr = bitcoin::Address::from_script(&change_spk, Network::Bitcoin)
+            .unwrap()
+            .to_string();
+
+        let mut dup_spell = NormalizedSpell::default();
+        dup_spell.tx.ins = Some(vec![repeated.clone(); 10]);
+        dup_spell.tx.outs = vec![Default::default()];
+        dup_spell.tx.coins = Some(vec![NativeOutput {
+            amount: 1_000,
+            dest: change_spk.to_bytes(),
+            content: None,
+        }]);
+        let mut dup_req = request(dup_spell, vec![prev.clone()], Chain::Bitcoin);
+        dup_req.change_address = change_addr.clone();
+        let err = prove_spell_tx.prove_spell_tx(dup_req).await.unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(
+            prove_spell_tx
+                .prover
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "duplicate inputs must be rejected before calling teeVM"
+        );
+
+        let mut big_spell = NormalizedSpell::default();
+        big_spell.tx.ins = Some(
+            (0..=scrolls_bitcoin::MAX_SCROLLS_LOOKUPS as u32)
+                .map(|i| UtxoId(prev.tx_id(), i))
+                .collect(),
+        );
+        big_spell.tx.outs = vec![Default::default()];
+        big_spell.tx.coins = Some(vec![NativeOutput {
+            amount: 1_000,
+            dest: change_spk.to_bytes(),
+            content: None,
+        }]);
+        let mut big_req = request(big_spell, vec![prev], Chain::Bitcoin);
+        big_req.change_address = change_addr;
+        let err = prove_spell_tx.prove_spell_tx(big_req).await.unwrap_err();
+        assert!(err.to_string().contains("exceeding maximum"), "{err}");
+        assert!(
+            prove_spell_tx
+                .prover
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "oversized inputs must be rejected before calling teeVM"
+        );
     }
 }

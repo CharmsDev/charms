@@ -254,7 +254,7 @@ pub fn host_prev_spells(
     let mut prev_spells = charms_client::prev_spells(prev_txs, spell_vk, norm_spell, pins)?;
     let mut plain_cardano = charms_client::plain_cardano_prev_txids(prev_txs, spell_vk, pins);
     if !cfg!(feature = "pre-v16-groth16") {
-        read_pre_v16_spells_unverified(prev_txs, &mut prev_spells, &mut plain_cardano);
+        read_pre_v16_spells_unverified(prev_txs, &mut prev_spells, &mut plain_cardano)?;
     }
     Ok((prev_spells, plain_cardano))
 }
@@ -263,27 +263,43 @@ fn read_pre_v16_spells_unverified(
     prev_txs: &[Tx],
     prev_spells: &mut BTreeMap<TxId, (NormalizedSpell, usize)>,
     plain_cardano: &mut BTreeSet<TxId>,
-) {
+) -> anyhow::Result<()> {
     for tx in prev_txs {
-        if let Ok(spell) = extract_spell_for_display(tx)
+        if let Ok(mut spell) = extract_spell_for_display(tx)
             && spell.version < CURRENT_VERSION
         {
+            spell.tx.coins = Some(tx.all_coin_outs(&spell)?);
             plain_cardano.remove(&tx.tx_id());
             prev_spells.insert(tx.tx_id(), (spell, tx.tx_outs_len()));
         }
     }
+    Ok(())
 }
 
-/// Checks a [`ProveRequest`] before anything reaches teeVM. `pins` carry the attested
-/// `V16_FALCON_PUBKEY`, so v16 previous spells verify. `scrolls_inputs` counts the inputs
-/// spending Scrolls outputs, whose witnesses the fee covers.
-pub fn validate_prove_request(
+/// Cheap structural checks that need no teeVM calls. Run before any paid `public_keys` lookup so
+/// malformed, oversized, or duplicate-input requests cannot spend server credits.
+pub fn validate_request_structure(
     prove_request: &mut ProveRequest,
-    spell_vk: &[u8; 32],
     pins: &VerificationPins,
-    scrolls_inputs: usize,
 ) -> anyhow::Result<()> {
     let chain = prove_request.chain;
+    let ins_len = prove_request.spell.tx.ins.as_ref().map_or(0, Vec::len);
+    ensure!(
+        ins_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
+        "spell has {ins_len} inputs, exceeding maximum {}",
+        crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
+    );
+    let scrolls_len = prove_request
+        .spell
+        .tx
+        .scrolls
+        .as_ref()
+        .map_or(0, BTreeSet::len);
+    ensure!(
+        scrolls_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
+        "spell has {scrolls_len} Scrolls outputs, exceeding maximum {}",
+        crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
+    );
     prove_request.prev_txs = charms_client::bind_prev_txs(
         &prove_request.spell,
         &prove_request.tx_ins_beamed_source_utxos,
@@ -303,14 +319,36 @@ pub fn validate_prove_request(
         charms_client::ethereum_tx::ensure_ethereum_output_coins(&prove_request.spell)?;
     }
 
+    let prev_txs_by_id = by_txid(&prove_request.prev_txs);
+    let norm_spell = &mut prove_request.spell;
+    adjust_coin_contents(norm_spell, chain)?;
+    ensure_all_prev_txs_are_present(
+        norm_spell,
+        &prove_request.tx_ins_beamed_source_utxos,
+        &prev_txs_by_id,
+    )?;
+    ensure_unique_spell_inputs(norm_spell)?;
+    ensure_no_orphan_versioned_apps(norm_spell)?;
+    Ok(())
+}
+
+/// Checks a [`ProveRequest`] before anything reaches teeVM. `pins` carry the attested
+/// `V16_FALCON_PUBKEY`, so v16 previous spells verify. `scrolls_inputs` counts the inputs
+/// spending Scrolls outputs, whose witnesses the fee covers.
+pub fn validate_prove_request(
+    prove_request: &mut ProveRequest,
+    spell_vk: &[u8; 32],
+    pins: &VerificationPins,
+    scrolls_inputs: usize,
+) -> anyhow::Result<()> {
+    validate_request_structure(prove_request, pins)?;
+    let chain = prove_request.chain;
+
     let prev_txs = &prove_request.prev_txs;
     let prev_txs_by_id = by_txid(prev_txs);
     let norm_spell = &mut prove_request.spell;
-    adjust_coin_contents(norm_spell, chain)?;
     let coinbase_hosted = is_coinbase_hosted_spell(norm_spell);
     let tx_ins_beamed_source_utxos = &prove_request.tx_ins_beamed_source_utxos;
-    ensure_all_prev_txs_are_present(norm_spell, tx_ins_beamed_source_utxos, &prev_txs_by_id)?;
-    ensure_unique_spell_inputs(norm_spell)?;
 
     let (prev_spells, plain_cardano) = host_prev_spells(prev_txs, spell_vk, norm_spell, pins)?;
     let tx = charms_client::to_tx(
@@ -366,7 +404,7 @@ pub fn validate_prove_request(
 /// Builds the Bitcoin or Litecoin transaction with a placeholder proof, so a spell paying
 /// addresses of another network, or whose inputs cannot pay its outputs and fee, never reaches
 /// teeVM.
-fn ensure_hosted_tx_builds(
+pub(super) fn ensure_hosted_tx_builds(
     chain: Chain,
     norm_spell: &NormalizedSpell,
     change_address: &str,
@@ -772,13 +810,12 @@ app_public_inputs: {}
         assert!(prev_spells[&id].0.tx.outs.iter().all(|c| c.is_empty()));
 
         let mut plain_cardano = BTreeSet::new();
-        read_pre_v16_spells_unverified(&prev_txs, &mut prev_spells, &mut plain_cardano);
+        read_pre_v16_spells_unverified(&prev_txs, &mut prev_spells, &mut plain_cardano).unwrap();
+        let mut expected_spell = extract_spell_for_display(&unverifiable).unwrap();
+        expected_spell.tx.coins = Some(unverifiable.all_coin_outs(&expected_spell).unwrap());
         assert_eq!(
             prev_spells[&id],
-            (
-                extract_spell_for_display(&unverifiable).unwrap(),
-                unverifiable.tx_outs_len()
-            )
+            (expected_spell, unverifiable.tx_outs_len())
         );
         assert_eq!(
             prev_spells[&id].0.tx.outs[0],
@@ -903,5 +940,43 @@ app_public_inputs: {}
             "{err}"
         );
         declared(true, true).unwrap();
+    }
+
+    #[test]
+    fn unverified_pre_v16_preflight_keeps_trailing_change_outputs() {
+        let v12_tx: Tx =
+            serde_json::from_str(include_str!("../../charms-lib/test/bitcoin-tx.json")).unwrap();
+        let mut prev_spells = BTreeMap::new();
+        let mut plain_cardano = BTreeSet::new();
+        read_pre_v16_spells_unverified(
+            std::slice::from_ref(&v12_tx),
+            &mut prev_spells,
+            &mut plain_cardano,
+        )
+        .unwrap();
+
+        let (prev_spell, num_outs) = &prev_spells[&v12_tx.tx_id()];
+        assert!(*num_outs > prev_spell.tx.outs.len());
+        let prev_coins = prev_spell.tx.coins.as_ref().unwrap();
+        assert_eq!(prev_coins.len(), *num_outs);
+
+        let change_vout = (*num_outs - 1) as u32;
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(v12_tx.tx_id(), change_vout)]);
+        spell.tx.outs = vec![Default::default()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 1_000,
+            dest: vec![0x51],
+            content: None,
+        }]);
+        let tx = charms_client::to_tx(
+            &spell,
+            &prev_spells,
+            &BTreeMap::new(),
+            std::slice::from_ref(&v12_tx),
+        );
+        let coin_ins = tx.coin_ins.unwrap();
+        assert_eq!(coin_ins.len(), 1);
+        assert_eq!(coin_ins[0], prev_coins[change_vout as usize]);
     }
 }

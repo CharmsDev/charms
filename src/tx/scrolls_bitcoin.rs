@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const SCHNORR: SignatureScheme = SignatureScheme::Schnorr_Secp256k1;
 
+/// Maximum Scrolls `public_keys` lookups a single prove request may trigger.
+pub const MAX_SCROLLS_LOOKUPS: usize = 64;
+
 pub fn scrolls_vk(pins: &V16DeploymentPins, chain: Chain) -> anyhow::Result<[u8; 32]> {
     match chain {
         Chain::Bitcoin => pinned(pins.scrolls_bitcoin_vk, "SCROLLS_BITCOIN_VK"),
@@ -49,6 +52,11 @@ pub async fn fill_scroll_outputs<T: TeeVmTransport>(
     let Some(scrolls) = spell.tx.scrolls.clone().filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    ensure!(
+        scrolls.len() <= MAX_SCROLLS_LOOKUPS,
+        "spell has {} Scrolls outputs, exceeding maximum {MAX_SCROLLS_LOOKUPS}",
+        scrolls.len()
+    );
     let vk = scrolls_vk(pins, chain)?;
     let first_input = (spell.tx.ins.as_ref().and_then(|ins| ins.first()).cloned())
         .context("a spell with Scrolls outputs must have a first input")?;
@@ -89,7 +97,13 @@ pub async fn detect_scrolls_inputs<T: TeeVmTransport>(
     tx: &Transaction,
     prev_txs_by_id: &BTreeMap<TxId, Tx>,
 ) -> anyhow::Result<ScrollsInputs> {
+    ensure!(
+        tx.input.len() <= MAX_SCROLLS_LOOKUPS,
+        "transaction has {} inputs, exceeding maximum {MAX_SCROLLS_LOOKUPS} for Scrolls detection",
+        tx.input.len()
+    );
     let mut detected = BTreeMap::new();
+    let mut keys_by_nonce: BTreeMap<[u8; 32], XOnlyPublicKey> = BTreeMap::new();
     for (index, tx_in) in tx.input.iter().enumerate() {
         let out_point = tx_in.previous_output;
         let Some(Ok(creating_tx)) =
@@ -107,14 +121,21 @@ pub async fn detect_scrolls_inputs<T: TeeVmTransport>(
         else {
             continue;
         };
-        let attestation = transport
-            .public_keys(
-                &scrolls_vk(pins, chain)?,
-                &signing_nonce,
-                BTreeSet::from([SCHNORR]),
-            )
-            .await?;
-        let pubkey = attested_key(&attestation)?;
+        let pubkey = match keys_by_nonce.get(&signing_nonce) {
+            Some(&cached) => cached,
+            None => {
+                let attestation = transport
+                    .public_keys(
+                        &scrolls_vk(pins, chain)?,
+                        &signing_nonce,
+                        BTreeSet::from([SCHNORR]),
+                    )
+                    .await?;
+                let key = attested_key(&attestation)?;
+                keys_by_nonce.insert(signing_nonce, key);
+                key
+            }
+        };
         if prevout.script_pubkey == scrolls_p2tr_script_pubkey(&pubkey) {
             detected.insert(index, (pubkey, signing_nonce));
         }
@@ -364,6 +385,58 @@ mod tests {
         .unwrap();
 
         assert!(detected.is_empty());
+        assert!(teevm.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn detect_scrolls_inputs_deduplicates_nonces_and_caps_input_count() {
+        let pins = pins();
+        let teevm = FakeTeeVm::new(pins.teevm_canister_id());
+        let first_in = UtxoId(TxId([0x41; 32]), 0);
+        let nonce = scrolls_signing_nonce(&first_in, 0);
+        let key = FakeTeeVm::schnorr_keypair(&[0x52; 32], &nonce)
+            .x_only_public_key()
+            .0;
+        let creator = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&[first_in]),
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: scrolls_p2tr_script_pubkey(&key),
+            }],
+        };
+        let creator = Tx::Bitcoin(BitcoinTx::Simple(creator));
+        let repeated = UtxoId(creator.tx_id(), 0);
+        let prev_txs = by_txid(&[creator]);
+
+        let duplicated = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&[repeated.clone(), repeated.clone(), repeated]),
+            output: vec![],
+        };
+        let detected = detect_scrolls_inputs(&teevm, &pins, Chain::Bitcoin, &duplicated, &prev_txs)
+            .await
+            .unwrap();
+        assert_eq!(detected.len(), 3);
+        assert_eq!(
+            teevm.calls.lock().unwrap().len(),
+            1,
+            "identical signing nonces must share one public_keys call"
+        );
+
+        teevm.calls.lock().unwrap().clear();
+        let oversized = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&vec![UtxoId(TxId([0x99; 32]), 0); MAX_SCROLLS_LOOKUPS + 1]),
+            output: vec![],
+        };
+        let err = detect_scrolls_inputs(&teevm, &pins, Chain::Bitcoin, &oversized, &prev_txs)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeding maximum"), "{err}");
         assert!(teevm.calls.lock().unwrap().is_empty());
     }
 
