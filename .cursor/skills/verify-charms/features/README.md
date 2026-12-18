@@ -4,7 +4,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- Build with `control-charms launch`, which sets `CARGO_TARGET_DIR` to the repository `target` directory, builds the `wasm32-wasip3` example, and writes `target/debug/charms` as the Wasmtime wrapper.
+- Build with `control-charms launch`, which sets `CARGO_TARGET_DIR` to the repository `target` directory, builds the `wasm32-wasip3` example and the host `charms` program, and records `target/debug/charms`.
 - Set `CHARMS_VERIFY_RUN_ID` to a unique id and keep it for launch, doctor, every drive, and cleanup.
 - Set `CHARMS_VERIFY_REPO` to the repository root.
 - The disposable work directory is `/tmp/charms-verify-work/$CHARMS_VERIFY_RUN_ID`. The harness uses it as the process working directory.

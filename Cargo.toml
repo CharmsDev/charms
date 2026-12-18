@@ -9,6 +9,11 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[[bin]]
+name = "charms"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [[example]]
 name = "charms"
 path = "src/component.rs"

@@ -222,15 +222,13 @@ cmd_launch() {
   CC_wasm32_wasip3=clang-23 CARGO_TARGET_DIR="$target_dir" cargo build --profile=test \
     --target wasm32-wasip3 --example charms --no-default-features --features component \
     --manifest-path "$REPO/Cargo.toml"
+  CARGO_TARGET_DIR="$target_dir" cargo build --profile=test --bin charms \
+    --manifest-path "$REPO/Cargo.toml"
   component="$target_dir/wasm32-wasip3/debug/examples/charms.wasm"
   [[ -f "$component" && ! -L "$component" ]] || die "build finished but $component is missing"
-  mkdir -p "$target_dir/debug"
   bin="$target_dir/debug/charms"
-  write_nofollow "$bin" 0755 <<EOF
-#!/bin/sh
-exec $(printf '%q' "$wasmtime_bin") run -S cli,http,p3,inherit-env=y --dir=/ $(printf '%q' "$component") "\$@"
-EOF
   [[ -x "$bin" && ! -L "$bin" ]] || die "build finished but $bin is not an executable file"
+  [[ -n "$wasmtime_bin" ]] || die "wasmtime 51 is required to run the charms component"
   write_nofollow "$STATE/instance" 0600 <<EOF
 run_id=$RUN_ID
 repo=$REPO

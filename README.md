@@ -40,17 +40,18 @@ The `charms` CLI is one WASI 0.3.0 component (`wasm32-wasip3`). Wasmtime 51 runs
 
 ## Get Started
 
-Build the CLI (Rust 1.100.1, clang 23, Wasmtime 51; see `CLAUDE.md`):
+Build the CLI (Rust 1.100.1, clang 23, Wasmtime 51; see `CLAUDE.md`). The host `charms` program runs `app new`, `app build`, `wallet`, and the key generators. Every other command runs in the component.
 
 ```sh
 cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
-wasmtime run -S cli,http,p3 target/wasm32-wasip3/debug/examples/charms.wasm --help
+cargo build --locked
+./target/debug/charms --help
 ```
 
 Create your first app (your own token on Bitcoin):
 
 ```sh
-charms app new my-token
+./target/debug/charms app new my-token
 cd ./my-token
 ls -l
 ```

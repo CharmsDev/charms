@@ -572,6 +572,10 @@ mod wasi_http {
     /// `wasi:http/client@0.3.0`.
     pub struct WasiHttp;
 
+    pub async fn post_cbor(url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
+        WasiHttp.post_cbor(url, body).await
+    }
+
     impl HttpPost for WasiHttp {
         async fn post_cbor(&self, url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
             let request = http::Request::builder()
@@ -599,7 +603,7 @@ mod wasi_http {
 }
 
 #[cfg(all(target_os = "wasi", feature = "component"))]
-pub use wasi_http::WasiHttp;
+pub use wasi_http::{WasiHttp, post_cbor};
 
 #[cfg(test)]
 mod tests {

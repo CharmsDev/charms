@@ -53,6 +53,17 @@ pub struct PendingProof {
     pub teevm: TeeVmParams,
 }
 
+/// `--spell` defaults to `/dev/stdin`. The component's stdin is a WASI stream, not that path.
+fn read_spell(path: &std::path::Path) -> Result<Vec<u8>> {
+    if path == std::path::Path::new("-") || path == std::path::Path::new("/dev/stdin") {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+            .context("reading the spell from stdin")?;
+        return Ok(bytes);
+    }
+    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+}
+
 impl SpellCli {
     pub(crate) fn print_vk(&self) -> Result<()> {
         let json = json!({
@@ -74,7 +85,7 @@ impl SpellCli {
             None
         };
         if params.chain == Chain::Ethereum {
-            let spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(&params.spell)?)?;
+            let spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&params.spell)?)?;
             if spell.tx.ins.as_ref().is_none_or(|ins| ins.is_empty()) {
                 println!("{}", ethereum_placeholder_json(&params)?);
                 return Ok(None);
@@ -164,7 +175,7 @@ impl SpellCli {
             .map(|utxo| UtxoId::from_str(&utxo))
             .transpose()?;
 
-        let norm_spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(spell)?)?;
+        let norm_spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&spell)?)?;
 
         let app_private_inputs = private_inputs
             .map(|p| read_private_inputs(&p))
@@ -328,7 +339,7 @@ impl SpellCli {
     ) -> Result<()> {
         let spell_vk = deployment.spell_vk.unwrap_or_default();
         let pins = VerificationPins::from_deployment_pins(deployment);
-        let mut norm_spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(spell)?)?;
+        let mut norm_spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&spell)?)?;
 
         let app_private_inputs = private_inputs
             .map(|p| read_private_inputs(&p))
@@ -578,7 +589,7 @@ pub(crate) fn ethereum_placeholder_json(params: &SpellProveParams) -> Result<Str
             .as_deref()
             .context("--charms is required for --chain ethereum")?,
     )?;
-    let spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(&params.spell)?)?;
+    let spell: NormalizedSpell = serde_yaml::from_slice(&read_spell(&params.spell)?)?;
     let plan = charms_client::ethereum_tx::plan_placeholder(
         &spell,
         &charms_client::ethereum_tx::PlaceholderRequest {

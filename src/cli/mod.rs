@@ -634,6 +634,14 @@ pub enum UtilCommands {
     /// (Cardano only).
     /// Prints the hex-encoded destination bytes to stdout.
     Dest(#[command(flatten)] DestParams),
+
+    /// POST one CBOR body through the component HTTP client.
+    #[command(hide = true)]
+    HttpProbe {
+        /// Absolute `http://` or `https://` URL.
+        #[arg(long)]
+        url: String,
+    },
 }
 
 fn parse() -> Cli {
@@ -648,8 +656,23 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Spell {
             command: SpellCommands::Prove(params),
         } => spell_cli().prove(params).await,
+        Commands::Util {
+            command: UtilCommands::HttpProbe { url },
+        } => probe_http(&url).await,
         command => run_offline(command),
     }
+}
+
+#[cfg(all(feature = "component", target_os = "wasi"))]
+async fn probe_http(url: &str) -> anyhow::Result<()> {
+    let (status, body) = crate::teevm_wasi::post_cbor(url, b"probe".to_vec()).await?;
+    println!("{status} {}", String::from_utf8_lossy(&body));
+    Ok(())
+}
+
+#[cfg(all(feature = "component", not(target_os = "wasi")))]
+async fn probe_http(_url: &str) -> anyhow::Result<()> {
+    bail!("the HTTP probe runs in the wasip3 component")
 }
 
 #[cfg(not(feature = "component"))]
@@ -730,6 +753,9 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
         Commands::Completions { shell } => generate_completions(shell),
         Commands::Util { command } => match command {
             UtilCommands::Dest(params) => util::dest(params),
+            UtilCommands::HttpProbe { .. } => {
+                bail!("the HTTP probe runs in the wasip3 component")
+            }
         },
     }
 }

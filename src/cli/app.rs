@@ -4,11 +4,12 @@ use charms_data::{AppSignature, B32};
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_os = "wasi"))]
+use std::process::{Command, Stdio};
 use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 const APP_KEY_FILE: &str = ".charms/app-key.json";
@@ -24,40 +25,59 @@ fn signatures_path_for_wasm(wasm_path: impl AsRef<Path>) -> PathBuf {
 }
 
 pub fn new(name: &str) -> Result<()> {
-    if !Command::new("which")
-        .args(&["cargo-generate"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?
-        .success()
+    #[cfg(target_os = "wasi")]
     {
-        Command::new("cargo")
-            .args(&["install", "cargo-generate"])
-            .stdout(Stdio::null())
-            .status()?;
+        let _ = name;
+        anyhow::bail!(
+            "`app new` starts cargo on the host. Run the host `charms` program, not the component"
+        );
     }
-    let status = Command::new("cargo")
-        .args(&[
-            "generate",
-            "--git=https://github.com/CharmsDev/charms-app",
-            "--name",
-            name,
-        ])
-        .status()?;
-    ensure!(status.success());
-    Ok(())
+    #[cfg(not(target_os = "wasi"))]
+    {
+        if !Command::new("which")
+            .args(&["cargo-generate"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            Command::new("cargo")
+                .args(&["install", "cargo-generate"])
+                .stdout(Stdio::null())
+                .status()?;
+        }
+        let status = Command::new("cargo")
+            .args(&[
+                "generate",
+                "--git=https://github.com/CharmsDev/charms-app",
+                "--name",
+                name,
+            ])
+            .status()?;
+        ensure!(status.success());
+        Ok(())
+    }
 }
 
 fn do_build() -> Result<String> {
-    let mut child = Command::new("cargo")
-        .args(&["build", "--locked", "--release", "--target=wasm32-wasip1"])
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().expect("Failed to open stdout");
-    io::copy(&mut io::BufReader::new(stdout), &mut io::stderr())?;
-    let status = child.wait()?;
-    ensure!(status.success());
-    Ok(wasm_path()?)
+    #[cfg(target_os = "wasi")]
+    {
+        anyhow::bail!(
+            "`app build` starts cargo on the host. Run the host `charms` program, not the component"
+        );
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        let mut child = Command::new("cargo")
+            .args(&["build", "--locked", "--release", "--target=wasm32-wasip1"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("Failed to open stdout");
+        io::copy(&mut io::BufReader::new(stdout), &mut io::stderr())?;
+        let status = child.wait()?;
+        ensure!(status.success());
+        Ok(wasm_path()?)
+    }
 }
 
 fn wasm_path() -> Result<String> {
@@ -268,16 +288,24 @@ pub fn keygen(out: Option<PathBuf>) -> Result<()> {
 }
 
 pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::io::Write as _;
+    #[cfg(not(unix))]
+    {
+        let _ = (path, contents);
+        anyhow::bail!(
+            "a private key is written by the host `charms` program, which keeps the file mode 0600"
+        );
+    }
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
 
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
 
-    let mut file = opts.open(path).map_err(|e| {
+        let mut file = opts.open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
             anyhow!(
                 "refusing to overwrite existing keypair at {}; delete it first or pass --out <path>",
@@ -287,9 +315,10 @@ pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
             e.into()
         }
     })?;
-    file.write_all(contents)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+        file.write_all(contents)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(())
+    }
 }
 
 fn resolve_wasm_path(bin: Option<PathBuf>) -> Result<PathBuf> {

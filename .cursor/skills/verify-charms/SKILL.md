@@ -21,13 +21,14 @@ export CHARMS_VERIFY_REPO="<repository-root>"
 
 `CHARMS_VERIFY_RUN_ID` must match `[A-Za-z0-9._-]+`.
 
-Launch needs `wasmtime` 51 and `clang-23` on `PATH`. It builds the component with `CARGO_TARGET_DIR` set to `<repository-root>/target`:
+Launch needs `wasmtime` 51 and `clang-23` on `PATH`. It builds the component and the host program with `CARGO_TARGET_DIR` set to `<repository-root>/target`:
 
 ```bash
 cargo build --profile=test --target wasm32-wasip3 --example charms --no-default-features --features component
+cargo build --profile=test --bin charms
 ```
 
-That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). Cargo writes this built-in profile to `target/wasm32-wasip3/debug`, not `target/test`. The harness sets `CARGO_TARGET_DIR` on that command, so an ambient `CARGO_TARGET_DIR` cannot send the component somewhere else. Launch writes `<repository-root>/target/debug/charms`, a small executable that runs that component under `wasmtime run -S cli,http,p3`, and records that path. It ignores `CHARMS_BIN`. Launch is finished when the build exits 0 and that file is executable. There is no server to wait for.
+That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). The component is `target/wasm32-wasip3/debug/examples/charms.wasm`. The host program is `target/debug/charms`. It runs `app new`, `app build`, `wallet`, and the key generators itself. Every other command runs the component under Wasmtime. Launch records that host program and ignores `CHARMS_BIN`. Launch is finished when both builds exit 0 and that file is executable. There is no server to wait for.
 
 Launch also creates:
 

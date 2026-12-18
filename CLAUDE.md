@@ -17,10 +17,12 @@ cargo test --locked -p charms-client --features pre-v16-groth16,spv
 # Check charms-lib for browsers, Node, and Bun (extractAndVerifySpell)
 cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
 
-# Build the charms CLI, one wasm32-wasip3 component, and run it under Wasmtime 51.
-# .cargo/config.toml points secp256k1-sys at clang-23. WASI stays at 0.3.0.
+# Build the charms CLI. The host program runs app new, app build, wallet, and keygen.
+# Every other command runs the wasm32-wasip3 component. WASI stays at 0.3.0.
+# .cargo/config.toml points secp256k1-sys at clang-23.
 cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
-wasmtime run -S cli,http,p3 target/wasm32-wasip3/debug/examples/charms.wasm --version
+cargo build --locked
+./target/debug/charms --version
 wasmtime run -S cli,http,p3,inherit-env=y --dir . target/wasm32-wasip3/debug/examples/charms.wasm spell prove --identity id.pem ...
 
 # Host that same component in JavaScript. jco 1.44.0 and preview3-shim 0.15.1
