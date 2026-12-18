@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate", "pre-v16-groth16"] }
 charms-data = { path = "../charms-data", version = "16.0.0" }
 charms-teevm = { path = "../charms-teevm" }
@@ -26,7 +26,7 @@ cml-chain = { version = "6.2.0", default-features = false }
 cml-core = { version = "6.2.0", default-features = false }
 ed25519-dalek = "2"
 hex = "0.4.3"
-pallas-crypto = "1.4.0"
+pallas-crypto = "1.5.2"
 rand_chacha = "0.3.1"
 serde_json = "1.0"
 sha2 = "0.10.9"

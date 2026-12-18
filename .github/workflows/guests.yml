@@ -34,7 +34,7 @@ jobs:
   rebuild:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # secp256k1-sys compiles C for wasm32-wasip1 against the wasi-libc sysroot.
       - name: Install clang and wasi-libc
@@ -48,7 +48,7 @@ jobs:
             fi
           done
 
-      - uses: actions-rust-lang/setup-rust-toolchain@1fbea72663f6d4c03efaab13560c8a24cfd2a7cc # v1.9.0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache-workspaces: |
             charms-spell-checker
@@ -59,8 +59,9 @@ jobs:
             charms-eth-verifier-guest
             charms-metadata-guest
           target: wasm32-wasip1
-          # The action default exports RUSTFLAGS=-D warnings. Leave it unset.
+          # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
+          build-warnings: warn
 
       # Each guest crate is its own Cargo workspace with its own lockfile.
       - name: Test the guest crates

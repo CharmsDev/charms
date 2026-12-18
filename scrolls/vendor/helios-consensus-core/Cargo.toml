@@ -15,7 +15,7 @@ alloy = { version = "1.8.3", default-features = false, features = [
     "k256",
     "eips",
 ] }
-alloy-rlp = "0.3.16"
+alloy-rlp = "0.3.17"
 bls12_381 = { version = "0.8.0", features = ["experimental"] }
 ssz_types = "0.11"
 ethereum_ssz_derive = "0.9"
@@ -25,7 +25,7 @@ tree_hash = "0.10.0"
 typenum = "1.20.1"
 sha2 = "0.9"
 eyre = "0.6.14"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 superstruct = "0.7.0"
 thiserror = "1.0.69"
 tracing = "0.1"

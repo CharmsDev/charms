@@ -5,6 +5,6 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-anyhow = { version = "1.0.104" }
+anyhow = { version = "1.0.105" }
 bitcoin = { version = "0.32" }
 charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }
