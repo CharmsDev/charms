@@ -64,7 +64,7 @@ contract Bip340Test is Test {
         }
     }
 
-    function test_zeroIsNotAKey() public view {
+    function test_zeroIsNotAKey() public pure {
         assertFalse(Bip340.isValidPubkey(bytes32(0)));
     }
 
