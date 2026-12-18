@@ -42,6 +42,14 @@ contract CharmsApply is CharmsStorage {
         ETH_VERIFIER_PUBKEY = ethVerifierPubkey;
     }
 
+    function verifyBip340(bytes32 pubkeyX, bytes32 message, bytes32 r, bytes32 s)
+        external
+        view
+        returns (bool)
+    {
+        return Bip340.verify(pubkeyX, message, r, s);
+    }
+
     /// @dev Spells built by `wrap`, `unwrap`, and `tokenTransfer` carry no proof, so one that is
     /// not native reverts with `ProofRequired`.
     /// @dev Payable because `wrap` reaches it by `delegatecall`, which keeps `msg.value`.

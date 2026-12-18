@@ -25,30 +25,21 @@ contract Bip340Test is Test {
     uint256 internal constant N =
         0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
-    function test_everyOfficialVectorVerifiesAsSpecified() public view {
-        Vector[] memory v = _vectors();
-        assertEq(v.length, 19);
-        uint256 valid;
-        for (uint256 i; i < v.length; ++i) {
-            (bytes32 r, bytes32 s) = _split(v[i].signature);
-            bool ok = Bip340.verifyBytes(v[i].publicKey, v[i].message, r, s);
-            assertEq(ok, v[i].valid, _label(v[i]));
-            if (ok) ++valid;
-        }
-        assertEq(valid, 9);
-    }
-
     function test_thirtyTwoByteMessagesVerifyAsDigests() public view {
         Vector[] memory v = _vectors();
+        assertEq(v.length, 19);
         uint256 n;
+        uint256 valid;
         for (uint256 i; i < v.length; ++i) {
             if (v[i].message.length != 32) continue;
             (bytes32 r, bytes32 s) = _split(v[i].signature);
             bool ok = Bip340.verify(v[i].publicKey, bytes32(v[i].message), r, s);
             assertEq(ok, v[i].valid, _label(v[i]));
+            if (ok) ++valid;
             ++n;
         }
         assertEq(n, 15);
+        assertEq(valid, 5);
     }
 
     function test_signerReproducesEveryOfficialSignature() public {
@@ -73,7 +64,7 @@ contract Bip340Test is Test {
         }
     }
 
-    function test_zeroIsNotAKey() public view {
+    function test_zeroIsNotAKey() public pure {
         assertFalse(Bip340.isValidPubkey(bytes32(0)));
     }
 

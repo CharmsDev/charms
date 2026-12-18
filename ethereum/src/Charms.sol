@@ -602,7 +602,7 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
         if (v16 && sig.length == 64) {
             bytes32 digest =
                 CharmsMetadata.v16Digest(block.chainid, address(this), key, version, metadataHash);
-            if (Bip340.verify(metadataSignerV16, digest, r, s)) return;
+            if (APPLY.verifyBip340(metadataSignerV16, digest, r, s)) return;
         } else if (!v16 && sig.length == 65 && (v == 27 || v == 28)) {
             address signer = ecrecover(CharmsMetadata.digest(key, version, metadataHash), v, r, s);
             if (signer != address(0) && signer == metadataSigner) return;

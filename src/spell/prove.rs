@@ -1090,4 +1090,32 @@ mod client_tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn official_32_byte_bip340_vectors_match_rust_secp256k1() {
+        let json: Value =
+            serde_json::from_str(include_str!("../../test-vectors/bip340-vectors.json")).unwrap();
+        let vectors = json["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 19);
+        let unhex = |s: &str| hex::decode(s.strip_prefix("0x").unwrap()).unwrap();
+        let mut checked = 0usize;
+        let mut valid = 0usize;
+        for v in vectors {
+            let msg = unhex(v["message"].as_str().unwrap());
+            if msg.len() != 32 {
+                continue;
+            }
+            let pk: [u8; 32] = unhex(v["publicKey"].as_str().unwrap()).try_into().unwrap();
+            let sig: [u8; 64] = unhex(v["signature"].as_str().unwrap()).try_into().unwrap();
+            let expected = v["valid"].as_bool().unwrap();
+            let ok = verify_bip340(&pk, &msg.try_into().unwrap(), &sig);
+            assert_eq!(ok, expected, "vector {}", v["index"]);
+            if ok {
+                valid += 1;
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 15);
+        assert_eq!(valid, 5);
+    }
 }
