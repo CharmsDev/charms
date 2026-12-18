@@ -15,16 +15,7 @@ pub fn setup_logger() {
         let default_filter = "off";
         let env_filter = EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(default_filter))
-            .add_directive("sp1_prover=info".parse().unwrap())
-            .add_directive("sp1_recursion_circuit=info".parse().unwrap())
-            .add_directive("sp1_recursion_compiler=info".parse().unwrap())
-            .add_directive("sp1_stark=info".parse().unwrap())
-            .add_directive("hyper=off".parse().unwrap())
-            .add_directive("p3_uni_stark=off".parse().unwrap())
-            .add_directive("p3_keccak_air=off".parse().unwrap())
-            .add_directive("p3_fri=off".parse().unwrap())
-            .add_directive("p3_dft=off".parse().unwrap())
-            .add_directive("p3_challenger=off".parse().unwrap());
+            .add_directive("hyper=off".parse().unwrap());
 
         // if the RUST_LOGGER environment variable is set, use it to determine which logger to
         // configure (tracing_forest or tracing_subscriber)

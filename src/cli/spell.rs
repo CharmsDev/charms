@@ -1,11 +1,13 @@
+#[cfg(feature = "native")]
+use crate::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins, prove::connect};
 use crate::{
     cli,
-    cli::{Output, SpellCheckParams, SpellProveParams},
+    cli::{Output, SpellCheckParams, SpellProveParams, TeeVmParams},
+    ethereum_raw::Eip1559Fee,
     spell::{
-        NormalizedSpell, ProveRequest, ProveSpellTx, ProveSpellTxImpl, adjust_coin_contents,
-        ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
-        ensure_no_orphan_versioned_apps, ensure_versioned_apps_have_signatures, from_strings,
-        read_private_inputs,
+        NormalizedSpell, ProveRequest, adjust_coin_contents, ensure_all_prev_txs_are_present,
+        ensure_exact_app_binaries, ensure_no_orphan_versioned_apps,
+        ensure_versioned_apps_have_signatures, from_strings, read_private_inputs,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -16,13 +18,18 @@ use charms_client::{
 };
 use charms_data::{AppSignature, B32, UtxoId, util};
 use charms_lib::SPELL_VK;
+#[cfg(feature = "native")]
+use charms_teevm::client::TeeVmClient;
+#[cfg(feature = "native")]
+use ic_agent::export::Principal;
 use serde_json::json;
-use std::{collections::BTreeMap, future::Future, io::Write, str::FromStr};
+use std::{collections::BTreeMap, io::Write, str::FromStr};
 
 pub trait Check {
     fn check(&self, params: SpellCheckParams) -> Result<()>;
 }
 
+#[cfg(feature = "native")]
 pub trait Prove {
     fn prove(&self, params: SpellProveParams) -> impl Future<Output = Result<()>>;
 }
@@ -31,33 +38,26 @@ pub struct SpellCli {
     pub app_runner: AppRunner,
 }
 
-impl SpellCli {
-    pub(crate) fn print_vk(&self, mock: bool) -> Result<()> {
-        #[cfg(feature = "prover")]
-        let is_prover = true;
-        #[cfg(not(feature = "prover"))]
-        let is_prover = false;
-        let json = match mock {
-            true => json!({
-                "mock": true,
-                "prover": is_prover,
-                "version": CURRENT_VERSION,
-                "vk": charms_client::tx::vk_hex(&SPELL_VK),
-            }),
-            false => json!({
-                "prover": is_prover,
-                "version": CURRENT_VERSION,
-                "vk": charms_client::tx::vk_hex(&SPELL_VK),
-            }),
-        };
+/// A `spell prove` request that only teeVM can finish.
+pub struct PendingProof {
+    pub request: ProveRequest,
+    pub fee: Option<Eip1559Fee>,
+    pub teevm: TeeVmParams,
+}
 
+impl SpellCli {
+    pub(crate) fn print_vk(&self) -> Result<()> {
+        let json = json!({
+            "version": CURRENT_VERSION,
+            "vk": charms_client::tx::vk_hex(&SPELL_VK),
+        });
         println!("{}", json);
         Ok(())
     }
-}
 
-impl Prove for SpellCli {
-    async fn prove(&self, params: SpellProveParams) -> Result<()> {
+    /// `spell prove` up to the teeVM call. Prints the result and returns `None` when no proof
+    /// is needed: an Ethereum placeholder or native spell, or `--payload`.
+    pub(crate) fn prove_offline(&self, params: SpellProveParams) -> Result<Option<PendingProof>> {
         // Resolve the unsigned-tx fee before any prove work. A missing nonce
         // must not call the prover.
         let fee = if params.chain == Chain::Ethereum {
@@ -69,7 +69,7 @@ impl Prove for SpellCli {
             let spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(&params.spell)?)?;
             if spell.tx.ins.as_ref().is_none_or(|ins| ins.is_empty()) {
                 println!("{}", ethereum_placeholder_json(&params)?);
-                return Ok(());
+                return Ok(None);
             }
             ensure!(
                 params.change_address.is_none(),
@@ -107,12 +107,11 @@ impl Prove for SpellCli {
                         params.beamed_from.is_none(),
                         "--beamed-from is the claim side, not the Ethereum beam-out"
                     );
-                    ensure!(!params.mock, "a native Ethereum spell has no proof to mock");
                     println!(
                         "{}",
                         format_ethereum_txs(&[Tx::Ethereum(plan.record)], fee.as_ref())?
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 Err(err) => {
                     if let Some(failure) =
@@ -143,8 +142,8 @@ impl Prove for SpellCli {
             change_address,
             fee_rate,
             chain,
-            mock,
             collateral_utxo,
+            teevm,
             ..
         } = params;
         let change_address = if chain == Chain::Ethereum {
@@ -152,8 +151,6 @@ impl Prove for SpellCli {
         } else {
             change_address.context("--change-address is required for this chain")?
         };
-
-        let spell_prover = ProveSpellTxImpl::new(mock);
 
         let collateral_utxo = collateral_utxo
             .map(|utxo| UtxoId::from_str(&utxo))
@@ -179,20 +176,8 @@ impl Prove for SpellCli {
             .transpose()?
             .unwrap_or_default();
         ensure_no_orphan_versioned_apps(&norm_spell)?;
-        // Note: `ensure_versioned_apps_have_signatures` needs the resolved tx (to know
-        // which apps are simple transfers and thus skip the signature requirement). The
-        // server-side `validate_prove_request` runs that check authoritatively; we don't
-        // duplicate it here because building the tx requires loading prev spells.
-        let app_input = match binaries.is_empty() && app_signatures.is_empty() {
-            true => None,
-            false => Some(charms_data::AppInput {
-                app_binaries: binaries.clone(),
-                app_private_inputs: app_private_inputs.clone(),
-                app_signatures: app_signatures.clone(),
-            }),
-        };
 
-        let mut prove_request = ProveRequest {
+        let mut request = ProveRequest {
             spell: norm_spell,
             app_private_inputs,
             tx_ins_beamed_source_utxos,
@@ -206,67 +191,91 @@ impl Prove for SpellCli {
         };
 
         if payload {
-            // Normalize the prove request so that the emitted payload matches what
-            // would actually be sent to the proving API (e.g., adjust coin contents
-            // based on the selected chain). We do NOT call the Scrolls canister
-            // here: `coins[i].dest` stays empty for Scrolls outputs, and the prover
-            // server fills both `dest` and the signed scriptPubKey map at prove
-            // time. `is_correct` returns `Ok(false)` in that case, which we
-            // tolerate (with a warning).
-            adjust_coin_contents(&mut prove_request.spell, chain)?;
-
-            let verified = charms_client::is_correct(
-                &prove_request.spell,
-                &prove_request.prev_txs,
-                app_input,
-                &SPELL_VK,
-                &prove_request.tx_ins_beamed_source_utxos,
-                None,
-            )?;
-            if !verified {
-                eprintln!(
-                    "warning: spell has Scrolls outputs whose scriptPubKeys are not \
-                     yet bound; binding happens at proving time on the prover server"
-                );
-            }
-
+            // The emitted payload matches what `charms server` proves. Scrolls outputs keep an
+            // empty `dest` until the prover fills it from teeVM.
+            adjust_coin_contents(&mut request.spell, chain)?;
             match format {
-                Output::Json => println!("{}", serde_json::to_string(&prove_request)?),
+                Output::Json => println!("{}", serde_json::to_string(&request)?),
                 Output::Cbor => {
-                    let bytes = util::write(&prove_request)?;
+                    let bytes = util::write(&request)?;
                     std::io::stdout().write_all(&bytes)?;
                 }
             }
+            return Ok(None);
+        }
+
+        Ok(Some(PendingProof {
+            request,
+            fee,
+            teevm,
+        }))
+    }
+}
+
+#[cfg(feature = "native")]
+impl Prove for SpellCli {
+    async fn prove(&self, params: SpellProveParams) -> Result<()> {
+        let Some(PendingProof {
+            request,
+            fee,
+            teevm,
+        }) = self.prove_offline(params)?
+        else {
             return Ok(());
-        }
-
-        let transactions = spell_prover.prove_spell_tx(prove_request).await?;
-
-        match chain {
-            Chain::Bitcoin | Chain::Litecoin => {
-                // Convert transactions to hex and create JSON array
-                let hex_txs: Vec<Tx> = transactions;
-
-                // Print JSON array of transaction hexes
-                println!("{}", serde_json::to_string(&hex_txs)?);
-            }
-            Chain::Cardano => {
-                let Some(tx) = transactions.into_iter().next() else {
-                    unreachable!()
-                };
-                let tx_draft = json!({
-                    "type": "Witnessed Tx ConwayEra",
-                    "description": "Ledger Cddl Format",
-                    "cborHex": tx.hex(),
-                });
-                println!("{}", tx_draft);
-            }
-            Chain::Ethereum => {
-                println!("{}", format_ethereum_txs(&transactions, fee.as_ref())?);
-            }
-        }
-
+        };
+        let chain = request.chain;
+        let transactions = teevm.prover()?.prove_spell_tx(request).await?;
+        println!(
+            "{}",
+            format_transactions(chain, &transactions, fee.as_ref())?
+        );
         Ok(())
+    }
+}
+
+/// Bitcoin and Litecoin: a JSON array of transaction hexes. Cardano: a Ledger CDDL envelope.
+#[cfg(feature = "native")]
+fn format_transactions(
+    chain: Chain,
+    transactions: &[Tx],
+    fee: Option<&Eip1559Fee>,
+) -> Result<String> {
+    match chain {
+        Chain::Bitcoin | Chain::Litecoin => Ok(serde_json::to_string(transactions)?),
+        Chain::Cardano => {
+            let [tx] = transactions else {
+                bail!("a Cardano spell is one transaction");
+            };
+            Ok(json!({
+                "type": "Witnessed Tx ConwayEra",
+                "description": "Ledger Cddl Format",
+                "cborHex": tx.hex(),
+            })
+            .to_string())
+        }
+        Chain::Ethereum => format_ethereum_txs(transactions, fee),
+    }
+}
+
+#[cfg(feature = "native")]
+impl TeeVmParams {
+    /// A prover calling teeVM as `--identity`. Refuses to run without one: teeVM refuses the
+    /// anonymous principal.
+    pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<TeeVmClient>> {
+        let identity = self.identity.as_deref().context(
+            "--identity or CHARMS_ICP_IDENTITY is required: teeVM refuses the anonymous principal",
+        )?;
+        let mut pins = deployment_pins()?;
+        let canister = match &self.teevm_canister {
+            Some(text) => Principal::from_text(text)
+                .with_context(|| format!("--teevm-canister {text} is not a principal"))?,
+            None => Principal::from_slice(pins.teevm_canister_id()),
+        };
+        pins.teevm_canister_id = Some(canister.as_slice().to_vec());
+        let transport = connect(identity, canister)?;
+        Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
+            transport, pins,
+        )))
     }
 }
 
@@ -282,7 +291,6 @@ impl Check for SpellCli {
             app_signatures,
             prev_txs,
             chain,
-            mock,
         }: SpellCheckParams,
     ) -> Result<()> {
         let mut norm_spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(spell)?)?;
@@ -317,7 +325,8 @@ impl Check for SpellCli {
             .unwrap_or_default();
         ensure_no_orphan_versioned_apps(&norm_spell)?;
 
-        let prev_spells = charms_client::prev_spells(&prev_txs, &SPELL_VK, &norm_spell)?;
+        let pins = charms_lib::compiled_pins();
+        let prev_spells = charms_client::prev_spells(&prev_txs, &SPELL_VK, &norm_spell, &pins)?;
 
         let charms_tx = charms_client::to_tx(
             &norm_spell,
@@ -343,22 +352,22 @@ impl Check for SpellCli {
             }),
         };
 
-        // No canister call: `charms spell check` is purely client-side. The signed
-        // scriptPubKey map for Bitcoin Scrolls outputs is the prover server's job;
-        // `is_correct` returns `Ok(false)` in that case and we tolerate it (with a
-        // warning) so authors can sanity-check their spell shape locally.
-        let verified = charms_client::is_correct(
-            &norm_spell,
-            &prev_txs,
+        // `spell check` makes no teeVM call, so Scrolls outputs have no key attestations yet.
+        // `spell prove` fetches them.
+        let input = charms_client::SpellProverInput {
+            self_spell_vk: SPELL_VK,
+            prev_txs: prev_txs.clone(),
+            spell: norm_spell.clone(),
+            tx_ins_beamed_source_utxos: tx_ins_beamed_source_utxos.clone(),
             app_input,
-            &SPELL_VK,
-            &tx_ins_beamed_source_utxos,
-            None,
-        )?;
-        if !verified {
+            v16_pubkey_attestation: None,
+            scroll_attestations: None,
+            scroll_chain: None,
+        };
+        if !charms_client::is_correct_with_pins(&input, &pins)? {
             eprintln!(
-                "warning: spell has Scrolls outputs whose scriptPubKeys are not yet \
-                 bound; binding happens at proving time on the prover server"
+                "warning: spell has Scrolls outputs whose keys are not yet attested; \
+                 spell prove binds them through teeVM"
             );
         }
 
@@ -422,9 +431,7 @@ fn reject_ethereum_only_options(params: &SpellProveParams) -> Result<()> {
 /// Clap requires the four fee flags when the format is `unsigned-tx` and rejects
 /// them together with `--payload`. A fee flag on the record format is still rejected
 /// here: clap has no "forbidden unless this value" rule.
-fn ethereum_unsigned_fees(
-    params: &SpellProveParams,
-) -> Result<Option<crate::ethereum_raw::Eip1559Fee>> {
+fn ethereum_unsigned_fees(params: &SpellProveParams) -> Result<Option<Eip1559Fee>> {
     if params.tx_format != super::EthereumTxFormat::UnsignedTx {
         for (flag, set) in [
             ("--nonce", params.nonce.is_some()),
@@ -443,7 +450,7 @@ fn ethereum_unsigned_fees(
         !params.payload,
         "--payload is the prover API. --tx-format unsigned-tx prints a transaction"
     );
-    Ok(Some(crate::ethereum_raw::Eip1559Fee {
+    Ok(Some(Eip1559Fee {
         nonce: params
             .nonce
             .context("--nonce is required for --tx-format unsigned-tx")?,
@@ -459,10 +466,7 @@ fn ethereum_unsigned_fees(
     }))
 }
 
-fn format_ethereum_txs(
-    txs: &[Tx],
-    fee: Option<&crate::ethereum_raw::Eip1559Fee>,
-) -> Result<String> {
+fn format_ethereum_txs(txs: &[Tx], fee: Option<&Eip1559Fee>) -> Result<String> {
     let Some(fee) = fee else {
         let hexes: Vec<String> = txs.iter().map(Tx::hex).collect();
         return Ok(serde_json::to_string(&hexes)?);
@@ -511,7 +515,6 @@ pub(crate) fn ethereum_placeholder_json(params: &SpellProveParams) -> Result<Str
         params.collateral_utxo.is_none(),
         "--collateral-utxo is not used on Ethereum"
     );
-    ensure!(!params.mock, "an Ethereum placeholder has no proof to mock");
     let fee = ethereum_unsigned_fees(params)?;
 
     let caller = parse_fixed(

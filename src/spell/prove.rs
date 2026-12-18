@@ -1,286 +1,732 @@
-use crate::{
-    PROOF_WRAPPER_BINARY, PROOF_WRAPPER_VK_BYTES, SPELL_CHECKER_BINARY, SPELL_CHECKER_VK_BYTES,
-    utils::{BoxedSP1Prover, Shared},
-};
+//! v16 spell proving: teeVM runs the `SPELL_VK` spell checker on the sealed
+//! [`SpellProverInput`] and signs `(SPELL_VK, spell)` with Falcon-1024.
+
 use anyhow::{anyhow, ensure};
-use ark_bls12_381::Bls12_381;
-use ark_ec::pairing::Pairing;
-use ark_ff::{Field, ToConstraintField};
-use ark_groth16::{Groth16, ProvingKey};
-use ark_relations::{
-    gr1cs,
-    gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable},
-    lc,
-};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use ark_snark::SNARK;
-use ark_std::{
-    rand::{RngCore, SeedableRng},
-    test_rng,
-};
+use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey, schnorr};
 use charms_client::{
-    BeamSource, MOCK_SPELL_VK, NormalizedSpell, Proof, SignedScrollOutputs, SpellProverInput,
+    CURRENT_VERSION, NormalizedSpell, SpellProverInput, VerificationPins, attested_pins,
+    cardano_tx::PRE_V16_BURN_SCRIPT_HASH,
+    ethereum_tx::{ETHEREUM_FINALITY, eth_verifier_digest},
+    is_correct_with_pins,
+    tx::{Tx, extract_spell_for_display, to_serialized_pv},
 };
-use charms_data::{App, AppInput, AppSignature, B32, Data, util};
-use charms_lib::SPELL_VK;
-use sha2::{Digest, Sha256};
-use sp1_prover::HashableKey;
-use sp1_sdk::{SP1Proof, SP1ProofMode, SP1ProvingKey, SP1Stdin, SP1VerifyingKey};
-use std::{collections::BTreeMap, sync::Arc};
+use charms_data::util;
+use charms_teevm::{
+    SignatureScheme,
+    crypto::verify_falcon_1024,
+    pins::V16DeploymentPins,
+    types::{PRODUCTION_TEEVM_CANISTER_ID_BYTES, PublicKeyAttestation},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use serde_with::{Bytes, serde_as};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+};
 
-use crate::{app, utils::TRANSIENT_PROVER_FAILURE};
+/// Context of every error a teeVM call returns.
+pub const TEEVM_CALL_FAILED: &str = "teeVM call failed";
 
-pub trait Prove: Send + Sync {
-    /// Prove the correctness of a spell, generate the proof.
-    ///
-    /// This function generates a proof that a spell (`NormalizedSpell`) is correct.
-    /// It processes application binaries, private inputs,
-    /// previous transactions, and input/output mappings, and finally generates a proof
-    /// of correctness for the given spell. Additionally, it calculates the
-    /// cycles consumed during the process if applicable.
-    ///
-    /// # Parameters
-    /// - `norm_spell`: A `NormalizedSpell` object representing the normalized spell that needs to
-    ///   be proven.
-    /// - `app_binaries`: A map containing application VKs (`B32`) as keys and their binaries as
-    ///   values.
-    /// - `app_private_inputs`: A map of application-specific private inputs, containing `App` keys
-    ///   and associated `Data` values.
-    /// - `prev_txs`: A list of previous transactions (`Tx`) that have created the outputs consumed
-    ///   by the spell.
-    /// - `tx_ins_beamed_source_utxos`: A mapping of input UTXOs to their beaming source UTXOs (if
-    ///   the input UTXO has been beamed from another chain).
-    /// - `expected_cycles`: An optional vector of cycles (`u64`) that represents the desired
-    ///   execution cycles or constraints for the proof. If `None`, no specific cycle limit is
-    ///   applied.
-    ///
-    /// # Returns
-    /// - `Ok((NormalizedSpell, Proof, u64))`: On success, returns a tuple containing:
-    ///   * The `NormalizedSpell` the proof commits, including inputs and coins. Bitcoin and
-    ///     Cardano clear those fields before embedding the spell in the chain transaction.
-    ///   * The generated `Proof` object, which provides evidence of correctness for the spell.
-    ///   * A `u64` value indicating the total number of cycles consumed during the proving process.
-    /// - `Err(anyhow::Error)`: Returns an error if the proving process fails due to validation
-    ///   issues, computation errors, or other runtime problems.
-    ///
-    /// # Errors
-    /// The function will return an error if:
-    /// - Validation of the `NormalizedSpell` or its components fails.
-    /// - The proof generation process encounters computation errors.
-    /// - Any of the dependent data (e.g., transactions, binaries, private inputs) is inconsistent,
-    ///   invalid, or missing required information.
-    /// ```
-    fn prove(
-        &self,
-        norm_spell: NormalizedSpell,
-        app_binaries: BTreeMap<B32, Vec<u8>>,
-        app_signatures: BTreeMap<B32, AppSignature>,
-        app_private_inputs: BTreeMap<App, Data>,
-        prev_txs: Vec<charms_client::tx::Tx>,
-        tx_ins_beamed_source_utxos: BTreeMap<usize, BeamSource>,
-        scroll_outputs: Option<SignedScrollOutputs>,
-    ) -> anyhow::Result<(NormalizedSpell, Proof, u64)>;
+/// `signing_nonce` of module keys that are not scoped to an output.
+pub const NO_SIGNING_NONCE: [u8; 32] = [0; 32];
+
+/// What teeVM returned from `run`: the module's committed output and its signatures over it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SealedRun {
+    pub committed: Vec<u8>,
+    pub signatures: BTreeMap<SignatureScheme, Vec<u8>>,
 }
 
-pub struct Prover {
-    pub spell_prover_client: Arc<Shared<BoxedSP1Prover>>,
-    pub wrapper_prover_client: Arc<Shared<BoxedSP1Prover>>,
-    pub spell_checker_pk: SP1ProvingKey,
-    pub spell_checker_vk: SP1VerifyingKey,
-    pub proof_wrapper_pk: SP1ProvingKey,
-}
-
-impl Prover {
-    pub fn new(app_prover: Arc<app::Prover>, prover_client: Arc<Shared<BoxedSP1Prover>>) -> Self {
-        let (spell_checker_pk, spell_checker_vk) =
-            crate::utils::prover::load_cached_sp1_proving_key(
-                SPELL_CHECKER_BINARY,
-                SPELL_CHECKER_VK_BYTES,
-            );
-        assert_eq!(crate::SPELL_CHECKER_VK, spell_checker_vk.hash_u32());
-        let (proof_wrapper_pk, vk) = crate::utils::prover::load_cached_sp1_proving_key(
-            PROOF_WRAPPER_BINARY,
-            PROOF_WRAPPER_VK_BYTES,
+impl SealedRun {
+    pub fn signature(&self, scheme: SignatureScheme) -> anyhow::Result<&[u8]> {
+        let signature = (self.signatures.get(&scheme))
+            .ok_or_else(|| anyhow!("teeVM returned no {} signature", scheme.id()))?;
+        ensure!(
+            signature.len() == scheme.signature_len(),
+            "teeVM returned a {}-byte {} signature",
+            signature.len(),
+            scheme.id()
         );
-        assert_eq!(charms_client::tx::vk_hex(&SPELL_VK), vk.bytes32());
-        Self {
-            spell_prover_client: app_prover.sp1_client.clone(),
-            wrapper_prover_client: prover_client,
-            spell_checker_pk,
-            spell_checker_vk,
-            proof_wrapper_pk,
+        Ok(signature)
+    }
+}
+
+/// The teeVM calls a Charms client makes. [`charms_teevm::client::TeeVmClient`] implements it
+/// over ICP.
+pub trait TeeVmTransport: Send + Sync {
+    fn public_keys(
+        &self,
+        vk: &[u8; 32],
+        signing_nonce: &[u8; 32],
+        schemes: BTreeSet<SignatureScheme>,
+    ) -> impl Future<Output = anyhow::Result<PublicKeyAttestation>> + Send;
+
+    /// `prepare`, seal `private_input` to the caller, then `run`.
+    fn run_sealed(
+        &self,
+        vk: &[u8; 32],
+        private_input: &[u8],
+        schemes: BTreeSet<SignatureScheme>,
+        signing_nonce: &[u8; 32],
+        committed: Option<Vec<u8>>,
+    ) -> impl Future<Output = anyhow::Result<SealedRun>> + Send;
+}
+
+#[cfg(feature = "native")]
+mod client {
+    use super::{SealedRun, TEEVM_CALL_FAILED, TeeVmTransport};
+    use anyhow::{Context, bail};
+    use charms_teevm::{SignatureScheme, client::TeeVmClient, types::PublicKeyAttestation};
+    use ic_agent::{
+        Agent, Identity,
+        export::Principal,
+        identity::{BasicIdentity, Prime256v1Identity, Secp256k1Identity},
+    };
+    use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+    use std::{collections::BTreeSet, path::Path};
+
+    pub const IC_URL: &str = "https://icp-api.io";
+
+    impl TeeVmTransport for TeeVmClient {
+        async fn public_keys(
+            &self,
+            vk: &[u8; 32],
+            signing_nonce: &[u8; 32],
+            schemes: BTreeSet<SignatureScheme>,
+        ) -> anyhow::Result<PublicKeyAttestation> {
+            TeeVmClient::public_keys(self, vk, signing_nonce, schemes)
+                .await
+                .context(TEEVM_CALL_FAILED)
+        }
+
+        async fn run_sealed(
+            &self,
+            vk: &[u8; 32],
+            private_input: &[u8],
+            schemes: BTreeSet<SignatureScheme>,
+            signing_nonce: &[u8; 32],
+            committed: Option<Vec<u8>>,
+        ) -> anyhow::Result<SealedRun> {
+            let mut rng = ChaCha20Rng::from_seed(bitcoin::secp256k1::rand::random());
+            let response = TeeVmClient::run_sealed(
+                self,
+                vk,
+                private_input,
+                schemes,
+                signing_nonce,
+                committed,
+                &mut rng,
+            )
+            .await
+            .context(TEEVM_CALL_FAILED)?;
+            Ok(SealedRun {
+                committed: response.committed.into_vec(),
+                signatures: (response.signatures.into_iter())
+                    .map(|(scheme, signature)| (scheme, signature.into_vec()))
+                    .collect(),
+            })
         }
     }
-}
 
-impl Prove for Prover {
-    fn prove(
-        &self,
-        norm_spell: NormalizedSpell,
-        app_binaries: BTreeMap<B32, Vec<u8>>,
-        app_signatures: BTreeMap<B32, AppSignature>,
-        app_private_inputs: BTreeMap<App, Data>,
-        prev_txs: Vec<charms_client::tx::Tx>,
-        tx_ins_beamed_source_utxos: BTreeMap<usize, BeamSource>,
-        scroll_outputs: Option<SignedScrollOutputs>,
-    ) -> anyhow::Result<(NormalizedSpell, Proof, u64)> {
-        ensure!(
-            !norm_spell.mock,
-            "trying to prove a mock spell with a real prover"
-        );
+    /// An ICP identity from a PEM file: secp256k1 (`dfx` default), Ed25519 or P-256.
+    pub fn load_identity(pem_path: &Path) -> anyhow::Result<Box<dyn Identity>> {
+        let pem = std::fs::read(pem_path)
+            .with_context(|| format!("reading ICP identity {}", pem_path.display()))?;
+        if let Ok(identity) = Secp256k1Identity::from_pem(pem.as_slice()) {
+            return Ok(Box::new(identity));
+        }
+        if let Ok(identity) = BasicIdentity::from_pem(pem.as_slice()) {
+            return Ok(Box::new(identity));
+        }
+        if let Ok(identity) = Prime256v1Identity::from_pem(pem.as_slice()) {
+            return Ok(Box::new(identity));
+        }
+        bail!(
+            "{} is not a secp256k1, Ed25519 or P-256 PEM identity",
+            pem_path.display()
+        )
+    }
 
-        let app_input = match app_binaries.is_empty() {
-            true => None,
-            false => Some(AppInput {
-                app_binaries,
-                app_private_inputs,
-                app_signatures,
-            }),
-        };
-
-        let prover_input = SpellProverInput {
-            self_spell_vk: SPELL_VK,
-            prev_txs,
-            spell: norm_spell.clone(),
-            tx_ins_beamed_source_utxos,
-            app_input,
-            scroll_outputs,
-        };
-
-        let mut stdin = SP1Stdin::new();
-        stdin.write_vec(util::write(&prover_input)?);
-
-        let (proof, _) = self.spell_prover_client.get().prove(
-            &self.spell_checker_pk,
-            &stdin,
-            SP1ProofMode::Compressed,
-        )?;
-        let SP1Proof::Compressed(compressed_proof) = proof.proof else {
-            unreachable!()
-        };
-        tracing::info!("spell proof generated");
-
-        let mut stdin = SP1Stdin::new();
-        stdin.write_vec(proof.public_values.to_vec());
-        stdin.write_proof(*compressed_proof, self.spell_checker_vk.vk.clone());
-
-        let (proof, spell_cycles) = self
-            .wrapper_prover_client
-            .get()
-            .prove(&self.proof_wrapper_pk, &stdin, SP1ProofMode::Groth16)
-            .map_err(|e| anyhow!("{} SNARK wrapper: {}", TRANSIENT_PROVER_FAILURE, e))?;
-        let proof = proof.bytes();
-
-        // TODO app_cycles might turn out to be much more expensive than spell_cycles
-        Ok((norm_spell, proof, spell_cycles))
+    /// A teeVM client calling `canister_id` as the identity in `pem_path`. Refuses the anonymous
+    /// principal.
+    pub fn connect(pem_path: &Path, canister_id: Principal) -> anyhow::Result<TeeVmClient> {
+        let agent = Agent::builder()
+            .with_url(IC_URL)
+            .with_boxed_identity(load_identity(pem_path)?)
+            .build()
+            .context("building the ICP agent")?;
+        Ok(TeeVmClient::new(agent, canister_id)?)
     }
 }
 
-pub struct MockProver {
-    pub spell_prover_client: Arc<Shared<BoxedSP1Prover>>,
-}
+#[cfg(feature = "native")]
+pub use client::{IC_URL, connect, load_identity};
 
-impl Prove for MockProver {
-    fn prove(
-        &self,
-        norm_spell: NormalizedSpell,
-        app_binaries: BTreeMap<B32, Vec<u8>>,
-        app_signatures: BTreeMap<B32, AppSignature>,
-        app_private_inputs: BTreeMap<App, Data>,
-        prev_txs: Vec<charms_client::tx::Tx>,
-        tx_ins_beamed_source_utxos: BTreeMap<usize, BeamSource>,
-        scroll_outputs: Option<SignedScrollOutputs>,
-    ) -> anyhow::Result<(NormalizedSpell, Proof, u64)> {
-        let norm_spell = make_mock(norm_spell);
-
-        let app_input = match app_binaries.is_empty() {
-            true => None,
-            false => Some(AppInput {
-                app_binaries,
-                app_private_inputs,
-                app_signatures,
-            }),
-        };
-
-        // Run the zkVM guest program (charms-spell-checker) instead of running apps directly
-        let prover_input = SpellProverInput {
-            self_spell_vk: SPELL_VK,
-            prev_txs,
-            spell: norm_spell.clone(),
-            tx_ins_beamed_source_utxos,
-            app_input,
-            scroll_outputs,
-        };
-
-        let mut stdin = SP1Stdin::new();
-        stdin.write_vec(util::write(&prover_input)?);
-
-        let (_, report) = self
-            .spell_prover_client
-            .get()
-            .execute(SPELL_CHECKER_BINARY, &stdin)?;
-
-        tracing::info!(
-            "mock spell checker executed with {} cycles",
-            report.total_instruction_count()
-        );
-        let spell_cycles = report.total_instruction_count();
-
-        // Generate mock Groth16 proof
-        let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(test_rng().next_u64());
-        let pk = load_pk()?;
-
-        let committed_data =
-            charms_client::tx::to_serialized_pv(norm_spell.version, &MOCK_SPELL_VK, &norm_spell);
-
-        let field_elements = Sha256::digest(&committed_data)
-            .to_field_elements()
-            .expect("non-empty vector is expected");
-        let circuit = DummyCircuit {
-            a: Some(field_elements[0]),
-        };
-
-        let proof = Groth16::<Bls12_381>::prove(&pk, circuit, &mut rng)?;
-        let mut proof_bytes = vec![];
-        proof.serialize_compressed(&mut proof_bytes)?;
-
-        Ok((norm_spell, proof_bytes, spell_cycles))
-    }
-}
-
-fn make_mock(mut norm_spell: NormalizedSpell) -> NormalizedSpell {
-    norm_spell.mock = true;
-    norm_spell
-}
-
-pub(crate) fn clear_inputs_and_coins(mut norm_spell: NormalizedSpell) -> NormalizedSpell {
+/// Clears the inputs and coins a chain fills back in from the hosting transaction.
+pub fn clear_inputs_and_coins(mut norm_spell: NormalizedSpell) -> NormalizedSpell {
     norm_spell.tx.ins = None;
     norm_spell.tx.coins = None;
     norm_spell
 }
 
-fn load_pk<E: Pairing>() -> anyhow::Result<ProvingKey<E>> {
-    ProvingKey::deserialize_compressed(MOCK_GROTH16_PK)
-        .map_err(|e| anyhow!("Failed to deserialize proving key: {}", e))
+/// The pins this build was compiled with, overridden by `CHARMS_V16_PINS_FILE` and
+/// `CHARMS_V16_<FIELD>` at run time.
+pub fn deployment_pins() -> anyhow::Result<V16DeploymentPins> {
+    deployment_pins_from(|name| std::env::var(name).ok())
 }
 
-const MOCK_GROTH16_PK: &[u8] = include_bytes!("../bin/mock-groth16-pk.bin");
-
-#[derive(Default)]
-pub struct DummyCircuit<F>
-where
-    F: Field,
-{
-    a: Option<F>,
+pub fn deployment_pins_from(
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<V16DeploymentPins> {
+    let mut fields = json_fields(&compiled_deployment_pins())?;
+    for (name, value) in json_fields(&V16DeploymentPins::from_env(env)?)? {
+        if !value.is_null() {
+            fields.insert(name, value);
+        }
+    }
+    Ok(V16DeploymentPins::from_json(
+        &Value::Object(fields).to_string(),
+    )?)
 }
 
-impl<ConstraintF> ConstraintSynthesizer<ConstraintF> for DummyCircuit<ConstraintF>
-where
-    ConstraintF: Field,
-{
-    fn generate_constraints(self, cs: ConstraintSystemRef<ConstraintF>) -> gr1cs::Result<()> {
-        let a = cs.new_witness_variable(|| self.a.ok_or(SynthesisError::AssignmentMissing))?;
-        let c = cs.new_input_variable(|| self.a.ok_or(SynthesisError::AssignmentMissing))?;
-        cs.enforce_r1cs_constraint(|| lc!() + a, || lc!() + Variable::One, || lc!() + c)
+fn json_fields(pins: &V16DeploymentPins) -> anyhow::Result<serde_json::Map<String, Value>> {
+    match serde_json::to_value(pins)? {
+        Value::Object(fields) => Ok(fields),
+        _ => unreachable!("pins serialize to a JSON object"),
+    }
+}
+
+fn compiled_deployment_pins() -> V16DeploymentPins {
+    let pins = charms_lib::compiled_pins();
+    let key = |key: [u8; 32]| (key != [0; 32]).then_some(key);
+    V16DeploymentPins {
+        teevm_canister_id: (pins.teevm_canister_id != PRODUCTION_TEEVM_CANISTER_ID_BYTES)
+            .then(|| pins.teevm_canister_id.clone()),
+        attestation_key: (!pins.attestation_key.is_empty()).then(|| pins.attestation_key.clone()),
+        spell_vk: key(charms_lib::SPELL_VK),
+        v16_falcon_pubkey: pins.v16_falcon_pubkey.clone(),
+        scrolls_bitcoin_vk: key(pins.scrolls_bitcoin_vk),
+        scrolls_litecoin_vk: key(pins.scrolls_litecoin_vk),
+        cardano_vkey_hash: (pins.cardano_vkey_hash != [0; 28]).then_some(pins.cardano_vkey_hash),
+        v16_cardano_script: (!pins.v16_cardano_script.is_empty())
+            .then(|| pins.v16_cardano_script.clone()),
+        pre_v16_burn_script_hash: (pins.pre_v16_burn_script_hash != PRE_V16_BURN_SCRIPT_HASH)
+            .then_some(pins.pre_v16_burn_script_hash),
+        bitcoin_finality_vkey: key(pins.finality_vkeys.bitcoin),
+        litecoin_finality_vkey: key(pins.finality_vkeys.litecoin),
+        cardano_finality_vkey: key(pins.finality_vkeys.cardano),
+        ethereum_finality_vkey: (pins.finality_vkeys.ethereum.vkey != ETHEREUM_FINALITY.vkey)
+            .then_some(pins.finality_vkeys.ethereum.vkey),
+        ..Default::default()
+    }
+}
+
+/// `pins.<name>`, or an error naming the unpinned key.
+pub fn pinned<T: Copy>(pin: Option<T>, name: &str) -> anyhow::Result<T> {
+    pin.ok_or_else(|| anyhow!("{name} is not pinned"))
+}
+
+fn carries_v16_spell(tx: &Tx) -> bool {
+    extract_spell_for_display(tx).is_ok_and(|spell| spell.version >= CURRENT_VERSION)
+}
+
+/// `ETH_VERIFIER_VK` input: the spell's public values and Falcon proof for `CharmsApply`.
+#[serde_as]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct EthVerifierInput {
+    chain_id: u64,
+    charms_proxy: [u8; 20],
+    spell_vk: [u8; 32],
+    #[serde_as(as = "Bytes")]
+    spell_cbor: Vec<u8>,
+    #[serde_as(as = "Bytes")]
+    falcon_proof: Vec<u8>,
+}
+
+/// `SpellCodec.publicValues(spellVk, spellCbor)`.
+fn eth_public_values(spell_vk: &[u8; 32], spell_cbor: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut public_values = vec![0x82];
+    public_values.extend(util::write(spell_vk)?);
+    public_values.extend_from_slice(spell_cbor);
+    Ok(public_values)
+}
+
+/// Proves v16 spells directly on teeVM.
+pub struct TeeVmSpellProver<T> {
+    pub transport: T,
+    pub pins: V16DeploymentPins,
+}
+
+impl<T: TeeVmTransport> TeeVmSpellProver<T> {
+    pub fn new(transport: T, pins: V16DeploymentPins) -> Self {
+        Self { transport, pins }
+    }
+
+    pub fn spell_vk(&self) -> anyhow::Result<[u8; 32]> {
+        pinned(self.pins.spell_vk, "SPELL_VK")
+    }
+
+    pub fn verification_pins(&self) -> VerificationPins {
+        VerificationPins::from_deployment_pins(&self.pins)
+    }
+
+    /// teeVM `public_keys(SPELL_VK, [0; 32], {Fn_Dsa_1024_V0_4_0})` when a previous
+    /// transaction carries a v16 spell, whose proof only verifies under the attested key.
+    pub async fn v16_pubkey_attestation(
+        &self,
+        prev_txs: &[Tx],
+    ) -> anyhow::Result<Option<PublicKeyAttestation>> {
+        if !prev_txs.iter().any(carries_v16_spell) {
+            return Ok(None);
+        }
+        let attestation = (self.transport)
+            .public_keys(
+                &self.spell_vk()?,
+                &NO_SIGNING_NONCE,
+                BTreeSet::from([SignatureScheme::Fn_Dsa_1024_V0_4_0]),
+            )
+            .await?;
+        Ok(Some(attestation))
+    }
+
+    /// The 1280-B Falcon-1024 proof of `input.spell` under `SPELL_VK`. Checks the spell
+    /// locally first, so an incorrect spell never reaches teeVM.
+    pub async fn prove(&self, mut input: SpellProverInput) -> anyhow::Result<Vec<u8>> {
+        let spell_vk = self.spell_vk()?;
+        input.self_spell_vk = spell_vk;
+        if input.v16_pubkey_attestation.is_none() {
+            input.v16_pubkey_attestation = self.v16_pubkey_attestation(&input.prev_txs).await?;
+        }
+        let pins = self.verification_pins();
+        ensure!(
+            is_correct_with_pins(&input, &pins)?,
+            "the spell's Scrolls outputs have no key attestations"
+        );
+        let falcon_pubkey = attested_pins(&pins, &spell_vk, input.v16_pubkey_attestation.as_ref())?
+            .v16_falcon_pubkey
+            .or(pins.v16_falcon_pubkey);
+
+        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, &input.spell);
+        let run = (self.transport)
+            .run_sealed(
+                &spell_vk,
+                &util::write(&input)?,
+                BTreeSet::from([SignatureScheme::Fn_Dsa_1024_V0_4_0]),
+                &NO_SIGNING_NONCE,
+                None,
+            )
+            .await?;
+        ensure!(
+            run.committed == public_values,
+            "SPELL_VK committed other public values than (SPELL_VK, spell)"
+        );
+        let proof = run.signature(SignatureScheme::Fn_Dsa_1024_V0_4_0)?.to_vec();
+        if let Some(pubkey) = falcon_pubkey {
+            ensure!(
+                verify_falcon_1024(&pubkey, &public_values, &proof),
+                "the spell proof does not verify under V16_FALCON_PUBKEY"
+            );
+        }
+        Ok(proof)
+    }
+
+    /// `ETH_VERIFIER_VK`'s 64-B BIP-340 signature over the Ethereum verifier digest of
+    /// `spell` and its Falcon proof.
+    pub async fn sign_eth_proof(
+        &self,
+        chain_id: u64,
+        charms_proxy: [u8; 20],
+        spell: &NormalizedSpell,
+        falcon_proof: &[u8],
+    ) -> anyhow::Result<[u8; 64]> {
+        let vk = pinned(self.pins.eth_verifier_vk, "ETH_VERIFIER_VK")?;
+        let spell_vk = self.spell_vk()?;
+        let spell_cbor = util::write(spell)?;
+        let digest = eth_verifier_digest(
+            chain_id,
+            &charms_proxy,
+            &eth_public_values(&spell_vk, &spell_cbor)?,
+            falcon_proof,
+        );
+        let input = EthVerifierInput {
+            chain_id,
+            charms_proxy,
+            spell_vk,
+            spell_cbor,
+            falcon_proof: falcon_proof.to_vec(),
+        };
+        let run = (self.transport)
+            .run_sealed(
+                &vk,
+                &util::write(&input)?,
+                BTreeSet::from([SignatureScheme::Schnorr_Secp256k1]),
+                &NO_SIGNING_NONCE,
+                Some(digest.to_vec()),
+            )
+            .await?;
+        let signature: [u8; 64] = run
+            .signature(SignatureScheme::Schnorr_Secp256k1)?
+            .try_into()
+            .expect("signature_len checked");
+        if let Some(pubkey) = self.pins.eth_verifier_pubkey {
+            ensure!(
+                verify_bip340(&pubkey, &digest, &signature),
+                "the ETH_VERIFIER_VK signature does not verify under ETH_VERIFIER_PUBKEY"
+            );
+        }
+        Ok(signature)
+    }
+}
+
+pub fn verify_bip340(pubkey: &[u8; 32], digest: &[u8; 32], signature: &[u8; 64]) -> bool {
+    let (Ok(pubkey), Ok(signature)) = (
+        XOnlyPublicKey::from_slice(pubkey),
+        schnorr::Signature::from_slice(signature),
+    ) else {
+        return false;
+    };
+    Secp256k1::verification_only()
+        .verify_schnorr(&signature, &Message::from_digest(*digest), &pubkey)
+        .is_ok()
+}
+
+/// A fixed `signing_nonce` and committed output the transport expects, with the signatures it
+/// returns.
+#[cfg(test)]
+pub(crate) mod test_transport {
+    use super::*;
+    use bitcoin::secp256k1::{Keypair, rand::SeedableRng, rand::rngs::StdRng};
+    use charms_teevm::crypto::{
+        keygen_falcon_1024, public_keys_attestation_message, sign_falcon_1024,
+        sign_public_keys_attestation,
+    };
+    use ed25519_dalek::Signer;
+    use sha2::Digest;
+    use std::sync::{Mutex, OnceLock};
+
+    pub fn falcon_keypair() -> &'static (Vec<u8>, Vec<u8>) {
+        static KEY: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        KEY.get_or_init(|| {
+            let (sk, pk) = keygen_falcon_1024(&mut StdRng::seed_from_u64(16));
+            (sk.to_vec(), pk)
+        })
+    }
+
+    /// Derives each module key from `(vk, signing_nonce)` and attests with the Falcon key. `run`
+    /// signs `outputs[vk]`, else `committed`, else, like the spell checker, `(vk, spell)` of a
+    /// sealed [`SpellProverInput`].
+    pub struct FakeTeeVm {
+        pub canister_id: Vec<u8>,
+        pub calls: Mutex<Vec<(String, [u8; 32], [u8; 32], Option<Vec<u8>>)>>,
+        /// Committed output of each `run`, by module VK.
+        pub outputs: Mutex<BTreeMap<[u8; 32], Vec<u8>>>,
+    }
+
+    impl FakeTeeVm {
+        pub fn new(canister_id: &[u8]) -> Self {
+            Self {
+                canister_id: canister_id.to_vec(),
+                calls: Mutex::new(vec![]),
+                outputs: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        pub fn schnorr_keypair(vk: &[u8; 32], signing_nonce: &[u8; 32]) -> Keypair {
+            let seed = sha2::Sha256::digest([vk.as_slice(), signing_nonce].concat());
+            Keypair::from_seckey_slice(&Secp256k1::new(), &seed).unwrap()
+        }
+
+        pub fn ed25519_key(vk: &[u8; 32]) -> ed25519_dalek::SigningKey {
+            ed25519_dalek::SigningKey::from_bytes(&sha2::Sha256::digest(vk).into())
+        }
+
+        fn key(scheme: SignatureScheme, vk: &[u8; 32], signing_nonce: &[u8; 32]) -> Vec<u8> {
+            match scheme {
+                SignatureScheme::Schnorr_Secp256k1 => Self::schnorr_keypair(vk, signing_nonce)
+                    .x_only_public_key()
+                    .0
+                    .serialize()
+                    .to_vec(),
+                SignatureScheme::Ed25519 => {
+                    Self::ed25519_key(vk).verifying_key().to_bytes().to_vec()
+                }
+                SignatureScheme::Fn_Dsa_1024_V0_4_0 => falcon_keypair().1.clone(),
+                SignatureScheme::Ecdsa_Secp256k1 => unimplemented!(),
+            }
+        }
+
+        fn sign(
+            scheme: SignatureScheme,
+            vk: &[u8; 32],
+            signing_nonce: &[u8; 32],
+            message: &[u8],
+        ) -> Vec<u8> {
+            match scheme {
+                SignatureScheme::Schnorr_Secp256k1 => {
+                    let digest: [u8; 32] = message.try_into().unwrap();
+                    Secp256k1::new()
+                        .sign_schnorr_no_aux_rand(
+                            &Message::from_digest(digest),
+                            &Self::schnorr_keypair(vk, signing_nonce),
+                        )
+                        .serialize()
+                        .to_vec()
+                }
+                SignatureScheme::Ed25519 => Self::ed25519_key(vk).sign(message).to_bytes().to_vec(),
+                SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
+                    sign_falcon_1024(&falcon_keypair().0, message, &mut StdRng::seed_from_u64(1))
+                        .unwrap()
+                }
+                SignatureScheme::Ecdsa_Secp256k1 => unimplemented!(),
+            }
+        }
+    }
+
+    impl TeeVmTransport for FakeTeeVm {
+        async fn public_keys(
+            &self,
+            vk: &[u8; 32],
+            signing_nonce: &[u8; 32],
+            schemes: BTreeSet<SignatureScheme>,
+        ) -> anyhow::Result<PublicKeyAttestation> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("public_keys".into(), *vk, *signing_nonce, None));
+            let keys: BTreeMap<SignatureScheme, Vec<u8>> = (schemes.into_iter())
+                .map(|scheme| (scheme, Self::key(scheme, vk, signing_nonce)))
+                .collect();
+            let message =
+                public_keys_attestation_message(vk, signing_nonce, &self.canister_id, &keys)
+                    .unwrap();
+            let attestation = sign_public_keys_attestation(
+                &falcon_keypair().0,
+                &message,
+                &mut StdRng::seed_from_u64(2),
+            )
+            .unwrap();
+            Ok(PublicKeyAttestation { keys, attestation })
+        }
+
+        async fn run_sealed(
+            &self,
+            vk: &[u8; 32],
+            private_input: &[u8],
+            schemes: BTreeSet<SignatureScheme>,
+            signing_nonce: &[u8; 32],
+            committed: Option<Vec<u8>>,
+        ) -> anyhow::Result<SealedRun> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("run".into(), *vk, *signing_nonce, committed.clone()));
+            let checked_spell = || {
+                let input: SpellProverInput = util::read(private_input).ok()?;
+                Some(to_serialized_pv(CURRENT_VERSION, vk, &input.spell))
+            };
+            let output = (self.outputs.lock().unwrap().get(vk).cloned())
+                .or(committed)
+                .or_else(checked_spell)
+                .ok_or_else(|| anyhow!("no output for module {}", hex::encode(vk)))?;
+            Ok(SealedRun {
+                signatures: (schemes.into_iter())
+                    .map(|scheme| (scheme, Self::sign(scheme, vk, signing_nonce, &output)))
+                    .collect(),
+                committed: output,
+            })
+        }
+    }
+
+    /// The `v16_charms` validator of `cardano/plutus.json`, built with a zero
+    /// `cardano_vkey_hash`.
+    pub fn v16_cardano_script() -> Vec<u8> {
+        let blueprint: Value =
+            serde_json::from_str(include_str!("../../cardano/plutus.json")).unwrap();
+        let validator = (blueprint["validators"].as_array().unwrap().iter())
+            .find(|v| v["title"] == "v16_charms.v16_charms.mint")
+            .unwrap();
+        hex::decode(validator["compiledCode"].as_str().unwrap()).unwrap()
+    }
+
+    /// Pins under which [`FakeTeeVm`] attestations and proofs verify.
+    pub fn pins() -> V16DeploymentPins {
+        let cardano_vkey = FakeTeeVm::ed25519_key(&[0x54; 32])
+            .verifying_key()
+            .to_bytes();
+        V16DeploymentPins {
+            attestation_key: Some(falcon_keypair().1.clone()),
+            spell_vk: Some([0x51; 32]),
+            v16_falcon_pubkey: Some(falcon_keypair().1.clone()),
+            scrolls_bitcoin_vk: Some([0x52; 32]),
+            scrolls_litecoin_vk: Some([0x53; 32]),
+            cardano_vk: Some([0x54; 32]),
+            cardano_vkey: Some(cardano_vkey),
+            cardano_vkey_hash: Some(*pallas_crypto::hash::Hasher::<224>::hash(&cardano_vkey)),
+            v16_cardano_script: Some(v16_cardano_script()),
+            eth_verifier_vk: Some([0x55; 32]),
+            eth_verifier_pubkey: Some(
+                FakeTeeVm::schnorr_keypair(&[0x55; 32], &NO_SIGNING_NONCE)
+                    .x_only_public_key()
+                    .0
+                    .serialize(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    pub fn prover() -> TeeVmSpellProver<FakeTeeVm> {
+        let pins = pins();
+        TeeVmSpellProver::new(FakeTeeVm::new(pins.teevm_canister_id()), pins)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_transport::*, *};
+    use charms_client::{NormalizedCharms, bitcoin_tx::BitcoinTx, tx::EnchantedTx};
+    use charms_data::{NativeOutput, TxId, UtxoId};
+
+    fn input(spell: NormalizedSpell, prev_txs: Vec<Tx>) -> SpellProverInput {
+        SpellProverInput {
+            self_spell_vk: [0; 32],
+            prev_txs,
+            spell,
+            tx_ins_beamed_source_utxos: Default::default(),
+            app_input: None,
+            v16_pubkey_attestation: None,
+            scroll_attestations: None,
+            scroll_chain: None,
+        }
+    }
+
+    fn funding_tx() -> bitcoin::Transaction {
+        bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(10_000),
+                script_pubkey: bitcoin::ScriptBuf::new(),
+            }],
+        }
+    }
+
+    fn plain_spell(prev: &Tx) -> NormalizedSpell {
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(prev.tx_id(), 0)]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 9_000,
+            dest: vec![0x51, 0x20],
+            content: None,
+        }]);
+        spell
+    }
+
+    #[tokio::test]
+    async fn the_spell_runs_sealed_under_spell_vk_and_returns_the_falcon_signature() {
+        let prover = prover();
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(funding_tx()));
+        let spell = plain_spell(&prev);
+        let public_values = to_serialized_pv(CURRENT_VERSION, &[0x51; 32], &spell);
+        prover
+            .transport
+            .outputs
+            .lock()
+            .unwrap()
+            .insert([0x51; 32], public_values.clone());
+
+        let proof = prover.prove(input(spell, vec![prev])).await.unwrap();
+        assert_eq!(proof.len(), 1280);
+        assert!(verify_falcon_1024(
+            &falcon_keypair().1,
+            &public_values,
+            &proof
+        ));
+        let calls = prover.transport.calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            vec!["run"],
+            "no v16 previous transaction, so no public_keys call"
+        );
+        assert_eq!(calls[0].1, [0x51; 32]);
+        assert_eq!(calls[0].2, [0; 32]);
+        assert_eq!(calls[0].3, None);
+    }
+
+    #[tokio::test]
+    async fn a_run_committing_other_public_values_is_rejected() {
+        let prover = prover();
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(funding_tx()));
+        prover
+            .transport
+            .outputs
+            .lock()
+            .unwrap()
+            .insert([0x51; 32], vec![1, 2, 3]);
+        let err = prover
+            .prove(input(plain_spell(&prev), vec![prev]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("other public values"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_incorrect_spell_never_reaches_teevm() {
+        let prover = prover();
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(funding_tx()));
+        let mut spell = plain_spell(&prev);
+        spell.tx.ins = Some(vec![UtxoId(TxId([7; 32]), 0)]);
+        prover.prove(input(spell, vec![prev])).await.unwrap_err();
+        assert!(prover.transport.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unpinned_keys_are_named() {
+        let prover = TeeVmSpellProver::new(
+            FakeTeeVm::new(PRODUCTION_TEEVM_CANISTER_ID_BYTES),
+            V16DeploymentPins::default(),
+        );
+        assert_eq!(
+            prover.spell_vk().unwrap_err().to_string(),
+            "SPELL_VK is not pinned"
+        );
+    }
+
+    #[test]
+    fn env_pins_override_the_compiled_pins() {
+        let pins = deployment_pins_from(|name| match name {
+            "CHARMS_V16_CARDANO_VK" => Some("44".repeat(32)),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(pins.cardano_vk, Some([0x44; 32]));
+        assert_eq!(pins.spell_vk.unwrap_or([0; 32]), charms_lib::SPELL_VK);
+        assert_eq!(
+            VerificationPins::from_deployment_pins(&pins),
+            charms_lib::compiled_pins()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_eth_verifier_signs_the_digest_of_the_proven_spell() {
+        let prover = prover();
+        let spell = NormalizedSpell::default();
+        let falcon_proof = vec![7; 1280];
+        let signature = prover
+            .sign_eth_proof(1, [0x33; 20], &spell, &falcon_proof)
+            .await
+            .unwrap();
+        let public_values = to_serialized_pv(CURRENT_VERSION, &[0x51; 32], &spell);
+        let digest = eth_verifier_digest(1, &[0x33; 20], &public_values, &falcon_proof);
+        let pubkey = FakeTeeVm::schnorr_keypair(&[0x55; 32], &[0; 32])
+            .x_only_public_key()
+            .0
+            .serialize();
+        assert!(verify_bip340(&pubkey, &digest, &signature));
+        let calls = prover.transport.calls.lock().unwrap();
+        assert_eq!(calls[0].1, [0x55; 32]);
+        assert_eq!(calls[0].3, Some(digest.to_vec()));
     }
 }

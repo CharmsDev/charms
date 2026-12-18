@@ -1,9 +1,12 @@
 use crate::cli::DestParams;
-use crate::tx::bitcoin_tx::decode_litecoin_address;
+use crate::spell::deployment_pins;
+use crate::tx::{bitcoin_tx::decode_litecoin_address, cardano_tx::v16_spend_address};
 use anyhow::{bail, ensure};
 use charms_client::{cardano_tx::proxy_script_hash, tx::Chain};
 use cml_core::serialization::RawBytesEncoding;
 use std::str::FromStr;
+
+const CARDANO_MAINNET: u8 = 1;
 
 pub fn dest(params: DestParams) -> anyhow::Result<()> {
     let has_addr = params.addr.is_some();
@@ -76,8 +79,16 @@ fn cardano_dest(addr: &str) -> anyhow::Result<Vec<u8>> {
     Ok(address.to_vec())
 }
 
+/// The v16 Scrolls spend address of the one app once `V16_CARDANO_SCRIPT` is pinned, or the
+/// pre-v16 proxy script address of the apps.
 fn dest_from_apps(apps: &[charms_data::App]) -> anyhow::Result<Vec<u8>> {
     ensure!(!apps.is_empty(), "--apps must not be empty");
+    if let Some(script) = deployment_pins()?.v16_cardano_script {
+        let [app] = apps else {
+            bail!("a v16 Scrolls spend address belongs to one app; pass one --apps");
+        };
+        return Ok(v16_spend_address(&script, app, CARDANO_MAINNET)?.to_raw_bytes());
+    }
 
     let app_refs: Vec<&charms_data::App> = apps.iter().collect();
     let (script_hash, _) = proxy_script_hash(&app_refs);

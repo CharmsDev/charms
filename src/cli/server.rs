@@ -1,7 +1,6 @@
 use crate::{
     cli::ServerConfig,
-    spell::{ProveRequest, ProveSpellTx, ProveSpellTxImpl},
-    utils::TRANSIENT_PROVER_FAILURE,
+    spell::{ProveRequest, ProveSpellTxImpl, TeeVmTransport, is_teevm_failure},
 };
 use anyhow::Result;
 use axum::{
@@ -18,9 +17,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{sync::Arc, time::Duration};
 use tower_http::cors::{Any, CorsLayer};
 
-pub struct Server {
+pub struct Server<T> {
     pub config: ServerConfig,
-    pub prover: Arc<ProveSpellTxImpl>,
+    pub prover: Arc<ProveSpellTxImpl<T>>,
 }
 
 /// Creates a permissive CORS configuration layer for the API server.
@@ -124,8 +123,8 @@ impl<T: Serialize> IntoResponse for Flexible<T> {
     }
 }
 
-impl Server {
-    pub fn new(config: ServerConfig, prover: ProveSpellTxImpl) -> Self {
+impl<T: TeeVmTransport + 'static> Server<T> {
+    pub fn new(config: ServerConfig, prover: ProveSpellTxImpl<T>) -> Self {
         let prover = Arc::new(prover);
         Self { config, prover }
     }
@@ -136,7 +135,7 @@ impl Server {
         // Build router with CORS middleware
         let app = Router::new();
         let app = app
-            .route("/spells/prove", post(prove_spell))
+            .route("/spells/prove", post(prove_spell::<T>))
             .with_state(self.prover.clone())
             .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
             .route("/ready", get(|| async { "OK" }))
@@ -154,15 +153,16 @@ impl Server {
 
 // #[axum_macros::debug_handler]
 #[tracing::instrument(level = "debug", skip_all)]
-async fn prove_spell(
-    State(prover): State<Arc<ProveSpellTxImpl>>,
+async fn prove_spell<T: TeeVmTransport>(
+    State(prover): State<Arc<ProveSpellTxImpl<T>>>,
     Flexible(payload, format): Flexible<ProveRequest>,
 ) -> Result<Flexible<Vec<Tx>>, (StatusCode, String)> {
     let result = prover.prove_spell_tx(payload).await.map_err(|e| {
-        if e.to_string().contains(TRANSIENT_PROVER_FAILURE) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        (StatusCode::BAD_REQUEST, e.to_string())
+        let status = match is_teevm_failure(&e) {
+            true => StatusCode::INTERNAL_SERVER_ERROR,
+            false => StatusCode::BAD_REQUEST,
+        };
+        (status, format!("{e:#}"))
     })?;
     Ok(Flexible(result, format))
 }

@@ -253,7 +253,6 @@ fn spell_from_abi(spell: &CharmsSpell) -> Result<NormalizedSpell> {
         },
         app_public_inputs,
         versioned_apps,
-        mock: false,
     })
 }
 
@@ -487,6 +486,7 @@ mod tests {
             anchor: Some([9; 32]),
             spell: util::write(&creator_spell).unwrap(),
             proof: Vec::new(),
+            spell_vk: None,
             caller: None,
             salt: None,
             signature: None,

@@ -1,113 +1,48 @@
+//! Proves a [`ProveRequest`] on teeVM and builds the hosting chain's transaction.
+
 use super::{
-    prove::{Prove, clear_inputs_and_coins},
-    request::{CharmsFee, ProveRequest},
+    prove::{TeeVmSpellProver, TeeVmTransport, clear_inputs_and_coins},
+    request::ProveRequest,
+    validate::validate_prove_request,
 };
-#[cfg(feature = "prover")]
-use crate::tx::scrolls_bitcoin;
-#[cfg(not(feature = "prover"))]
-use crate::utils::retry;
-use crate::{
-    cli::{charms_fee_settings, prove_impl},
-    tx::{bitcoin_tx, cardano_tx},
+use crate::tx::{
+    bitcoin_tx,
+    cardano_tx::{self, V16Cardano},
+    scrolls_bitcoin,
 };
-use anyhow::{bail, ensure};
+use anyhow::anyhow;
 use charms_client::{
-    NormalizedSpell, SignedScrollOutputs,
+    SpellProverInput, attested_pins,
+    bitcoin_tx::{BitcoinTx, LitecoinTx},
+    cardano_tx::CardanoTx,
+    ethereum_tx::{hosting_chain, record_with_proof},
+    scrolls::is_coinbase_hosted_spell,
     tx::{Chain, Tx, by_txid},
 };
-use charms_data::util;
-#[cfg(feature = "prover")]
-use redis::AsyncCommands;
-#[cfg(feature = "prover")]
-use redis_macros::{FromRedisValue, ToRedisArgs};
-#[cfg(not(feature = "prover"))]
-use reqwest::Client;
-#[cfg(feature = "prover")]
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::future::Future;
-#[cfg(feature = "prover")]
-use std::time::Duration;
+use charms_data::{AppInput, util};
+use cml_chain::address::Address;
 
-pub use charms_client::CHARMS_PROVE_API_URL;
-
-pub trait ProveSpellTx: Send + Sync {
-    fn new(mock: bool) -> Self;
-
-    fn prove_spell_tx(
-        &self,
-        prove_request: ProveRequest,
-    ) -> impl Future<Output = anyhow::Result<Vec<Tx>>>;
+pub struct ProveSpellTxImpl<T> {
+    pub prover: TeeVmSpellProver<T>,
 }
 
-pub struct ProveSpellTxImpl {
-    pub mock: bool,
-
-    pub charms_fee_settings: Option<CharmsFee>,
-    pub charms_prove_api_url: String,
-
-    #[cfg(feature = "prover")]
-    pub cache_client: Option<(redis::Client, rslock::LockManager)>,
-
-    pub prover: Box<dyn Prove>,
-    #[cfg(not(feature = "prover"))]
-    pub client: Client,
-}
-
-#[cfg(feature = "prover")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RequestData {
-    committed_data_hash: [u8; 32],
-}
-
-#[cfg(feature = "prover")]
-#[derive(Clone, Debug, Serialize, Deserialize, FromRedisValue, ToRedisArgs)]
-pub enum ProofState {
-    Processing {
-        request_data: RequestData,
-    },
-    Done {
-        request_data: RequestData,
-        result: Vec<Tx>,
-    },
-}
-
-pub fn committed_data_hash(normalized_spell: &NormalizedSpell) -> anyhow::Result<[u8; 32]> {
-    let bytes =
-        util::write(&normalized_spell).context("Failed to serialize normalized spell for hash")?;
-    Ok(Sha256::digest(&bytes).into())
-}
-
-use anyhow::Context;
-
-impl ProveSpellTxImpl {
-    /// Fill the Scrolls scriptPubKey map from the canister, validate the
-    /// resulting `ProveRequest`, and produce the proof. Called only on cache
-    /// miss (or when caching is disabled).
-    #[cfg(feature = "prover")]
-    async fn fill_validate_and_prove(
-        &self,
-        mut prove_request: ProveRequest,
-    ) -> anyhow::Result<Vec<Tx>> {
-        let scroll_outputs =
-            scrolls_bitcoin::fill_scroll_outputs(&mut prove_request.spell, prove_request.chain)
-                .await?;
-        let (app_cycles, verified) =
-            self.validate_prove_request(&mut prove_request, scroll_outputs.as_ref())?;
-        ensure!(verified, "spell verification failed");
-        self.do_prove_spell_tx(prove_request, app_cycles, scroll_outputs)
-            .await
+impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
+    pub fn new(prover: TeeVmSpellProver<T>) -> Self {
+        Self { prover }
     }
 
-    pub(super) async fn do_prove_spell_tx(
-        &self,
-        prove_request: ProveRequest,
-        app_cycles: u64,
-        scroll_outputs: Option<SignedScrollOutputs>,
-    ) -> anyhow::Result<Vec<Tx>> {
-        let total_app_cycles = app_cycles;
+    #[tracing::instrument(level = "info", skip_all)]
+    pub async fn prove_spell_tx(&self, mut prove_request: ProveRequest) -> anyhow::Result<Vec<Tx>> {
+        let prover = &self.prover;
+        let spell_vk = prover.spell_vk()?;
+        let attestation = prover
+            .v16_pubkey_attestation(&prove_request.prev_txs)
+            .await?;
+        let pins = attested_pins(&prover.verification_pins(), &spell_vk, attestation.as_ref())?;
+        validate_prove_request(&mut prove_request, &spell_vk, &pins)?;
+
         let ProveRequest {
-            spell: norm_spell,
+            spell: mut norm_spell,
             app_private_inputs,
             tx_ins_beamed_source_utxos,
             binaries,
@@ -118,328 +53,196 @@ impl ProveSpellTxImpl {
             chain,
             collateral_utxo,
         } = prove_request;
-
-        charms_client::ensure_ethereum_prev_txs_admissible(&norm_spell, &prev_txs)?;
-        charms_client::ensure_requested_chain_matches_host(chain, &norm_spell, &prev_txs)?;
-        if chain == Chain::Ethereum {
-            charms_client::ethereum_tx::ensure_ethereum_output_coins(&norm_spell)?;
-        }
-        let ethereum_host = if chain == Chain::Ethereum {
-            Some(charms_client::ethereum_tx::hosting_chain(
-                &norm_spell,
-                &prev_txs,
-            )?)
-        } else {
-            None
-        };
-        if chain == Chain::Cardano && collateral_utxo.is_none() {
-            bail!("Collateral UTXO is required for Cardano spells");
-        }
-
         let prev_txs_by_id = by_txid(&prev_txs);
-
-        let (committed_spell, proof, proof_app_cycles) = self.prover.prove(
-            norm_spell.clone(),
-            binaries,
-            app_signatures,
+        let app_input = (!binaries.is_empty()).then(|| AppInput {
+            app_binaries: binaries,
             app_private_inputs,
+            app_signatures,
+        });
+        let mut input = SpellProverInput {
+            self_spell_vk: spell_vk,
             prev_txs,
+            spell: Default::default(),
             tx_ins_beamed_source_utxos,
-            scroll_outputs,
-        )?;
-
-        let total_cycles = if !self.mock {
-            total_app_cycles
-        } else {
-            proof_app_cycles // mock prover computes app run cycles
+            app_input,
+            v16_pubkey_attestation: attestation,
+            scroll_attestations: None,
+            scroll_chain: None,
         };
-
-        tracing::info!("proof generated. total app cycles: {}", total_cycles);
-
-        let charms_fee = self.charms_fee_settings.clone();
 
         match chain {
             Chain::Bitcoin | Chain::Litecoin => {
-                let truncated = clear_inputs_and_coins(committed_spell);
-                let spell_data = util::write(&(&truncated, &proof))?;
-                let txs = bitcoin_tx::make_transactions(
+                input.scroll_attestations = scrolls_bitcoin::fill_scroll_outputs(
+                    &prover.transport,
+                    &prover.pins,
+                    &mut norm_spell,
+                    chain,
+                )
+                .await?;
+                input.scroll_chain = is_coinbase_hosted_spell(&norm_spell).then_some(chain);
+                input.spell = norm_spell.clone();
+                let proof = prover.prove(input).await?;
+                let spell_data = util::write(&(clear_inputs_and_coins(norm_spell.clone()), proof))?;
+                let tx = bitcoin_tx::make_transaction(
                     chain,
                     &norm_spell,
                     &change_address,
                     &prev_txs_by_id,
                     &spell_data,
                     fee_rate,
-                    charms_fee,
-                    total_cycles,
-                    self.mock,
                 )?;
-                Ok(txs)
-            }
-            Chain::Ethereum => {
-                let Some((chain_id, charms)) = ethereum_host else {
-                    bail!("an Ethereum spell needs the record that created its first input");
+                let mut inner = match &tx {
+                    Tx::Bitcoin(tx) => tx.inner().clone(),
+                    Tx::Litecoin(tx) => tx.inner().clone(),
+                    _ => unreachable!("make_transaction builds Bitcoin and Litecoin transactions"),
                 };
-                let record = charms_client::ethereum_tx::record_with_proof(
-                    &committed_spell,
-                    proof,
-                    chain_id,
-                    charms,
-                )?;
-                Ok(vec![Tx::Ethereum(record)])
-            }
-            Chain::Cardano => {
-                let truncated = clear_inputs_and_coins(committed_spell);
-                let spell_data = util::write(&(&truncated, &proof))?;
-                let txs = cardano_tx::make_transactions(
-                    &norm_spell,
-                    &change_address,
-                    &spell_data,
+                scrolls_bitcoin::sign_scrolls_inputs(
+                    &prover.transport,
+                    &prover.pins,
+                    chain,
+                    &mut inner,
                     &prev_txs_by_id,
-                    None,
-                    charms_fee,
-                    total_cycles,
-                    collateral_utxo,
                 )
                 .await?;
-                Ok(txs)
+                Ok(vec![match chain {
+                    Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(inner)),
+                    _ => Tx::Litecoin(LitecoinTx::new(inner).into()),
+                }])
+            }
+            Chain::Cardano => {
+                let v16 = V16Cardano::from_pins(&prover.pins)?;
+                cardano_tx::fill_v16_coin_contents(&mut norm_spell, v16.v16_cardano_script)?;
+                let plan =
+                    cardano_tx::plan_v16(&norm_spell, &prev_txs_by_id, v16.v16_cardano_script)?;
+                let change_address = Address::from_bech32(&change_address)
+                    .map_err(|e| anyhow!("invalid Cardano change address: {e}"))?
+                    .to_raw_bytes()
+                    .to_vec();
+                let build = |datum| {
+                    cardano_tx::from_v16_spell(
+                        &norm_spell,
+                        &plan,
+                        datum,
+                        &prev_txs_by_id,
+                        &change_address,
+                        collateral_utxo.as_ref(),
+                        &v16,
+                    )
+                };
+                if plan.plain_transfer {
+                    return Ok(vec![Tx::Cardano(CardanoTx::Simple(build(None)?))]);
+                }
+                input.spell = norm_spell.clone();
+                let proof = prover.prove(input).await?;
+                let tx = build(Some(cardano_tx::v16_datum(&norm_spell, &proof)?))?;
+                let signed = cardano_tx::sign_cardano_tx(
+                    &prover.transport,
+                    &prover.pins,
+                    &tx,
+                    &prev_txs_by_id,
+                )
+                .await?;
+                Ok(vec![Tx::Cardano(CardanoTx::Simple(signed))])
+            }
+            Chain::Ethereum => {
+                let (chain_id, charms) = hosting_chain(&norm_spell, &input.prev_txs)?;
+                input.spell = norm_spell.clone();
+                let falcon_proof = prover.prove(input).await?;
+                let schnorr = prover
+                    .sign_eth_proof(chain_id, charms, &norm_spell, &falcon_proof)
+                    .await?;
+                let proof = [schnorr.as_slice(), &falcon_proof].concat();
+                let record = record_with_proof(&norm_spell, proof, chain_id, charms, spell_vk)?;
+                Ok(vec![Tx::Ethereum(record)])
             }
         }
     }
 }
 
-impl ProveSpellTx for ProveSpellTxImpl {
-    #[tracing::instrument(level = "info")]
-    fn new(mock: bool) -> Self {
-        let charms_fee_settings = charms_fee_settings();
-
-        let charms_prove_api_url = std::env::var("CHARMS_PROVE_API_URL")
-            .ok()
-            .unwrap_or(CHARMS_PROVE_API_URL.to_string());
-        tracing::info!(charms_prove_api_url);
-
-        let prover = prove_impl(mock);
-
-        #[cfg(feature = "prover")]
-        let cache_client: Option<(_, _)> = {
-            std::env::var("REDIS_URL").ok().and_then(|redis_url| {
-                match redis::Client::open(redis_url) {
-                    Ok(redis_client) => {
-                        let lock_manager =
-                            rslock::LockManager::from_clients(vec![redis_client.clone()]);
-                        Some((redis_client, lock_manager))
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to create Redis client, caching disabled: {}", e);
-                        None
-                    }
-                }
-            })
-        };
-
-        #[cfg(not(feature = "prover"))]
-        let client = Client::builder()
-            .use_rustls_tls() // avoids system OpenSSL issues
-            .http2_prior_knowledge()
-            .http2_adaptive_window(true)
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("HTTP client should be created successfully");
-
-        Self {
-            mock,
-            charms_fee_settings,
-            charms_prove_api_url,
-            #[cfg(feature = "prover")]
-            cache_client,
-            prover,
-            #[cfg(not(feature = "prover"))]
-            client,
-        }
-    }
-
-    #[cfg(feature = "prover")]
-    async fn prove_spell_tx(&self, prove_request: ProveRequest) -> anyhow::Result<Vec<Tx>> {
-        // Cache key is computed from the request as received -- *before* the
-        // Scrolls scriptPubKey fill-in. Filling is deterministic in
-        // (tx_in_0, out_is), so any later request with the same content hash
-        // would derive the same scriptPubKeys and produce the same proof;
-        // hashing the pre-fill spell lets a cache hit skip both the IC
-        // canister round-trip (`fill_scroll_outputs`) and the proving step.
-        if let Some((cache_client, lock_manager)) = self.cache_client.as_ref() {
-            let committed_data_hash = committed_data_hash(&prove_request.spell)?;
-            let request_key = hex::encode(committed_data_hash);
-            let lock_key = format!("LOCK_{}", request_key.as_str());
-
-            let mut con = cache_client.get_multiplexed_async_connection().await?;
-
-            match con.get(request_key.as_str()).await? {
-                Some(ProofState::Done { result, .. }) => Ok(result),
-                _ => {
-                    const LOCK_TTL: Duration = Duration::from_secs(600);
-
-                    let lock = lock_manager
-                        .acquire_no_guard(lock_key.as_bytes(), LOCK_TTL)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("failed to acquire lock: {e}"))?;
-
-                    // Check cache again after acquiring lock (another worker may have finished)
-                    let result: anyhow::Result<Vec<Tx>> = async {
-                        match con.get(request_key.as_str()).await? {
-                            Some(ProofState::Done { result, .. }) => return Ok(result),
-                            _ => {}
-                        };
-
-                        let _: () = con
-                            .set(
-                                request_key.as_str(),
-                                ProofState::Processing {
-                                    request_data: RequestData {
-                                        committed_data_hash,
-                                    },
-                                },
-                            )
-                            .await?;
-
-                        // Nothing in the cache and we own the lock: do the
-                        // expensive work. The IC canister call happens here so
-                        // it's only paid when neither the pre-lock nor the
-                        // post-lock cache check found a result.
-                        let r: Vec<Tx> = self.fill_validate_and_prove(prove_request).await?;
-
-                        let _: () = con
-                            .set(
-                                request_key.as_str(),
-                                ProofState::Done {
-                                    request_data: RequestData {
-                                        committed_data_hash,
-                                    },
-                                    result: r.clone(),
-                                },
-                            )
-                            .await?;
-
-                        Ok(r)
-                    }
-                    .await;
-
-                    lock_manager.unlock(&lock).await;
-
-                    // TODO save permanent error to the cache
-
-                    Ok(result?)
-                }
-            }
-        } else {
-            self.fill_validate_and_prove(prove_request).await
-        }
-    }
-
-    #[cfg(not(feature = "prover"))]
-    #[tracing::instrument(level = "info", skip_all)]
-    async fn prove_spell_tx(&self, mut prove_request: ProveRequest) -> anyhow::Result<Vec<Tx>> {
-        // Client preflight: don't call the canister. `coins[i].dest` for any
-        // Scrolls output is `vec![]`; `is_correct` returns `Ok(false)` and we
-        // tolerate it. The prover server runs `fill_scroll_outputs` and the
-        // strict version of this check before producing the proof.
-        let (app_cycles, verified) = self.validate_prove_request(&mut prove_request, None)?;
-        if !verified {
-            tracing::info!(
-                "spell has Scrolls outputs awaiting binding; the prover server will \
-                 fill `coins[i].dest` and the signed scriptPubKey map"
-            );
-        }
-        if self.mock {
-            // Local mock proving runs the spell-checker SP1 binary, which strictly
-            // requires the signed scriptPubKey map. Mock-proving a Bitcoin spell
-            // with Scrolls outputs from the client without canister access is not
-            // supported -- run a local prover server (`charms server`) for that.
-            ensure!(
-                verified,
-                "mock proving locally requires the signed scriptPubKey map; \
-                 run a prover server (`charms server`) for Bitcoin Scrolls spells"
-            );
-            return Self::do_prove_spell_tx(self, prove_request, app_cycles, None).await;
-        }
-
-        let response = retry(0, || async {
-            let cbor_body = util::write(&prove_request)?;
-            let response = self
-                .client
-                .post(&self.charms_prove_api_url)
-                .header("Content-Type", "application/cbor")
-                .body(cbor_body)
-                .send()
-                .await?;
-            if response.status().is_server_error() {
-                bail!("server error: {}", response.status());
-            }
-            Ok(response)
-        })
-        .await?;
-        if response.status().is_client_error() {
-            let status = response.status();
-            let body = response.text().await?;
-            bail!("client error: {}: {}", status, body);
-        }
-        let bytes = response.bytes().await?;
-        let txs: Vec<Tx> = util::read(&bytes[..])?;
-        Ok(txs)
-    }
+/// Whether `err` came from a teeVM call rather than from the request.
+pub fn is_teevm_failure(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string() == super::prove::TEEVM_CALL_FAILED)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spell::ProveSpellTx;
-    use charms_client::{
-        NormalizedSpell,
-        ethereum_tx::EthereumTx,
-        request::ProveRequest,
-        tx::{Chain, EnchantedTx, Tx},
+    use crate::spell::prove::{
+        test_transport::{FakeTeeVm, pins, prover},
+        verify_bip340,
     };
+    use bitcoin::{Amount, Network, ScriptBuf, TxIn, TxOut, WPubkeyHash, hashes::Hash};
+    use charms_client::{
+        NormalizedCharms, NormalizedSpell, VerificationPins,
+        ethereum_tx::{EthereumTx, PlaceholderRequest, eth_verifier_digest, plan_placeholder},
+        scrolls::{scrolls_p2tr_script_pubkey, scrolls_signing_nonce},
+        tx::{EnchantedTx, to_serialized_pv},
+    };
+    use charms_data::{NativeOutput, UtxoId};
+    use charms_teevm::crypto::FALCON_1024_SIG_LEN;
+    use std::collections::BTreeSet;
 
-    #[tokio::test]
-    async fn ethereum_history_does_not_reach_the_prover() {
-        let prover = ProveSpellTxImpl::new(false);
-        let request = ProveRequest {
-            spell: NormalizedSpell::default(),
+    const SPELL_VK: [u8; 32] = [0x51; 32];
+
+    fn request(spell: NormalizedSpell, prev_txs: Vec<Tx>, chain: Chain) -> ProveRequest {
+        ProveRequest {
+            spell,
             app_private_inputs: Default::default(),
             tx_ins_beamed_source_utxos: Default::default(),
             binaries: Default::default(),
             app_signatures: Default::default(),
-            prev_txs: vec![Tx::Ethereum(EthereumTx {
-                chain_id: 1,
-                charms: [3; 20],
-                anchor: Some([1; 32]),
-                spell: Vec::new(),
-                proof: Vec::new(),
-                caller: None,
-                salt: None,
-                signature: None,
-                input_sources: Vec::new(),
-            })],
+            prev_txs,
             change_address: "addr".to_string(),
             fee_rate: 1.0,
-            chain: Chain::Cardano,
+            chain,
             collateral_utxo: None,
-        };
-        let Tx::Ethereum(record) = &request.prev_txs[0] else {
-            unreachable!("the fixture is an Ethereum record");
+        }
+    }
+
+    fn prove_spell_tx() -> ProveSpellTxImpl<FakeTeeVm> {
+        ProveSpellTxImpl::new(prover())
+    }
+
+    /// teeVM may have been asked for public keys, but ran nothing.
+    fn assert_never_ran(prove_spell_tx: &ProveSpellTxImpl<FakeTeeVm>) {
+        let calls = prove_spell_tx.prover.transport.calls.lock().unwrap();
+        assert!(calls.iter().all(|call| call.0 != "run"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn ethereum_history_does_not_reach_the_prover() {
+        let record = EthereumTx {
+            chain_id: 1,
+            charms: [3; 20],
+            anchor: Some([1; 32]),
+            spell: Vec::new(),
+            proof: Vec::new(),
+            spell_vk: None,
+            caller: None,
+            salt: None,
+            signature: None,
+            input_sources: Vec::new(),
         };
         let expected = format!(
             "Ethereum previous transaction {} is not final and did not \
              create an input or reference of an Ethereum-hosted spell",
             record.tx_id()
         );
-        let err = prover
-            .do_prove_spell_tx(request, 0, None)
+        let prove_spell_tx = prove_spell_tx();
+        let err = prove_spell_tx
+            .prove_spell_tx(request(
+                NormalizedSpell::default(),
+                vec![Tx::Ethereum(record)],
+                Chain::Cardano,
+            ))
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), expected);
+        assert_never_ran(&prove_spell_tx);
     }
 
-    #[tokio::test]
-    async fn an_ethereum_hosted_spell_does_not_reach_a_cardano_prover() {
+    fn ethereum_hosted(amount: u64) -> (NormalizedSpell, Vec<Tx>) {
         let mut salt = [0u8; 32];
         salt[31] = 9;
         let carried: NormalizedSpell = serde_yaml::from_str(
@@ -455,9 +258,9 @@ app_public_inputs: {}
 "#,
         )
         .unwrap();
-        let plan = charms_client::ethereum_tx::plan_placeholder(
+        let plan = plan_placeholder(
             &carried,
-            &charms_client::ethereum_tx::PlaceholderRequest {
+            &PlaceholderRequest {
                 chain_id: 1,
                 charms: [0x33; 20],
                 caller: [0x11; 20],
@@ -470,92 +273,146 @@ app_public_inputs: {}
         spell.tx.ins = Some(vec![charms_data::UtxoId(plan.record.tx_id(), 0)]);
         spell.tx.outs = vec![charms_client::NormalizedCharms::new()];
         spell.tx.coins = Some(vec![charms_data::NativeOutput {
-            amount: 0,
+            amount,
             dest: vec![1; 20],
             content: None,
         }]);
-        let prover = ProveSpellTxImpl::new(false);
-        let err = prover
-            .do_prove_spell_tx(
-                ProveRequest {
-                    spell,
-                    app_private_inputs: Default::default(),
-                    tx_ins_beamed_source_utxos: Default::default(),
-                    binaries: Default::default(),
-                    app_signatures: Default::default(),
-                    prev_txs: vec![Tx::Ethereum(plan.record)],
-                    change_address: "addr".to_string(),
-                    fee_rate: 1.0,
-                    chain: Chain::Cardano,
-                    collateral_utxo: None,
-                },
-                0,
-                None,
-            )
+        (spell, vec![Tx::Ethereum(plan.record)])
+    }
+
+    #[tokio::test]
+    async fn an_ethereum_hosted_spell_does_not_reach_a_cardano_prover() {
+        let (spell, prev_txs) = ethereum_hosted(0);
+        let prove_spell_tx = prove_spell_tx();
+        let err = prove_spell_tx
+            .prove_spell_tx(request(spell, prev_txs, Chain::Cardano))
             .await
             .unwrap_err();
         assert_eq!(
             err.to_string(),
             "spell is hosted on ethereum but the requested chain is cardano"
         );
+        assert_never_ran(&prove_spell_tx);
     }
 
     #[tokio::test]
     async fn a_bad_ethereum_output_does_not_reach_the_prover() {
-        let mut salt = [0u8; 32];
-        salt[31] = 9;
-        let carried: NormalizedSpell = serde_yaml::from_str(
-            r#"
-version: 16
-tx:
-  outs:
-    - {}
-  coins:
-    - amount: 0
-      dest: "0102030405060708090a0b0c0d0e0f1011121314"
-app_public_inputs: {}
-"#,
-        )
-        .unwrap();
-        let plan = charms_client::ethereum_tx::plan_placeholder(
-            &carried,
-            &charms_client::ethereum_tx::PlaceholderRequest {
-                chain_id: 1,
-                charms: [0x33; 20],
-                caller: [0x11; 20],
-                salt,
-                nonce: None,
-            },
-        )
-        .unwrap();
-        let mut spell = NormalizedSpell::default();
-        spell.tx.ins = Some(vec![charms_data::UtxoId(plan.record.tx_id(), 0)]);
-        spell.tx.outs = vec![charms_client::NormalizedCharms::new()];
-        spell.tx.coins = Some(vec![charms_data::NativeOutput {
-            amount: 1,
-            dest: vec![1; 20],
-            content: None,
-        }]);
-        let prover = ProveSpellTxImpl::new(false);
-        let err = prover
-            .do_prove_spell_tx(
-                ProveRequest {
-                    spell,
-                    app_private_inputs: Default::default(),
-                    tx_ins_beamed_source_utxos: Default::default(),
-                    binaries: Default::default(),
-                    app_signatures: Default::default(),
-                    prev_txs: vec![Tx::Ethereum(plan.record)],
-                    change_address: "addr".to_string(),
-                    fee_rate: 1.0,
-                    chain: Chain::Ethereum,
-                    collateral_utxo: None,
-                },
-                0,
-                None,
-            )
+        let (spell, prev_txs) = ethereum_hosted(1);
+        let prove_spell_tx = prove_spell_tx();
+        let err = prove_spell_tx
+            .prove_spell_tx(request(spell, prev_txs, Chain::Ethereum))
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "coins[0].amount must be 0");
+        assert_never_ran(&prove_spell_tx);
+    }
+
+    fn p2wpkh(byte: u8) -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([byte; 20]))
+    }
+
+    #[tokio::test]
+    async fn a_bitcoin_spell_with_a_scrolls_output_is_proven_built_and_verifies() {
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: p2wpkh(1),
+            }],
+        }));
+        let first_input = UtxoId(prev.tx_id(), 0);
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![first_input.clone()]);
+        spell.tx.outs = vec![NormalizedCharms::new(); 2];
+        spell.tx.coins = Some(vec![
+            NativeOutput {
+                amount: 40_000,
+                dest: p2wpkh(2).to_bytes(),
+                content: None,
+            },
+            NativeOutput {
+                amount: 20_000,
+                dest: Vec::new(),
+                content: None,
+            },
+        ]);
+        spell.tx.scrolls = Some(BTreeSet::from([1]));
+        let mut request = request(spell, vec![prev], Chain::Bitcoin);
+        request.change_address = bitcoin::Address::from_script(&p2wpkh(3), Network::Regtest)
+            .unwrap()
+            .to_string();
+        request.fee_rate = 2.0;
+
+        let txs = prove_spell_tx().prove_spell_tx(request).await.unwrap();
+
+        let [Tx::Bitcoin(tx)] = txs.as_slice() else {
+            panic!("one Bitcoin transaction: {txs:?}");
+        };
+        let outputs = &tx.inner().output;
+        assert_eq!(outputs.len(), 4, "coins, then the spell, then change");
+        assert_eq!(outputs[0].script_pubkey, p2wpkh(2));
+        let scroll_key =
+            FakeTeeVm::schnorr_keypair(&[0x52; 32], &scrolls_signing_nonce(&first_input, 1))
+                .x_only_public_key()
+                .0;
+        assert_eq!(
+            outputs[1].script_pubkey,
+            scrolls_p2tr_script_pubkey(&scroll_key)
+        );
+        assert!(outputs[2].script_pubkey.is_op_return());
+        assert_eq!(outputs[3].script_pubkey, p2wpkh(3));
+        let verified = Tx::Bitcoin(tx.clone())
+            .extract_and_verify_spell_with_pins(
+                &SPELL_VK,
+                &VerificationPins::from_deployment_pins(&pins()),
+            )
+            .unwrap();
+        assert_eq!(verified.tx.ins, Some(vec![first_input]));
+        assert_eq!(verified.tx.scrolls, Some(BTreeSet::from([1])));
+    }
+
+    #[tokio::test]
+    async fn an_ethereum_proof_is_the_eth_verifier_schnorr_then_the_falcon_proof() {
+        let (spell, prev_txs) = ethereum_hosted(0);
+
+        let txs = prove_spell_tx()
+            .prove_spell_tx(request(spell, prev_txs, Chain::Ethereum))
+            .await
+            .unwrap();
+
+        let [Tx::Ethereum(record)] = txs.as_slice() else {
+            panic!("one Ethereum record: {txs:?}");
+        };
+        assert_eq!(record.proof.len(), 64 + FALCON_1024_SIG_LEN);
+        assert_eq!(record.proof.len(), 1344);
+        let (schnorr, falcon) = record.proof.split_at(64);
+        let proven = record.decode().unwrap();
+        let digest = eth_verifier_digest(
+            record.chain_id,
+            &record.charms,
+            &to_serialized_pv(16, &SPELL_VK, &proven),
+            falcon,
+        );
+        let eth_verifier = pins().eth_verifier_pubkey.unwrap();
+        assert!(verify_bip340(
+            &eth_verifier,
+            &digest,
+            schnorr.try_into().unwrap()
+        ));
+        Tx::Ethereum(record.clone())
+            .extract_and_verify_spell_with_pins(
+                &SPELL_VK,
+                &VerificationPins::from_deployment_pins(&pins()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn teevm_failures_are_told_apart_from_bad_requests() {
+        let teevm = anyhow!("canister rejected").context(crate::spell::prove::TEEVM_CALL_FAILED);
+        assert!(is_teevm_failure(&teevm.context("proving")));
+        assert!(!is_teevm_failure(&anyhow!("coins[0].amount must be 0")));
     }
 }

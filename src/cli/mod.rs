@@ -1,32 +1,33 @@
 pub mod app;
+#[cfg(feature = "native")]
 pub mod server;
 pub mod spell;
+pub mod teevm;
 pub mod tx;
 pub mod util;
 pub mod wallet;
 
+#[cfg(feature = "native")]
+use crate::cli::spell::Prove;
 use crate::{
     cli::{
-        server::Server,
-        spell::{Check, Prove, SpellCli},
+        spell::{Check, SpellCli},
         wallet::{List, WalletCli},
     },
-    spell::{CharmsFee, MockProver, ProveSpellTx, ProveSpellTxImpl},
-    tx::bitcoin_tx::decode_litecoin_address,
     utils,
-    utils::{BoxedSP1Prover, block_on},
 };
-#[cfg(feature = "prover")]
-use crate::{spell::Prover, utils::Shared};
-use bitcoin::{Address, Network};
+use anyhow::bail;
 use charms_app_runner::AppRunner;
 use charms_client::tx::Chain;
-use charms_data::{App, check};
+use charms_data::App;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{CompleteEnv, Shell, generate};
 use serde::Serialize;
-use sp1_sdk::{CpuProver, NetworkProver, ProverClient, install::try_install_circuit_artifacts};
-use std::{io, net::IpAddr, path::PathBuf, str::FromStr, sync::Arc};
+use std::{io, net::IpAddr, path::PathBuf};
+
+/// Why a build without the `native` feature cannot run a command.
+const NEEDS_ICP: &str = "this command calls teeVM on the Internet Computer, which this build \
+                         cannot reach; use a native build of charms";
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +50,23 @@ pub struct ServerConfig {
     /// Port to listen on.
     #[arg(long, default_value = "17784")]
     port: u16,
+
+    #[command(flatten)]
+    teevm: TeeVmParams,
+}
+
+/// How to reach teeVM.
+#[derive(Args, Clone, Debug, Default)]
+pub struct TeeVmParams {
+    /// ICP identity PEM file (secp256k1, Ed25519 or P-256) that calls teeVM. teeVM refuses the
+    /// anonymous principal.
+    #[arg(long, env = "CHARMS_ICP_IDENTITY")]
+    identity: Option<PathBuf>,
+
+    /// teeVM canister ID. Defaults to the pinned canister (`tacke-5iaaa-aaaay-aae4q-cai` in
+    /// production).
+    #[arg(long)]
+    teevm_canister: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -78,6 +96,12 @@ pub enum Commands {
     Wallet {
         #[command(subcommand)]
         command: WalletCommands,
+    },
+
+    /// Create teeVM developer keys and sign teeVM module deploys.
+    Teevm {
+        #[command(subcommand)]
+        command: TeevmCommands,
     },
 
     /// Generate shell completion scripts (static).
@@ -271,13 +295,13 @@ pub struct SpellProveParams {
     )]
     max_priority_fee_per_gas: Option<u128>,
 
-    /// Use mock mode (skip proof generation).
-    #[arg(long, default_value = "false", hide_env = true)]
-    mock: bool,
-
-    /// Collateral UTXO for Cardano transactions, as txid:vout (required for --chain cardano).
+    /// Collateral UTXO, as txid:vout, for a Cardano transaction that mints, burns or spends
+    /// from a v16 script. A plain transfer needs none.
     #[arg(long, alias = "collateral")]
     collateral_utxo: Option<String>,
+
+    #[command(flatten)]
+    teevm: TeeVmParams,
 }
 
 #[derive(Args)]
@@ -313,17 +337,6 @@ pub struct SpellCheckParams {
     /// Target chain.
     #[arg(long, default_value = "bitcoin")]
     chain: Chain,
-
-    /// Use mock mode (skip proof generation).
-    #[arg(long, default_value = "false", hide_env = true)]
-    mock: bool,
-}
-
-#[derive(Args)]
-pub struct SpellVkParams {
-    /// Use mock mode (show mock verification key).
-    #[arg(long, default_value = "false", hide_env = true)]
-    mock: bool,
 }
 
 const SPELL_DATA_HELP: &str = "\
@@ -393,7 +406,7 @@ pub enum SpellCommands {
     #[command(after_long_help = SPELL_DATA_HELP)]
     Prove(#[command(flatten)] SpellProveParams),
     /// Print the current protocol version and spell verification key (VK) as JSON to stdout.
-    Vk(#[command(flatten)] SpellVkParams),
+    Vk,
 }
 
 #[derive(Args)]
@@ -414,10 +427,6 @@ pub struct ShowSpellParams {
     /// Output in JSON format (default is YAML).
     #[arg(long)]
     json: bool,
-
-    /// Use mock mode (accept mock proofs).
-    #[arg(long, default_value = "false", hide_env = true)]
-    mock: bool,
 }
 
 #[derive(Args)]
@@ -548,10 +557,6 @@ pub struct WalletListParams {
     /// Output in JSON format (default is YAML).
     #[arg(long)]
     json: bool,
-
-    /// Use mock mode (accept mock proofs).
-    #[arg(long, default_value = "false", hide_env = true)]
-    mock: bool,
 }
 
 #[derive(Args)]
@@ -560,7 +565,8 @@ pub struct DestParams {
     #[arg(long)]
     addr: Option<String>,
 
-    /// Charms apps for proxy script address (format: tag/identity_hex/vk_hex).
+    /// Charms apps (format: tag/identity_hex/vk_hex). With one app, prints the v16 Scrolls
+    /// spend address of that app on Cardano.
     #[arg(long)]
     apps: Vec<App>,
 
@@ -570,35 +576,126 @@ pub struct DestParams {
 }
 
 #[derive(Subcommand)]
-pub enum UtilCommands {
-    /// Install circuit files.
-    #[clap(hide = true)]
-    InstallCircuitFiles,
+pub enum TeevmCommands {
+    /// Generate a Falcon-1024 developer key for an updatable teeVM module.
+    ///
+    /// Writes JSON with hex `public_key`, `secret_key` and the module `vk`. Whoever holds the
+    /// key can replace the module. Refuses to overwrite an existing file.
+    Keygen {
+        /// Path to write the key to.
+        #[arg(long)]
+        out: PathBuf,
+    },
 
+    /// Print a module VK as hex.
+    ///
+    /// `--pubkey` gives the VK of every module deployed under a developer key:
+    /// BLAKE3(scheme_id || public_key). `--wasm` gives the VK of an immutable module:
+    /// BLAKE3(wasm).
+    Vk {
+        /// Developer key JSON from `teevm keygen`, or a hex Falcon-1024 public key.
+        #[arg(
+            long,
+            alias = "updatable",
+            conflicts_with = "wasm",
+            required_unless_present = "wasm"
+        )]
+        pubkey: Option<PathBuf>,
+
+        /// Decompressed Wasm module.
+        #[arg(long, alias = "immutable")]
+        wasm: Option<PathBuf>,
+    },
+
+    /// Write the Candid `DeployRequest` for teeVM `deploy` and print the module VK.
+    ///
+    /// Without `--key` the module is immutable. With `--key`, signs version `--version` of the
+    /// module. A replacement names the module it replaces with `--previous-wasm` or
+    /// `--previous-hash`.
+    SignDeploy {
+        /// Decompressed Wasm module to deploy.
+        #[arg(long)]
+        wasm: PathBuf,
+
+        /// Developer key JSON from `teevm keygen`.
+        #[arg(long)]
+        key: Option<PathBuf>,
+
+        /// Module version. Must exceed the deployed version.
+        #[arg(long, requires = "key")]
+        version: Option<u32>,
+
+        /// The deployed Wasm module this deploy replaces.
+        #[arg(long, requires = "key", conflicts_with = "previous_hash")]
+        previous_wasm: Option<PathBuf>,
+
+        /// BLAKE3 hash (hex) of the deployed Wasm module this deploy replaces.
+        #[arg(long, requires = "key")]
+        previous_hash: Option<String>,
+
+        /// Path to write the Candid request to (default: `<wasm>` with extension `deploy.bin`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum UtilCommands {
     /// Print hex-encoded `dest` value for use in spell YAML.
     ///
-    /// Accepts either --addr (Bitcoin/Cardano address) or --apps (Cardano only).
+    /// Accepts either --addr (Bitcoin, Litecoin, Cardano or Ethereum address) or --apps
+    /// (Cardano only).
     /// Prints the hex-encoded destination bytes to stdout.
     Dest(#[command(flatten)] DestParams),
 }
 
-pub async fn run() -> anyhow::Result<()> {
+fn parse() -> Cli {
     utils::logger::setup_logger();
-
     CompleteEnv::with_factory(Cli::command).complete();
-    let cli = Cli::parse();
+    Cli::parse()
+}
 
-    match cli.command {
+#[cfg(feature = "native")]
+pub async fn run() -> anyhow::Result<()> {
+    match parse().command {
         Commands::Server(server_config) => {
-            let server = server(server_config);
-            server.serve().await
+            let prover = server_config.teevm.prover()?;
+            server::Server::new(server_config, prover).serve().await
         }
+        Commands::Spell {
+            command: SpellCommands::Prove(params),
+        } => spell_cli().prove(params).await,
+        command => run_offline(command),
+    }
+}
+
+#[cfg(not(feature = "native"))]
+pub fn run() -> anyhow::Result<()> {
+    match parse().command {
+        Commands::Server(_) => bail!(NEEDS_ICP),
+        Commands::Spell {
+            command: SpellCommands::Prove(params),
+        } => match spell_cli().prove_offline(params)? {
+            Some(_) => bail!(NEEDS_ICP),
+            None => Ok(()),
+        },
+        command => run_offline(command),
+    }
+}
+
+/// Commands that do not call ICP.
+fn run_offline(command: Commands) -> anyhow::Result<()> {
+    match command {
+        Commands::Server(_)
+        | Commands::Spell {
+            command: SpellCommands::Prove(_),
+        } => bail!(NEEDS_ICP),
         Commands::Spell { command } => {
             let spell_cli = spell_cli();
             match command {
                 SpellCommands::Check(params) => spell_cli.check(params),
-                SpellCommands::Prove(params) => spell_cli.prove(params).await,
-                SpellCommands::Vk(params) => spell_cli.print_vk(params.mock),
+                SpellCommands::Vk => spell_cli.print_vk(),
+                SpellCommands::Prove(_) => unreachable!("handled above"),
             }
         }
         Commands::Tx { command } => match command {
@@ -613,147 +710,55 @@ pub async fn run() -> anyhow::Result<()> {
             AppCommands::Sign { key, bin, out } => app::sign(key, bin, out),
             AppCommands::Verify { bin, sig } => app::verify(bin, sig),
         },
-        Commands::Wallet { command } => {
-            let wallet_cli = wallet_cli();
-            match command {
-                WalletCommands::List(params) => wallet_cli.list(params),
-            }
-        }
-        Commands::Completions { shell } => generate_completions(shell),
-        Commands::Util { command } => match command {
-            UtilCommands::InstallCircuitFiles => {
-                let _ = try_install_circuit_artifacts("groth16");
+        Commands::Teevm { command } => match command {
+            TeevmCommands::Keygen { out } => teevm::keygen(&out),
+            TeevmCommands::Vk { pubkey, wasm } => {
+                println!(
+                    "{}",
+                    hex::encode(teevm::vk(pubkey.as_deref(), wasm.as_deref())?)
+                );
                 Ok(())
             }
+            TeevmCommands::SignDeploy {
+                wasm,
+                key,
+                version,
+                previous_wasm,
+                previous_hash,
+                out,
+            } => {
+                let out = out.unwrap_or_else(|| teevm::default_out(&wasm));
+                let vk = teevm::sign_deploy(
+                    &wasm,
+                    key.as_deref(),
+                    version,
+                    previous_wasm.as_deref(),
+                    previous_hash.as_deref(),
+                    &out,
+                )?;
+                eprintln!("wrote {}", out.display());
+                println!("{}", hex::encode(vk));
+                Ok(())
+            }
+        },
+        Commands::Wallet { command } => match command {
+            WalletCommands::List(params) => wallet_cli().list(params),
+        },
+        Commands::Completions { shell } => generate_completions(shell),
+        Commands::Util { command } => match command {
             UtilCommands::Dest(params) => util::dest(params),
         },
     }
 }
 
-fn server(server_config: ServerConfig) -> Server {
-    let prover = ProveSpellTxImpl::new(false);
-    Server::new(server_config, prover)
-}
-
-pub fn prove_impl(mock: bool) -> Box<dyn crate::spell::Prove> {
-    tracing::debug!(mock);
-    #[cfg(feature = "prover")]
-    match mock {
-        false => {
-            let app_prover = Arc::new(crate::app::Prover {
-                sp1_client: Arc::new(Shared::new(crate::cli::app_sp1_client)),
-                runner: AppRunner::new(false),
-            });
-            let spell_sp1_client = crate::cli::spell_sp1_client(&app_prover.sp1_client);
-            Box::new(Prover::new(app_prover, spell_sp1_client))
-        }
-        true => Box::new(MockProver {
-            spell_prover_client: Arc::new(utils::Shared::new(|| Box::new(sp1_cpu_prover()))),
-        }),
-    }
-    #[cfg(not(feature = "prover"))]
-    {
-        Box::new(MockProver {
-            spell_prover_client: Arc::new(utils::Shared::new(|| Box::new(sp1_cpu_prover()))),
-        })
-    }
-}
-
-pub(crate) fn charms_fee_settings() -> Option<CharmsFee> {
-    let fee_settings_file = std::env::var("CHARMS_FEE_SETTINGS").ok()?;
-    let fee_settings: CharmsFee = serde_yaml::from_reader(
-        &std::fs::File::open(fee_settings_file)
-            .expect("should be able to open the fee settings file"),
-    )
-    .expect("should be able to parse the fee settings file");
-
-    assert!(
-        fee_settings.fee_addresses[&Chain::Bitcoin]
-            .iter()
-            .all(|(network, address)| {
-                let network = Network::from_core_arg(network)
-                    .expect("network should be a valid `bitcoind -chain` argument");
-                check!(
-                    Address::from_str(address)
-                        .is_ok_and(|address| address.is_valid_for_network(network))
-                );
-                true
-            }),
-        "a fee address is not valid for the specified network"
-    );
-
-    if let Some(addresses) = fee_settings.fee_addresses.get(&Chain::Litecoin) {
-        assert!(
-            addresses.iter().all(|(network, address)| {
-                let Ok(decoded) = decode_litecoin_address(address) else {
-                    return false;
-                };
-                check!(decoded.networks.iter().any(|key| *key == network.as_str()));
-                true
-            }),
-            "a fee address is not valid for the specified network"
-        );
-    }
-
-    Some(fee_settings)
-}
-
 fn spell_cli() -> SpellCli {
-    let spell_cli = SpellCli {
+    SpellCli {
         app_runner: AppRunner::new(true),
-    };
-    spell_cli
-}
-
-#[cfg(feature = "prover")]
-fn app_sp1_client() -> BoxedSP1Prover {
-    let name = std::env::var("APP_SP1_PROVER").unwrap_or_default();
-    sp1_named_env_client(name.as_str())
-}
-
-#[cfg(feature = "prover")]
-fn spell_sp1_client(app_sp1_client: &Arc<Shared<BoxedSP1Prover>>) -> Arc<Shared<BoxedSP1Prover>> {
-    let name = std::env::var("SPELL_SP1_PROVER").unwrap_or_default();
-    match name.as_str() {
-        "app" => app_sp1_client.clone(),
-        "network" => Arc::new(Shared::new(sp1_network_client)),
-        _ => unreachable!("Only 'app' or 'network' are supported as SPELL_SP1_PROVER values"),
-    }
-}
-
-#[tracing::instrument(level = "info")]
-pub fn sp1_cpu_prover() -> CpuProver {
-    block_on(ProverClient::builder().cpu().build())
-}
-
-#[tracing::instrument(level = "info")]
-pub fn sp1_network_prover() -> NetworkProver {
-    block_on(ProverClient::builder().network().build())
-}
-
-#[tracing::instrument(level = "info")]
-pub fn sp1_network_client() -> BoxedSP1Prover {
-    sp1_named_env_client("network")
-}
-
-#[tracing::instrument(level = "debug")]
-fn sp1_named_env_client(name: &str) -> BoxedSP1Prover {
-    let sp1_prover_env_var = std::env::var("SP1_PROVER").unwrap_or_default();
-    let name = match name {
-        "env" => sp1_prover_env_var.as_str(),
-        _ => name,
-    };
-    match name {
-        #[cfg(feature = "prover")]
-        "cpu" => Box::new(sp1_cpu_prover()),
-        "network" => Box::new(sp1_network_prover()),
-        _ => unimplemented!("only 'cuda', 'cpu' and 'network' are supported as prover values"),
     }
 }
 
 fn wallet_cli() -> WalletCli {
-    let wallet_cli = WalletCli {};
-    wallet_cli
+    WalletCli {}
 }
 
 fn generate_completions(shell: Shell) -> anyhow::Result<()> {
@@ -853,7 +858,6 @@ app_public_inputs: {}
             chain: Chain::Ethereum,
             tx: hexes[0].clone(),
             json: true,
-            mock: false,
         })
         .unwrap();
         let _ = fs::remove_file(path);
@@ -1224,14 +1228,12 @@ app_public_inputs: {}
             chain: Chain::Ethereum,
             tx: printed,
             json: true,
-            mock: false,
         })
         .unwrap();
         tx::tx_show_spell(ShowSpellParams {
             chain: Chain::Ethereum,
             tx: format!("0x{}\n", hexes[0]),
             json: false,
-            mock: false,
         })
         .unwrap();
         let _ = fs::remove_file(&params.spell);
@@ -1292,7 +1294,6 @@ app_public_inputs: {}
                 chain: Chain::Ethereum,
                 tx: raw,
                 json: false,
-                mock: false,
             })
             .unwrap();
         }
@@ -1300,9 +1301,106 @@ app_public_inputs: {}
             chain: Chain::Ethereum,
             tx: "0x05".into(),
             json: false,
-            mock: false,
         })
         .unwrap_err();
         assert_eq!(err.to_string(), "not an ethereum transaction");
+    }
+
+    #[test]
+    fn spell_prove_reaches_teevm_as_the_given_identity_and_canister() {
+        let cli = Cli::try_parse_from([
+            "charms",
+            "spell",
+            "prove",
+            "--identity",
+            "/keys/charms.pem",
+            "--teevm-canister",
+            "tacke-5iaaa-aaaay-aae4q-cai",
+        ])
+        .unwrap();
+        let Commands::Spell {
+            command: SpellCommands::Prove(params),
+        } = cli.command
+        else {
+            panic!("spell prove");
+        };
+        assert_eq!(
+            params.teevm.identity,
+            Some(PathBuf::from("/keys/charms.pem"))
+        );
+        assert_eq!(
+            params.teevm.teevm_canister.as_deref(),
+            Some("tacke-5iaaa-aaaay-aae4q-cai")
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn proving_without_an_identity_is_refused() {
+        let err = TeeVmParams::default().prover().err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "--identity or CHARMS_ICP_IDENTITY is required: teeVM refuses the anonymous principal"
+        );
+    }
+
+    #[test]
+    fn teevm_vk_takes_exactly_one_of_pubkey_and_wasm() {
+        for (flag, path) in [("--pubkey", "key.json"), ("--wasm", "module.wasm")] {
+            let cli = Cli::try_parse_from(["charms", "teevm", "vk", flag, path]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::Teevm {
+                    command: TeevmCommands::Vk { .. }
+                }
+            ));
+        }
+        assert!(Cli::try_parse_from(["charms", "teevm", "vk"]).is_err());
+        assert!(
+            Cli::try_parse_from(["charms", "teevm", "vk", "--pubkey", "k", "--wasm", "m.wasm"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn teevm_sign_deploy_needs_a_key_to_version_or_replace() {
+        let unsigned = ["charms", "teevm", "sign-deploy", "--wasm", "m.wasm"];
+        Cli::try_parse_from(unsigned).unwrap();
+        for extra in [
+            ["--version", "2"],
+            ["--previous-wasm", "old.wasm"],
+            ["--previous-hash", "00"],
+        ] {
+            assert!(Cli::try_parse_from([unsigned.as_slice(), &extra].concat()).is_err());
+        }
+        let cli = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "sign-deploy",
+            "--wasm",
+            "m.wasm",
+            "--key",
+            "key.json",
+            "--version",
+            "2",
+            "--previous-wasm",
+            "old.wasm",
+        ])
+        .unwrap();
+        let Commands::Teevm {
+            command:
+                TeevmCommands::SignDeploy {
+                    version,
+                    previous_wasm,
+                    out,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("teevm sign-deploy");
+        };
+        assert_eq!(version, Some(2));
+        assert_eq!(previous_wasm, Some(PathBuf::from("old.wasm")));
+        assert_eq!(out, None);
     }
 }

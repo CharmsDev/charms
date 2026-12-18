@@ -1,7 +1,6 @@
 use crate::{
     cli,
     cli::{ShowSpellParams, TxBuildParams},
-    tx,
 };
 use anyhow::{Result, bail, ensure};
 use charms_client::{
@@ -11,27 +10,40 @@ use charms_client::{
     tx::{Chain, Tx},
 };
 
+/// Named by the error a build without `charms-client/pre-v16-groth16` returns for a v0 to v15
+/// proof.
+const PRE_V16_GROTH16_DISABLED: &str = "pre-v16-groth16";
+
 pub fn tx_show_spell(params: ShowSpellParams) -> Result<()> {
-    let ShowSpellParams {
-        chain,
-        tx,
-        json,
-        mock,
-    } = params;
+    let ShowSpellParams { chain, tx, json } = params;
     match chain {
-        Chain::Bitcoin => show_verified_spell(&Tx::Bitcoin(BitcoinTx::from_hex(&tx)?), json, mock),
-        Chain::Cardano => show_verified_spell(&Tx::Cardano(CardanoTx::from_hex(&tx)?), json, mock),
-        Chain::Ethereum => show_ethereum_spell(&tx, json, mock),
+        Chain::Bitcoin => show_verified_spell(&Tx::Bitcoin(BitcoinTx::from_hex(&tx)?), json),
+        Chain::Cardano => show_verified_spell(&Tx::Cardano(CardanoTx::from_hex(&tx)?), json),
+        Chain::Ethereum => show_ethereum_spell(&tx, json),
         Chain::Litecoin => {
-            show_verified_spell(&Tx::Litecoin(LitecoinTx::from_hex(&tx)?.into()), json, mock)
+            show_verified_spell(&Tx::Litecoin(LitecoinTx::from_hex(&tx)?.into()), json)
         }
     }
 }
 
-fn show_verified_spell(tx: &Tx, json: bool, mock: bool) -> Result<()> {
-    match tx::spell(tx, mock) {
-        Some(spell) => cli::print_output(&spell, json)?,
-        None => print_no_spell(),
+/// Prints the verified spell. A pre-v16 Groth16 proof, which this build cannot check, prints
+/// the spell unverified with a warning.
+fn show_verified_spell(tx: &Tx, json: bool) -> Result<()> {
+    match charms_lib::extract_and_verify_spell(tx) {
+        Ok(spell) => cli::print_output(&spell, json)?,
+        Err(e) if e.contains(PRE_V16_GROTH16_DISABLED) => {
+            match charms_client::tx::extract_spell_for_display(tx) {
+                Ok(spell) => {
+                    eprintln!("warning: {e}; the spell below is NOT verified");
+                    cli::print_output(&spell, json)?
+                }
+                Err(_) => print_no_spell(),
+            }
+        }
+        Err(e) => {
+            tracing::debug!("spell verification failed: {e}");
+            print_no_spell()
+        }
     }
     Ok(())
 }
@@ -42,7 +54,7 @@ fn print_no_spell() {
 
 /// CHET records keep the proof check. A raw `transact` prints the spell in its calldata.
 /// Any other raw transaction has no spell.
-fn show_ethereum_spell(tx: &str, json: bool, mock: bool) -> Result<()> {
+fn show_ethereum_spell(tx: &str, json: bool) -> Result<()> {
     let hex_str = tx.trim();
     let hex_str = hex_str
         .strip_prefix("0x")
@@ -53,7 +65,7 @@ fn show_ethereum_spell(tx: &str, json: bool, mock: bool) -> Result<()> {
         let Some(eth) = charms_client::ethereum_tx::from_envelope_hex(hex_str)? else {
             bail!("invalid hex");
         };
-        return show_verified_spell(&Tx::Ethereum(eth), json, mock);
+        return show_verified_spell(&Tx::Ethereum(eth), json);
     }
     match crate::ethereum_raw::spell_from_raw_transaction(&bytes)? {
         Some(spell) => cli::print_output(&spell, json)?,

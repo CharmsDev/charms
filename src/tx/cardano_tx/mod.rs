@@ -1,23 +1,20 @@
-use crate::spell::CharmsFee;
-use anyhow::{Context, Error, anyhow, bail};
-use candid::{Decode, Encode, Principal};
+//! Cardano transactions. v16 spells use [`v16`]; the pre-v16 builder stays for spells proven
+//! under the retired Scrolls canister.
+
+use anyhow::{anyhow, bail};
 use charms_client::{
     NormalizedSpell, beamed_out_to_hash,
-    cardano_tx::{CardanoTx, OutputContent, non_token_apps, proxy_script_hash},
+    cardano_tx::{OutputContent, non_token_apps, proxy_script_hash},
     charms,
-    tx::{Chain, EnchantedTx, Tx},
+    tx::{EnchantedTx, Tx},
 };
 use charms_data::{NativeOutput, TxId, util};
 use cml_chain::{
-    Deserialize as CmlDeserialize, PolicyId as CmlPolicyId, Serialize as CmlSerialize,
-    address::Address,
-    assets::MultiAsset,
-    plutus::PlutusV3Script as CmlPlutusV3Script,
-    transaction::{DatumOption, Transaction as CmlTransaction},
+    PolicyId as CmlPolicyId, Serialize as CmlSerialize, address::Address, assets::MultiAsset,
+    plutus::PlutusV3Script as CmlPlutusV3Script, transaction::DatumOption,
 };
 use cml_core::serialization::RawBytesEncoding;
 use hex_literal::hex;
-use ic_agent::Agent;
 use pallas_codec::minicbor;
 use pallas_primitives::{
     KeepRaw,
@@ -29,8 +26,16 @@ use pallas_primitives::{
 use pallas_txbuilder::{BuildConway, Input, Output, ScriptKind, StagingTransaction};
 use serde::{Deserialize, Serialize as SerdeSerialize};
 use std::collections::BTreeMap;
-// Re-export UtxoId from charms_data
+
+pub mod v16;
+
 pub use charms_data::UtxoId;
+#[cfg(feature = "native")]
+pub use pre_v16_signing::make_pre_v16_transactions;
+pub use v16::{
+    V16Cardano, V16Plan, fill_v16_coin_contents, from_v16_spell, plan_v16, sign_cardano_tx,
+    v16_datum, v16_spend_address,
+};
 
 // Pallas types for internal use
 type PallasPolicyId = pallas_crypto::hash::Hash<28>;
@@ -41,15 +46,23 @@ type PallasMultiasset = BTreeMap<PallasPolicyId, BTreeMap<PallasAssetName, u64>>
 pub const ONE_ADA: u64 = 1000000;
 pub const TWO_ADA: u64 = 2000000;
 
-const V15_NFT_TX_HASH: [u8; 32] =
+pub const V15_NFT_TX_HASH: [u8; 32] =
     hex!("571e628237e20f35f55d62890d75a5cf9e2e43ceaaf0c8ec0c86ac56e4648e0c");
-const V15_NFT_OUTPUT_INDEX: u64 = 0;
+pub const V15_NFT_OUTPUT_INDEX: u64 = 0;
 
-const SCROLLS_CANISTER_ID: &str = "tty7k-waaaa-aaaak-qvngq-cai";
+/// The pre-v16 Cardano Scrolls canister.
+pub const SCROLLS_CANISTER_ID: &str = "tty7k-waaaa-aaaak-qvngq-cai";
 
 /// Script hash for the Scrolls withdraw validator (parameterized with the required vkey_hash)
-const SCROLLS_WITHDRAW_SCRIPT_HASH: [u8; 28] =
+pub const SCROLLS_WITHDRAW_SCRIPT_HASH: [u8; 28] =
     hex!("29764648940a3b7208bc99a246bc96a69817bea017560972432f076f");
+
+#[derive(Debug, Deserialize, SerdeSerialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionUnitPrices {
+    price_memory: f64,
+    price_steps: f64,
+}
 
 #[derive(Debug, Deserialize, SerdeSerialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +77,7 @@ struct ProtocolParams {
     utxo_cost_per_byte: u64,
     collateral_percentage: u32,
     max_collateral_inputs: u32,
+    execution_unit_prices: ExecutionUnitPrices,
     cost_models: BTreeMap<String, Vec<i64>>,
 }
 
@@ -72,41 +86,67 @@ fn load_protocol_params() -> ProtocolParams {
     serde_json::from_slice(PROTOCOL_JSON).expect("valid protocol.json")
 }
 
-/// Call ICP canister to sign the transaction (CBOR-encoded bytes in/out)
-async fn call_scrolls_sign(tx_cbor: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let agent = Agent::builder()
-        .with_url("https://ic0.app")
-        .build()
-        .context("Failed to create ICP agent")?;
+#[cfg(feature = "native")]
+mod pre_v16_signing {
+    use super::{SCROLLS_CANISTER_ID, from_pre_v16_spell};
+    use anyhow::{Context, anyhow};
+    use candid::{Decode, Encode, Principal};
+    use charms_client::{
+        NormalizedSpell,
+        cardano_tx::CardanoTx,
+        tx::{Tx, by_txid},
+    };
+    use charms_data::{TxId, UtxoId};
+    use cml_chain::{Deserialize, transaction::Transaction};
+    use ic_agent::Agent;
+    use std::collections::BTreeMap;
 
-    let tx_hex = hex::encode(tx_cbor);
-    dbg!(&tx_hex);
+    /// Has the pre-v16 Scrolls canister sign `tx_cbor`: it signs the body hash, then fills the
+    /// withdraw-0 redeemer.
+    pub async fn call_scrolls_sign(tx_cbor: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let agent = Agent::builder()
+            .with_url("https://ic0.app")
+            .build()
+            .context("Failed to create ICP agent")?;
+        let canister_id =
+            Principal::from_text(SCROLLS_CANISTER_ID).context("Failed to parse canister ID")?;
+        let args = Encode!(&hex::encode(tx_cbor)).context("Failed to encode Candid arguments")?;
+        let response = agent
+            .update(&canister_id, "sign")
+            .with_arg(args)
+            .call_and_wait()
+            .await
+            .context("Failed to call ICP canister sign method")?;
+        let signed_tx_hex = Decode!(&response, anyhow::Result<String, String>)
+            .context("Failed to decode signature from canister response")?
+            .map_err(|e| anyhow!("Canister returned error: {}", e))?;
+        Ok(hex::decode(&signed_tx_hex)?)
+    }
 
-    let canister_id =
-        Principal::from_text(SCROLLS_CANISTER_ID).context("Failed to parse canister ID")?;
-
-    let args = Encode!(&tx_hex).context("Failed to encode Candid arguments")?;
-
-    let response = agent
-        .update(&canister_id, "sign")
-        .with_arg(args)
-        .call_and_wait()
-        .await
-        .context("Failed to call ICP canister sign method")?;
-
-    let signed_tx_hex = Decode!(&response, anyhow::Result<String, String>)
-        .context("Failed to decode signature from canister response")?
-        .map_err(|e| anyhow!("Canister returned error: {}", e))?;
-    dbg!(&signed_tx_hex);
-
-    let signed_tx_bytes = hex::decode(&signed_tx_hex)?;
-    Ok(signed_tx_bytes)
-}
-
-/// Convert pallas CBOR bytes to cml-chain Transaction
-fn pallas_bytes_to_cml_tx(cbor_bytes: &[u8]) -> anyhow::Result<CmlTransaction> {
-    CmlTransaction::from_cbor_bytes(cbor_bytes)
-        .map_err(|e| anyhow!("failed to decode as cml tx: {:?}", e))
+    /// The pre-v16 transaction of `spell`, signed by the pre-v16 Scrolls canister.
+    pub async fn make_pre_v16_transactions(
+        spell: &NormalizedSpell,
+        change_address: &str,
+        spell_data: &[u8],
+        prev_txs: &[Tx],
+        collateral_utxo: Option<UtxoId>,
+    ) -> anyhow::Result<Vec<Tx>> {
+        let change_address = pallas_addresses::Address::from_bech32(change_address)
+            .map_err(|e| anyhow!("invalid bech32 address: {:?}", e))?
+            .to_vec();
+        let prev_txs_by_id: BTreeMap<TxId, Tx> = by_txid(prev_txs);
+        let tx_bytes = from_pre_v16_spell(
+            spell,
+            &prev_txs_by_id,
+            &change_address,
+            spell_data,
+            collateral_utxo,
+        )?;
+        let signed_tx_bytes = call_scrolls_sign(&tx_bytes).await?;
+        let cml_tx = Transaction::from_cbor_bytes(&signed_tx_bytes)
+            .map_err(|e| anyhow!("failed to decode as cml tx: {:?}", e))?;
+        Ok(vec![Tx::Cardano(CardanoTx::Simple(cml_tx))])
+    }
 }
 
 /// Convert TxId to pallas transaction hash
@@ -302,21 +342,25 @@ fn compute_input_permutation(spell_ins: &[UtxoId]) -> Vec<u32> {
     permutation
 }
 
-const SCROLLS_VKEY_HASH: [u8; 28] =
+pub const SCROLLS_VKEY_HASH: [u8; 28] =
     hex!("15bf560dabf4fe7f7ef78ac49c4fa846ebcde7009b1e886dd70d350d");
 
 const DEFAULT_FEE_ADDR: &str = "addr1qyp2t40fprytezw5nnlj6qjxn82ck3yhkvdy3ze9muqzvj2x2862gdndh8y3vc3yja94sf98cyyu2qsjhy8y5949w37qyt3lnt";
 
-/// Build a transaction using pallas. Returns CBOR-encoded Conway-era tx bytes.
-pub fn from_spell(
+/// Builds the pre-v16 transaction of `spell` with pallas: charms under the
+/// `CHARMS_APP_PROXY_SCRIPT` policies, the V15 NFT reference script, and the input permutation
+/// in the Scrolls withdraw-0 redeemer. Returns CBOR-encoded Conway-era tx bytes.
+pub fn from_pre_v16_spell(
     spell: &NormalizedSpell,
     prev_txs_by_id: &BTreeMap<TxId, Tx>,
     change_address: &[u8],
     spell_data: &[u8],
     collateral_utxo: Option<UtxoId>,
-    charms_fee: Option<CharmsFee>,
 ) -> anyhow::Result<Vec<u8>> {
-    let fee_addr_bytes = fee_addr_bytes(charms_fee)?;
+    let fee_addr_bytes = Address::from_bech32(DEFAULT_FEE_ADDR)
+        .map_err(|e| anyhow!("{e}"))?
+        .to_raw_bytes()
+        .to_vec();
 
     let protocol_params = load_protocol_params();
     let collateral_utxo = collateral_utxo.ok_or_else(|| anyhow!("collateral_utxo is required"))?;
@@ -337,12 +381,18 @@ pub fn from_spell(
         BTreeMap::new();
 
     // Extract previous spells so we can determine input charms
+    let pins = charms_lib::compiled_pins();
     let prev_spells: BTreeMap<TxId, charms_client::NormalizedSpell> = prev_txs_by_id
         .values()
         .map(|tx| {
             Ok((
                 tx.tx_id(),
-                charms_client::tx::extended_normalized_spell(&charms_lib::SPELL_VK, spell, tx)?,
+                charms_client::tx::extended_normalized_spell(
+                    &charms_lib::SPELL_VK,
+                    spell,
+                    tx,
+                    &pins,
+                )?,
             ))
         })
         .collect::<anyhow::Result<_>>()?;
@@ -660,18 +710,6 @@ pub fn from_spell(
     Ok(final_bytes)
 }
 
-fn fee_addr_bytes(charms_fee: Option<CharmsFee>) -> anyhow::Result<Vec<u8>> {
-    let fee_addr_str = charms_fee
-        .as_ref()
-        .and_then(|cf| cf.fee_addresses.get(&Chain::Cardano))
-        .and_then(|fa| fa.get("mainnet"))
-        .map_or(DEFAULT_FEE_ADDR, |s| s.as_str());
-    let fee_addr_bytes = Address::from_bech32(fee_addr_str)
-        .map_err(|e| anyhow!(format!("{}", e)))?
-        .to_raw_bytes();
-    Ok(fee_addr_bytes)
-}
-
 fn compute_mint_map(
     input_assets: &BTreeMap<PallasPolicyId, BTreeMap<PallasAssetName, u64>>,
     output_assets: &BTreeMap<PallasPolicyId, BTreeMap<PallasAssetName, u64>>,
@@ -858,62 +896,24 @@ fn compute_script_data_hash(
     Ok(pallas_crypto::hash::Hasher::<256>::hash(&hash_input))
 }
 
-pub async fn make_transactions(
-    spell: &NormalizedSpell,
-    change_address: &String,
-    spell_data: &[u8],
-    prev_txs_by_id: &BTreeMap<TxId, Tx>,
-    underlying_tx: Option<Tx>,
-    charms_fee: Option<CharmsFee>,
-    _total_cycles: u64,
-    collateral_utxo: Option<UtxoId>,
-) -> Result<Vec<Tx>, Error> {
-    let underlying_tx_bytes = underlying_tx
-        .map(|tx| {
-            let Tx::Cardano(cardano_tx) = tx else {
-                bail!("not a Cardano transaction");
-            };
-            Ok(cardano_tx.inner().to_cbor_bytes())
-        })
-        .transpose()?;
-
-    // Parse bech32 address to bytes
-    let change_address_parsed = pallas_addresses::Address::from_bech32(change_address)
-        .map_err(|e| anyhow!("invalid bech32 address: {:?}", e))?;
-    let change_address_bytes = change_address_parsed.to_vec();
-
-    let tx_bytes = from_spell(
-        spell,
-        prev_txs_by_id,
-        &change_address_bytes,
-        spell_data,
-        collateral_utxo,
-        charms_fee,
-    )?;
-
-    let tx_bytes = match underlying_tx_bytes {
-        Some(u_tx_bytes) => combine(&u_tx_bytes, &tx_bytes),
-        None => tx_bytes,
-    };
-
-    // Get the real Schnorr signature from ICP canister.
-    // The canister signs tx_body.hash() BEFORE replacing the redeemer, then replaces
-    // the dummy redeemer with the actual signature.
-    let signed_tx_bytes = call_scrolls_sign(&tx_bytes).await?;
-
-    // Convert pallas Tx CBOR back to cml-chain Transaction for CardanoTx
-    let cml_tx = pallas_bytes_to_cml_tx(&signed_tx_bytes)?;
-
-    Ok(vec![Tx::Cardano(CardanoTx::Simple(cml_tx))])
-}
-
-fn combine(_base_tx_bytes: &[u8], _tx_bytes: &[u8]) -> Vec<u8> {
-    todo!()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use charms_client::{
+        cardano_tx::{CardanoTx, tx_hash},
+        tx::extract_spell_for_display,
+    };
+    use charms_data::UtxoId;
+    use cml_chain::{
+        Deserialize as _, Value as CmlValue,
+        address::EnterpriseAddress,
+        certs::Credential,
+        crypto::Ed25519KeyHash,
+        transaction::{
+            Transaction, TransactionBody, TransactionInput, TransactionOutput,
+            TransactionWitnessSet,
+        },
+    };
     use pallas_crypto::hash::Hash;
 
     #[test]
@@ -921,7 +921,6 @@ mod tests {
         let required_vkey: [u8; 32] =
             hex!("30e99359bc028dbf5a369df63744eb2a2e0e99512d8f6bdb0124ef2f5c7cf80a"); // Scrolls vkey
         let vkey_hash = pallas_crypto::hash::Hasher::<224>::hash(&required_vkey);
-        dbg!(hex::encode(&vkey_hash));
         assert_eq!(Hash::new(SCROLLS_VKEY_HASH), vkey_hash);
     }
 
@@ -932,265 +931,92 @@ mod tests {
         assert!(params.utxo_cost_per_byte > 0);
     }
 
-    #[ignore]
-    #[test]
-    fn test_analyze_saved_tx() {
-        // Load the saved transaction from the test file
-        let tx_json = std::fs::read_to_string("tmp/bro/tx.draft.json");
-        if tx_json.is_err() {
-            eprintln!("Skipping test - no saved transaction found");
-            return;
-        }
-        let tx_json = tx_json.unwrap();
-
-        // Parse JSON to get cborHex
-        let parsed: serde_json::Value = serde_json::from_str(&tx_json).unwrap();
-        let cbor_hex = parsed["cborHex"].as_str().unwrap();
-        let tx_bytes = hex::decode(cbor_hex).unwrap();
-
-        // Parse as pallas Tx
-        let tx: conway::Tx = minicbor::decode(&tx_bytes).unwrap();
-
-        eprintln!("\n=== Transaction Analysis ===");
-        eprintln!("Inputs: {}", tx.transaction_body.inputs.len());
-        eprintln!("Outputs: {}", tx.transaction_body.outputs.len());
-
-        if let Some(ref scripts) = tx.transaction_witness_set.plutus_v3_script {
-            eprintln!("\nPlutusV3 scripts: {} scripts", scripts.len());
-            for (i, script) in scripts.iter().enumerate() {
-                let script_bytes = &script.0;
-                eprintln!("  Script {}: {} bytes", i, script_bytes.len());
-                eprintln!(
-                    "    First 20 bytes: {}",
-                    hex::encode(&script_bytes[..20.min(script_bytes.len())])
-                );
-                if script_bytes.len() >= 3 {
-                    eprintln!(
-                        "    UPLC Version: {}.{}.{}",
-                        script_bytes[0], script_bytes[1], script_bytes[2]
-                    );
-                }
-
-                // Compute hash
-                let hash = {
-                    use pallas_crypto::hash::Hasher;
-                    let mut data = vec![0x03u8]; // PlutusV3 namespace
-                    data.extend_from_slice(script_bytes);
-                    Hasher::<224>::hash(&data)
-                };
-                eprintln!("    Script hash: {}", hex::encode(hash));
-            }
-        } else {
-            eprintln!("\nNo PlutusV3 scripts in witness set");
-        }
-
-        if let Some(ref redeemers) = tx.transaction_witness_set.redeemer {
-            match &**redeemers {
-                Redeemers::List(list) => {
-                    eprintln!("\nRedeemers (List): {} redeemers", list.len());
-                    for r in list.iter() {
-                        eprintln!("  Tag: {:?}, Index: {}", r.tag, r.index);
-                    }
-                }
-                Redeemers::Map(map) => {
-                    eprintln!("\nRedeemers (Map): {} redeemers", map.len());
-                }
-            }
-        }
-
-        // Check CBOR encoding
-        eprintln!("\n=== CBOR Encoding Check ===");
-
-        // Re-encode and compare
-        let mut re_encoded = Vec::new();
-        minicbor::encode(&tx, &mut re_encoded).unwrap();
-        eprintln!("Original tx bytes: {}", tx_bytes.len());
-        eprintln!("Re-encoded bytes: {}", re_encoded.len());
-        eprintln!("Match: {}", tx_bytes == re_encoded);
-
-        if tx_bytes != re_encoded {
-            eprintln!("Difference found:");
-            for (i, (a, b)) in tx_bytes.iter().zip(re_encoded.iter()).enumerate() {
-                if a != b {
-                    eprintln!(
-                        "  First diff at byte {}: original=0x{:02x}, re-encoded=0x{:02x}",
-                        i, a, b
-                    );
-                    eprintln!(
-                        "  Context: original[{}..{}] = {}",
-                        i.saturating_sub(5),
-                        (i + 10).min(tx_bytes.len()),
-                        hex::encode(&tx_bytes[i.saturating_sub(5)..(i + 10).min(tx_bytes.len())])
-                    );
-                    eprintln!(
-                        "  Context: re-encoded[{}..{}] = {}",
-                        i.saturating_sub(5),
-                        (i + 10).min(re_encoded.len()),
-                        hex::encode(
-                            &re_encoded[i.saturating_sub(5)..(i + 10).min(re_encoded.len())]
-                        )
-                    );
-                    break;
-                }
-            }
-            if tx_bytes.len() != re_encoded.len() {
-                eprintln!("  Length diff: {} vs {}", tx_bytes.len(), re_encoded.len());
-            }
-        }
-
-        // Encode witness set specifically
-        let mut ws_encoded = Vec::new();
-        minicbor::encode(&tx.transaction_witness_set, &mut ws_encoded).unwrap();
-        eprintln!("\nWitness set CBOR: {} bytes", ws_encoded.len());
-        eprintln!(
-            "  First 30 bytes: {}",
-            hex::encode(&ws_encoded[..30.min(ws_encoded.len())])
-        );
-
-        // Check if the script appears correctly in the witness set
-        if let Some(ref scripts) = tx.transaction_witness_set.plutus_v3_script {
-            // Search for where script bytes appear in the witness set encoding
-            let script_bytes = &scripts[0].0;
-            let script_start = hex::encode(&script_bytes[..10]);
-            let ws_hex = hex::encode(&ws_encoded);
-            if let Some(pos) = ws_hex.find(&script_start) {
-                eprintln!("\nScript found in witness set at hex position: {}", pos);
-                // Check what's before the script bytes
-                let before_start = pos.saturating_sub(20);
-                eprintln!("  Bytes before script: {}", &ws_hex[before_start..pos]);
-            }
-        }
-
-        eprintln!("\n=== End Analysis ===\n");
+    fn key_address(byte: u8) -> cml_chain::address::Address {
+        EnterpriseAddress::new(1, Credential::new_pub_key(Ed25519KeyHash::from([byte; 28])))
+            .to_address()
     }
 
-    #[ignore]
+    fn funding(seed: u8) -> Tx {
+        let input = TransactionInput::new(tx_hash(TxId([seed; 32])), 0);
+        let output =
+            TransactionOutput::new(key_address(seed), CmlValue::from(10 * ONE_ADA), None, None);
+        let body = TransactionBody::new(vec![input].into(), vec![output], 200_000);
+        Tx::Cardano(CardanoTx::Simple(Transaction::new(
+            body,
+            TransactionWitnessSet::new(),
+            true,
+            None,
+        )))
+    }
+
     #[test]
-    fn test_script_data_hash_computation() {
-        // Load the saved transaction
-        let tx_json = std::fs::read_to_string("tmp/tx.draft.json");
-        if tx_json.is_err() {
-            eprintln!("Skipping test - no saved transaction found");
-            return;
-        }
-        let tx_json = tx_json.unwrap();
-
-        let parsed: serde_json::Value = serde_json::from_str(&tx_json).unwrap();
-        let cbor_hex = parsed["cborHex"].as_str().unwrap();
-        let tx_bytes = hex::decode(cbor_hex).unwrap();
-
-        let tx: conway::Tx = minicbor::decode(&tx_bytes).unwrap();
-
-        // Get script_data_hash from tx body
-        let body_script_data_hash = tx.transaction_body.script_data_hash;
-        eprintln!(
-            "\nscript_data_hash in tx body: {:?}",
-            body_script_data_hash.map(|h| hex::encode(h))
-        );
-
-        // Compute script_data_hash from witness set
-        let protocol_params = load_protocol_params();
-        let computed_hash =
-            compute_script_data_hash(&tx.transaction_witness_set, &protocol_params).unwrap();
-        eprintln!("Computed script_data_hash: {}", hex::encode(computed_hash));
-
-        // Check if they match
-        if let Some(body_hash) = body_script_data_hash {
-            if body_hash == computed_hash {
-                eprintln!("✓ script_data_hash MATCHES!");
-            } else {
-                eprintln!("✗ script_data_hash MISMATCH!");
-                eprintln!("  Body:     {}", hex::encode(body_hash));
-                eprintln!("  Computed: {}", hex::encode(computed_hash));
-            }
-        }
-
-        // Print redeemer details
-        if let Some(ref redeemers) = tx.transaction_witness_set.redeemer {
-            eprintln!("\nRedeemer details:");
-            match &**redeemers {
-                Redeemers::List(list) => {
-                    for (i, r) in list.iter().enumerate() {
-                        let mut data_cbor = Vec::new();
-                        minicbor::encode(&r.data, &mut data_cbor).unwrap();
-                        eprintln!(
-                            "  Redeemer {}: tag={:?}, index={}, data_len={}, data_hex={}",
-                            i,
-                            r.tag,
-                            r.index,
-                            data_cbor.len(),
-                            if data_cbor.len() <= 100 {
-                                hex::encode(&data_cbor)
-                            } else {
-                                format!("{}...", hex::encode(&data_cbor[..50]))
-                            }
-                        );
-                    }
-                }
-                Redeemers::Map(map) => {
-                    eprintln!("  Map format with {} entries", map.len());
-                }
-            }
-        }
-
-        // Compute tx body hash
-        let mut body_cbor = Vec::new();
-        minicbor::encode(&tx.transaction_body, &mut body_cbor).unwrap();
-        let tx_body_hash = pallas_crypto::hash::Hasher::<256>::hash(&body_cbor);
-        eprintln!("\nTx body hash (txid): {}", hex::encode(tx_body_hash));
-
-        // Now simulate what the canister saw:
-        // Replace the signature with dummy (64 bytes of zeros) and recompute
-        let mut tx_with_dummy = tx.clone();
-        let redeemer_list_clone = match tx_with_dummy.transaction_witness_set.redeemer.as_ref() {
-            Some(kr) => match &**kr {
-                Redeemers::List(list) => Some(list.clone()),
-                _ => None,
+    fn pre_v16_spells_keep_the_scrolls_canister_withdraw_and_v15_reference() {
+        let (a, b, collateral) = (funding(1), funding(2), funding(3));
+        let mut ins = vec![UtxoId(a.tx_id(), 0), UtxoId(b.tx_id(), 0)];
+        ins.sort();
+        ins.reverse();
+        let spell = NormalizedSpell {
+            version: 15,
+            tx: charms_client::NormalizedTransaction {
+                ins: Some(ins.clone()),
+                outs: vec![Default::default()],
+                coins: Some(vec![NativeOutput {
+                    amount: 2 * ONE_ADA,
+                    dest: key_address(9).to_raw_bytes(),
+                    content: None,
+                }]),
+                ..Default::default()
             },
-            None => None,
+            ..Default::default()
         };
-        if let Some(list) = redeemer_list_clone {
-            let mut new_redeemers: Vec<Redeemer> = Vec::new();
-            for r in list.iter() {
-                let mut new_r = r.clone();
-                if r.tag == RedeemerTag::Reward {
-                    new_r.data = PlutusData::BoundedBytes(BoundedBytes::from(vec![0u8; 64]));
-                }
-                new_redeemers.push(new_r);
-            }
-            tx_with_dummy.transaction_witness_set.redeemer =
-                Some(KeepRaw::from(Redeemers::List(new_redeemers)));
-        }
+        let spell_data = util::write(&(
+            crate::spell::prove::clear_inputs_and_coins(spell.clone()),
+            vec![0u8; 8],
+        ))
+        .unwrap();
+        let prev_txs = charms_client::tx::by_txid(&[a, b, collateral.clone()]);
 
-        // Compute script_data_hash with dummy redeemer
-        let dummy_script_data_hash =
-            compute_script_data_hash(&tx_with_dummy.transaction_witness_set, &protocol_params)
-                .unwrap();
-        eprintln!(
-            "\nscript_data_hash with DUMMY redeemer: {}",
-            hex::encode(dummy_script_data_hash)
+        let tx_bytes = from_pre_v16_spell(
+            &spell,
+            &prev_txs,
+            &key_address(8).to_raw_bytes(),
+            &spell_data,
+            Some(UtxoId(collateral.tx_id(), 0)),
+        )
+        .unwrap();
+        let tx = Transaction::from_cbor_bytes(&tx_bytes).unwrap();
+
+        assert_eq!(SCROLLS_CANISTER_ID, "tty7k-waaaa-aaaak-qvngq-cai");
+        let withdrawals = tx.body.withdrawals.as_ref().unwrap();
+        let (account, amount) = withdrawals.iter().next().unwrap();
+        assert_eq!(*amount, 0);
+        let Credential::Script { hash, .. } = &account.payment else {
+            panic!("the withdrawal is from a script credential");
+        };
+        assert_eq!(hash.to_raw_bytes(), SCROLLS_WITHDRAW_SCRIPT_HASH);
+        let signers: Vec<_> = tx.body.required_signers.as_ref().unwrap().iter().collect();
+        assert_eq!(signers.len(), 1);
+        assert_eq!(signers[0].to_raw_bytes(), SCROLLS_VKEY_HASH);
+        let reference = tx.body.reference_inputs.as_ref().unwrap();
+        let reference: Vec<_> = reference.iter().collect();
+        assert_eq!(reference.len(), 1);
+        assert_eq!(reference[0].transaction_id.to_raw_bytes(), V15_NFT_TX_HASH);
+        assert_eq!(reference[0].index, V15_NFT_OUTPUT_INDEX);
+        let fee_address = Address::from_bech32(DEFAULT_FEE_ADDR).unwrap();
+        assert!(
+            tx.body
+                .outputs
+                .iter()
+                .any(|out| out.address() == &fee_address && out.datum().is_some()),
+            "the pre-v16 spell datum sits at the fee address"
         );
 
-        // Update body with dummy script_data_hash
-        tx_with_dummy.transaction_body.script_data_hash = Some(dummy_script_data_hash);
-
-        // Compute tx body hash (what the canister signed)
-        let mut dummy_body_cbor = Vec::new();
-        minicbor::encode(&tx_with_dummy.transaction_body, &mut dummy_body_cbor).unwrap();
-        let dummy_tx_body_hash = pallas_crypto::hash::Hasher::<256>::hash(&dummy_body_cbor);
-        eprintln!(
-            "Tx body hash with dummy (canister signed this): {}",
-            hex::encode(dummy_tx_body_hash)
+        let shown = extract_spell_for_display(&Tx::Cardano(CardanoTx::Simple(tx))).unwrap();
+        assert_eq!(shown.version, 15);
+        assert_eq!(
+            shown.tx.ins,
+            Some(ins),
+            "the withdraw-0 redeemer's permutation restores the spell's input order"
         );
-
-        eprintln!(
-            "\nThe signature verifies over: {}",
-            hex::encode(dummy_tx_body_hash)
-        );
-        eprintln!(
-            "But the on-chain script sees:  {}",
-            hex::encode(tx_body_hash)
-        );
-        eprintln!("These are DIFFERENT, so signature verification fails!");
     }
 }
