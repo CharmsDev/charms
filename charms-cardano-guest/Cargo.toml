@@ -1,0 +1,44 @@
+[package]
+name = "charms-cardano-guest"
+description = "teeVM guest behind CARDANO_VK: checks a v16 Cardano transaction before teeVM cosigns it as CARDANO_VKEY"
+version = "16.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "charms-cardano-guest"
+path = "src/main.rs"
+
+[[bin]]
+name = "charms-cardano-guest-stub"
+path = "src/stub.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+charms-client = { path = "../charms-client", default-features = false }
+charms-data = { path = "../charms-data" }
+charms-teevm = { path = "../charms-teevm" }
+cml-chain = { version = "6.2.0", default-features = false }
+cml-core = { version = "6.2.0", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_with = "3.24.0"
+
+[build-dependencies]
+charms-teevm = { path = "../charms-teevm" }
+serde_json = "1.0"
+
+[dev-dependencies]
+cbor_event = "2.4.0"
+hex = "0.4.3"
+pallas-crypto = "1.4.0"
+rand_chacha = "0.3.1"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+strip = "debuginfo"
+overflow-checks = true

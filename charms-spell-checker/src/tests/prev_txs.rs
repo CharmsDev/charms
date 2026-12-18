@@ -1,0 +1,118 @@
+use super::*;
+use bitcoin::consensus::encode::deserialize_hex;
+use charms_client::{
+    V15_SPELL_VK, bitcoin_tx::parse_spell_and_proof_from_op_return, charms_in_utxo,
+    verify_spell_proof,
+};
+
+/// A released v12 Bitcoin transaction whose output 0 holds token charms.
+pub(super) fn v12_source() -> Transaction {
+    let json = repo_json("charms-lib/test/bitcoin-tx.json");
+    deserialize_hex(json["bitcoin"].as_str().unwrap()).unwrap()
+}
+
+/// A spell moving the charms of `source`'s output 0 unchanged into one output.
+pub(super) fn transfer_of_output_0(source: &Transaction) -> NormalizedSpell {
+    let charms = charms_in_utxo(&committed(source), &utxo(source, 0)).unwrap();
+    let mut spell = NormalizedSpell::default();
+    spell.app_public_inputs = charms
+        .keys()
+        .map(|app| (app.clone(), Data::empty()))
+        .collect();
+    spell.tx.outs = vec![
+        (charms.values().enumerate())
+            .map(|(i, data)| (i as u32, data.clone()))
+            .collect(),
+    ];
+    hosted(&[utxo(source, 0)], &spell)
+}
+
+#[test]
+fn a_v16_prev_tx_verifies_under_the_key_attested_for_self_spell_vk() {
+    let source = token_source(1000);
+    let spell = hosted(&[utxo(&source, 0)], &token_spell(&[1000]));
+    let input = prover_input(spell, vec![btc(source)]);
+    check(&input).unwrap();
+
+    let unattested = SpellProverInput {
+        v16_pubkey_attestation: None,
+        ..input.clone()
+    };
+    assert_rejected(&unattested, "not a simple transfer");
+
+    let other_vk = [0x17; 32];
+    let forged = [
+        attest(&other_vk, &[0; 32], falcon_keys()),
+        attest(&SELF_VK, &[1; 32], falcon_keys()),
+        attest_with(&falcon_key(99).0, &SELF_VK, &[0; 32], falcon_keys()),
+    ];
+    for attestation in forged {
+        let input = SpellProverInput {
+            v16_pubkey_attestation: Some(attestation),
+            ..input.clone()
+        };
+        assert_rejected(&input, "invalid V16_FALCON_PUBKEY attestation");
+    }
+
+    let as_other_vk = SpellProverInput {
+        self_spell_vk: other_vk,
+        v16_pubkey_attestation: Some(attest(&other_vk, &[0; 32], falcon_keys())),
+        ..input
+    };
+    assert_rejected(&as_other_vk, "not a simple transfer");
+}
+
+#[test]
+fn a_v16_prev_tx_committing_another_spell_vk_is_not_verified() {
+    let foreign = proven(
+        bitcoin_tx(vec![spending(&utxo(&funding(0xaa), 0))], vec![plain(5_000)]),
+        &token_spell(&[1000]),
+        &[0x17; 32],
+    );
+    let spell = hosted(&[utxo(&foreign, 0)], &token_spell(&[1000]));
+    assert_rejected(
+        &prover_input(spell, vec![btc(foreign)]),
+        "not a simple transfer",
+    );
+}
+
+#[test]
+fn a_released_v12_prev_tx_verifies_with_groth16() {
+    let source = v12_source();
+    let input = SpellProverInput {
+        v16_pubkey_attestation: None,
+        ..prover_input(transfer_of_output_0(&source), vec![btc(source.clone())])
+    };
+    check(&input).unwrap();
+
+    let (carried, mut proof) = parse_spell_and_proof_from_op_return(&source).unwrap();
+    proof[100] ^= 1;
+    let spell_output = (source.output.iter())
+        .position(|output| output.script_pubkey.is_op_return())
+        .unwrap();
+    let mut tampered = source;
+    tampered.output[spell_output] = with_spell(bitcoin_tx(vec![], vec![]), &carried, &proof)
+        .output
+        .remove(0);
+    let input = SpellProverInput {
+        v16_pubkey_attestation: None,
+        ..prover_input(transfer_of_output_0(&tampered), vec![btc(tampered)])
+    };
+    assert_rejected(&input, "not a simple transfer");
+}
+
+#[test]
+fn the_released_v15_proof_verifies_under_v15_spell_vk() {
+    let vector = repo_json("ethereum/test/vectors/v15-proof.json");
+    let bytes = |field: &str| {
+        hex::decode(vector[field].as_str().unwrap().trim_start_matches("0x")).unwrap()
+    };
+    let (proof, public_values) = (bytes("proof"), bytes("publicValues"));
+    assert_eq!(bytes("programVKey"), V15_SPELL_VK);
+    verify_spell_proof(&proof, &public_values, &V15_SPELL_VK, 15, None).unwrap();
+
+    let mut tampered = public_values.clone();
+    tampered[40] ^= 1;
+    assert!(verify_spell_proof(&proof, &tampered, &V15_SPELL_VK, 15, None).is_err());
+    assert!(verify_spell_proof(&proof, &public_values, &SELF_VK, 16, Some(&falcon().1)).is_err());
+}

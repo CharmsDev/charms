@@ -1,48 +1,44 @@
-use charms_client::{NormalizedSpell, SpellProverInput, is_correct};
+//! Immutable teeVM guest behind `SPELL_VK`. Verifies a spell against its previous
+//! transactions and outputs the public values `(self_spell_vk, spell)` that teeVM signs with
+//! Falcon-1024.
+
+use anyhow::{Context, ensure};
+use charms_client::{
+    CURRENT_VERSION, SpellProverInput, is_correct_with_pins,
+    tx::{VerificationPins, to_serialized_pv},
+};
 use charms_data::util;
+use charms_teevm::pins::V16DeploymentPins;
 
-pub fn main() {
-    // Read an input to the program.
-    let input_vec = sp1_zkvm::io::read_vec();
-    let input: SpellProverInput = util::read(input_vec.as_slice()).unwrap();
+include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 
-    let output = run(input);
+/// teeVM's stdout cap.
+const MAX_STDOUT: usize = 1 << 20;
 
-    // Commit to the public values of the program.
-    let output_vec = util::write(&output).unwrap();
-    sp1_zkvm::io::commit_slice(output_vec.as_slice());
+pub type Pins = VerificationPins;
+
+/// `v16_falcon_pubkey` is always `None` here: only a `public_keys` attestation for
+/// `self_spell_vk` supplies it.
+pub fn compiled_pins() -> Pins {
+    VerificationPins::from_deployment_pins(
+        &V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).expect("build.rs validated the pins"),
+    )
 }
 
-pub fn run(input: SpellProverInput) -> ([u8; 32], NormalizedSpell) {
-    let SpellProverInput {
-        self_spell_vk,
-        prev_txs,
-        spell,
-        tx_ins_beamed_source_utxos,
-        app_input,
-        scroll_outputs,
-    } = input;
-
-    // Check the spell that we're proving is correct.
-    assert!(
-        is_correct(
-            &spell,
-            &prev_txs,
-            app_input,
-            &self_spell_vk,
-            &tx_ins_beamed_source_utxos,
-            scroll_outputs.as_ref(),
-        )
-        .unwrap()
+/// Decodes [`SpellProverInput`] and returns deterministic CBOR `(self_spell_vk, spell)`.
+pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
+    let input: SpellProverInput = util::read(stdin).context("could not decode SpellProverInput")?;
+    ensure!(
+        is_correct_with_pins(&input, pins)?,
+        "the spell's Scrolls outputs have no key attestations"
     );
-
-    eprintln!("Spell is correct!");
-
-    (self_spell_vk, spell)
+    let public_values = to_serialized_pv(CURRENT_VERSION, &input.self_spell_vk, &input.spell);
+    ensure!(
+        public_values.len() <= MAX_STDOUT,
+        "public values exceed the {MAX_STDOUT} B stdout cap"
+    );
+    Ok(public_values)
 }
 
 #[cfg(test)]
-mod test {
-    #[test]
-    fn dummy() {}
-}
+mod tests;

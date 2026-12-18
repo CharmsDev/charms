@@ -1,26 +1,45 @@
 #!/usr/bin/env bash
-# Build the zkVM guests and copy the ELFs, keys, and generated sources into the repo.
+# Build the six teeVM guests for wasm32-wasip1 and copy the modules to target/teevm-guests.
+# Deployment pins come from the environment (see charms-teevm's V16DeploymentPins::from_env);
+# an unset pin is compiled in as a fail-closed sentinel.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-docker build -f charms-spell-checker/Dockerfile -t charms-guests .
+target_dir="${CARGO_TARGET_DIR:-$root/target/guests}"
+out="$root/target/teevm-guests"
+# teeVM v0 rejects larger modules.
+max_bytes=$((10 * 1024 * 1024))
 
-cid=$(docker create charms-guests)
-trap 'docker rm "$cid" >/dev/null' EXIT
+if command -v rustup >/dev/null 2>&1; then
+  rustup target add wasm32-wasip1 >/dev/null
+fi
 
-mkdir -p src/bin
-copy() {
-  docker cp "$cid:$1" "$2"
-}
+# crate:binary
+guests=(
+  charms-spell-checker:charms-spell-checker
+  charms-scrolls-bitcoin-guest:charms-scrolls-bitcoin-guest
+  charms-scrolls-litecoin-guest:charms-scrolls-litecoin-guest
+  charms-cardano-guest:charms-cardano-guest
+  charms-cardano-guest:charms-cardano-guest-stub
+  charms-eth-verifier-guest:charms-eth-verifier-guest
+  charms-metadata-guest:charms-metadata-guest
+)
 
-copy /out/charms-spell-checker src/bin/charms-spell-checker
-copy /out/charms-proof-wrapper src/bin/charms-proof-wrapper
-copy /out/charms-spell-checker-vk.bin src/bin/charms-spell-checker-vk.bin
-copy /out/charms-proof-wrapper-vk.bin src/bin/charms-proof-wrapper-vk.bin
-copy /out/charms-proof-wrapper-lib.rs charms-proof-wrapper/src/lib.rs
-copy /out/charms-lib.rs charms-lib/src/lib.rs
+mkdir -p "$out"
+for guest in "${guests[@]}"; do
+  crate=${guest%%:*}
+  bin=${guest#*:}
+  cargo build --locked --release --target wasm32-wasip1 \
+    --manifest-path "$crate/Cargo.toml" --bin "$bin" --target-dir "$target_dir"
+  wasm="$target_dir/wasm32-wasip1/release/$bin.wasm"
+  size=$(wc -c <"$wasm")
+  if ((size > max_bytes)); then
+    echo "$bin.wasm is $size bytes, over the $max_bytes byte teeVM module cap" >&2
+    exit 1
+  fi
+  cp "$wasm" "$out/$bin.wasm"
+done
 
-chmod +x src/bin/charms-spell-checker src/bin/charms-proof-wrapper
-file src/bin/charms-spell-checker src/bin/charms-proof-wrapper
+wc -c "$out"/*.wasm
