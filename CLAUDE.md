@@ -28,6 +28,10 @@ cargo check --locked --target wasm32-unknown-unknown --no-default-features --fea
 cargo build --locked --target wasm32-wasip1 --no-default-features --features cli
 wasmtime run target/wasm32-wasip1/debug/charms.wasm --help
 
+# Build the WASI CLI that proves over wasi:http, and run it under Wasmtime
+cargo build --locked --target wasm32-wasip2 --no-default-features --features cli,wasi-http
+wasmtime run -S http --dir . target/wasm32-wasip2/debug/charms.wasm spell prove --identity id.pem ...
+
 # Build the seven teeVM guest modules into target/teevm-guests/ (fails over the 10 MiB cap)
 charms-spell-checker/build-guests.sh
 
@@ -47,7 +51,7 @@ cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_bitcoin -p fi
 charms app build
 ```
 
-`wasm32-wasip1` builds of `secp256k1-sys` need `clang` and a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/wasm32-wasip1` and `/usr/lib/wasm32-wasip1` to the `wasm32-wasi` directories next to them.
+`wasm32-wasip1` and `wasm32-wasip2` builds of `secp256k1-sys` need `clang` and a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/<target>` and `/usr/lib/<target>` to the `wasm32-wasi` directories next to them, for both targets.
 
 ## Project Overview
 
@@ -59,13 +63,14 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 ## Targets
 
-The `charms` crate builds for three targets:
+The `charms` crate builds for these targets:
 
 - **Native Rust library and CLI.** The default build.
-- **Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. `charms-lib` is the `wasm-bindgen` entry.
-- **WASI CLI** (`wasm32-wasip1`, `--no-default-features --features cli`) that runs under Wasmtime.
+- **Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. `charms-lib` is the `wasm-bindgen` entry. `proveSpell(request, auth, options)` proves through `ic-agent`. `auth` is `{ pem }`, or `{ sessionKeyPem, delegationChain }` with an `@dfinity/identity` `DelegationChain.toJSON()`. `options` is `{ teevmCanisterId?, icUrl?, pins? }`.
+- **WASI CLI** (`wasm32-wasip2`, `--no-default-features --features cli,wasi-http`) that runs under Wasmtime with `-S http`. `spell prove --identity <PEM>` calls teeVM through `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key, because `ic-agent` does not build for WASI.
+- **Offline WASI CLI** (`wasm32-wasip1`, `--no-default-features --features cli`). It cannot reach teeVM, so `spell prove` stops before proving.
 
-Every target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal.
+Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal.
 
 ## Workspace Architecture
 
@@ -153,7 +158,7 @@ Other directories:
 Main commands in `src/cli/`:
 
 - `spell check` - Run app contracts locally in WASM (`--spell`, `--app-bins`, `--private-inputs`, `--app-signatures`, `--prev-txs`, `--beamed-from`, `--chain`)
-- `spell prove` - Prove a spell through teeVM and print the chain transactions (adds `--change-address`, `--fee-rate`, and `--collateral-utxo` for Cardano)
+- `spell prove` - Prove a spell through teeVM and print the chain transactions (adds `--identity` or `CHARMS_ICP_IDENTITY`, `--teevm-canister`, `--change-address`, `--fee-rate`, and `--collateral-utxo` for Cardano)
 - `spell vk` - Print the protocol version and `SPELL_VK`
 - `tx show-spell` - Extract and display a spell from a transaction (`--tx`, `--chain`, `--json`)
 - `tx build` - Encode an Ethereum Charms record as `transact` calldata
@@ -165,7 +170,7 @@ Main commands in `src/cli/`:
 - `app verify [--bin] [--sig]` - Verify an app binary's signature(s)
 - `teevm keygen --out <FILE>` - Generate a Falcon-1024 teeVM developer key
 - `teevm vk (--pubkey <FILE> | --wasm <FILE>)` - Print a developer-signed module VK, or an immutable module VK
-- `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE>]] --out <FILE>` - Write a Candid `DeployRequest` for teeVM `deploy`. Without `--key` it is an immutable deploy
+- `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE>]] --out <FILE> [--allow-oversized]` - Write a Candid `DeployRequest` for teeVM `deploy`, with the module gzipped when that is smaller. Without `--key` it is an immutable deploy. Refuses a module over 10 MiB, and a request over the 2 MiB ICP ingress limit unless `--allow-oversized`
 - `wallet list` - List UTXOs with charms (calls `bitcoin-cli listunspent`)
 - `util dest` - Derive a hex `dest` from an address (`--addr`) or Cardano proxy address (`--apps`)
 - `completions <SHELL>` - Generate shell completion scripts

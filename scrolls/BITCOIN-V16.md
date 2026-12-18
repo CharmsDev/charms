@@ -167,6 +167,8 @@ teevm module_metadata "(record { vk = $(blob "$CARDANO_VK") })" --query
 teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Ed25519 } } })"
 ```
 
+`sign-deploy` hashes and signs the decompressed module, and refuses a module over 10 MiB. The request carries the module gzipped when gzip makes it smaller. A `deploy` call from `teevm` is an ICP ingress message, so `sign-deploy` refuses a request over 2 MiB. Pass `--allow-oversized` only to write a request for a canister that relays it to teeVM by inter-canister call.
+
 Check these results:
 
 - `deploy` returns `CARDANO_VK`.

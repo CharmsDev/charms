@@ -12,7 +12,7 @@ use crate::tx::{
 };
 use anyhow::anyhow;
 use charms_client::{
-    SpellProverInput, attested_pins,
+    NormalizedSpell, SpellProverInput, attested_pins,
     bitcoin_tx::{BitcoinTx, LitecoinTx},
     cardano_tx::CardanoTx,
     ethereum_tx::{hosting_chain, record_with_proof},
@@ -39,7 +39,20 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
             .v16_pubkey_attestation(&prove_request.prev_txs)
             .await?;
         let pins = attested_pins(&prover.verification_pins(), &spell_vk, attestation.as_ref())?;
-        validate_prove_request(&mut prove_request, &spell_vk, &pins)?;
+        let scrolls_inputs = match prove_request.chain {
+            chain @ (Chain::Bitcoin | Chain::Litecoin) => {
+                scrolls_bitcoin::detect_scrolls_inputs(
+                    &prover.transport,
+                    &prover.pins,
+                    chain,
+                    &hosted_inputs(&prove_request.spell),
+                    &by_txid(&prove_request.prev_txs),
+                )
+                .await?
+            }
+            Chain::Cardano | Chain::Ethereum => Default::default(),
+        };
+        validate_prove_request(&mut prove_request, &spell_vk, &pins, scrolls_inputs.len())?;
 
         let ProveRequest {
             spell: mut norm_spell,
@@ -90,6 +103,7 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
                     &prev_txs_by_id,
                     &spell_data,
                     fee_rate,
+                    scrolls_inputs.len(),
                 )?;
                 let mut inner = match &tx {
                     Tx::Bitcoin(tx) => tx.inner().clone(),
@@ -102,6 +116,7 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
                     chain,
                     &mut inner,
                     &prev_txs_by_id,
+                    &scrolls_inputs,
                 )
                 .await?;
                 Ok(vec![match chain {
@@ -159,6 +174,16 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
     }
 }
 
+/// The inputs of the Bitcoin or Litecoin transaction hosting `spell`.
+fn hosted_inputs(spell: &NormalizedSpell) -> bitcoin::Transaction {
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: bitcoin_tx::tx_input(spell.tx.ins.as_deref().unwrap_or_default()),
+        output: vec![],
+    }
+}
+
 /// Whether `err` came from a teeVM call rather than from the request.
 pub fn is_teevm_failure(err: &anyhow::Error) -> bool {
     err.chain()
@@ -166,26 +191,53 @@ pub fn is_teevm_failure(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::spell::prove::{
         test_transport::{FakeTeeVm, pins, prover},
         verify_bip340,
     };
-    use bitcoin::{Amount, Network, ScriptBuf, TxIn, TxOut, WPubkeyHash, hashes::Hash};
+    use crate::tx::bitcoin_tx::{
+        CHANGE_OUTPUT_WEIGHT_UNITS, KEY_PATH_WITNESS_WEIGHT_UNITS, prevout,
+    };
+    use bitcoin::{
+        Amount, FeeRate, Network, OutPoint, ScriptBuf, TxIn, TxOut, Txid, WPubkeyHash, Weight,
+        Witness,
+        hashes::Hash,
+        script::Builder,
+        secp256k1::{Keypair, Message, Secp256k1, SecretKey},
+    };
     use charms_client::{
         NormalizedCharms, NormalizedSpell, VerificationPins,
         ethereum_tx::{EthereumTx, PlaceholderRequest, eth_verifier_digest, plan_placeholder},
-        scrolls::{scrolls_p2tr_script_pubkey, scrolls_signing_nonce},
+        is_correct_with_pins, plain_cardano_prev_txids,
+        scrolls::{
+            SCROLLS_WITNESS_WEIGHT_UNITS, coinbase_utxo_id, scrolls_p2tr_script_pubkey,
+            scrolls_signing_nonce, scrolls_tapscript_sighash,
+        },
         tx::{EnchantedTx, to_serialized_pv},
     };
-    use charms_data::{NativeOutput, UtxoId};
+    use charms_data::{
+        App, AppSignature, B32, Data, NativeOutput, TOKEN, TxId, UtxoId, VersionedApp,
+    };
     use charms_teevm::crypto::FALCON_1024_SIG_LEN;
-    use std::collections::BTreeSet;
+    use cml_chain::{
+        Value,
+        address::EnterpriseAddress,
+        assets::MultiAsset,
+        certs::Credential,
+        crypto::{Ed25519KeyHash, TransactionHash},
+        transaction::{
+            Transaction as CardanoTransaction, TransactionBody, TransactionInput,
+            TransactionOutput, TransactionWitnessSet,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet};
 
     const SPELL_VK: [u8; 32] = [0x51; 32];
 
-    fn request(spell: NormalizedSpell, prev_txs: Vec<Tx>, chain: Chain) -> ProveRequest {
+    pub(crate) fn request(spell: NormalizedSpell, prev_txs: Vec<Tx>, chain: Chain) -> ProveRequest {
         ProveRequest {
             spell,
             app_private_inputs: Default::default(),
@@ -200,7 +252,7 @@ mod tests {
         }
     }
 
-    fn prove_spell_tx() -> ProveSpellTxImpl<FakeTeeVm> {
+    pub(crate) fn prove_spell_tx() -> ProveSpellTxImpl<FakeTeeVm> {
         ProveSpellTxImpl::new(prover())
     }
 
@@ -242,7 +294,8 @@ mod tests {
         assert_never_ran(&prove_spell_tx);
     }
 
-    fn ethereum_hosted(amount: u64) -> (NormalizedSpell, Vec<Tx>) {
+    /// A spell spending an Ethereum placeholder record's output 0 into one Ethereum output.
+    pub(crate) fn ethereum_hosted(amount: u64) -> (NormalizedSpell, Vec<Tx>) {
         let mut salt = [0u8; 32];
         salt[31] = 9;
         let carried: NormalizedSpell = serde_yaml::from_str(
@@ -414,5 +467,353 @@ app_public_inputs: {}
         let teevm = anyhow!("canister rejected").context(crate::spell::prove::TEEVM_CALL_FAILED);
         assert!(is_teevm_failure(&teevm.context("proving")));
         assert!(!is_teevm_failure(&anyhow!("coins[0].amount must be 0")));
+    }
+
+    fn scrolls_key(signing_nonce: &[u8; 32]) -> bitcoin::XOnlyPublicKey {
+        FakeTeeVm::schnorr_keypair(&[0x52; 32], signing_nonce)
+            .x_only_public_key()
+            .0
+    }
+
+    fn bitcoin_tx(input: TxIn, output: TxOut) -> Tx {
+        Tx::Bitcoin(BitcoinTx::Simple(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![input],
+            output: vec![output],
+        }))
+    }
+
+    fn spending(txid: [u8; 32], vout: u32) -> TxIn {
+        TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array(txid), vout),
+            ..Default::default()
+        }
+    }
+
+    /// A user's Taproot output whose key is not a Scrolls key.
+    fn user_p2tr() -> Tx {
+        let secp = Secp256k1::new();
+        let key = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[0x21; 32]).unwrap());
+        let script_pubkey = ScriptBuf::new_p2tr(&secp, key.x_only_public_key().0, None);
+        bitcoin_tx(
+            spending([0x22; 32], 0),
+            TxOut {
+                value: Amount::from_sat(30_000),
+                script_pubkey,
+            },
+        )
+    }
+
+    /// Proves a spell spending output 0 of each of `prev_txs` into one coin, and checks the
+    /// fee covers a Scrolls witness for each of the first `scrolls` inputs and a key-path
+    /// witness for the rest.
+    async fn spend_bitcoin_outputs(
+        prev_txs: Vec<Tx>,
+        scrolls: usize,
+    ) -> (
+        bitcoin::Transaction,
+        Vec<TxOut>,
+        ProveSpellTxImpl<FakeTeeVm>,
+    ) {
+        let ins: Vec<UtxoId> = prev_txs.iter().map(|tx| UtxoId(tx.tx_id(), 0)).collect();
+        let prevouts: Vec<TxOut> = (prev_txs.iter())
+            .map(|tx| prevout(tx, 0).unwrap().clone())
+            .collect();
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(ins.clone());
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 10_000,
+            dest: p2wpkh(2).to_bytes(),
+            content: None,
+        }]);
+        let mut request = request(spell, prev_txs, Chain::Bitcoin);
+        request.change_address = bitcoin::Address::from_script(&p2wpkh(3), Network::Regtest)
+            .unwrap()
+            .to_string();
+        request.fee_rate = 2.0;
+        let prove_spell_tx = prove_spell_tx();
+
+        let txs = prove_spell_tx.prove_spell_tx(request).await.unwrap();
+
+        let [Tx::Bitcoin(tx)] = txs.as_slice() else {
+            panic!("one Bitcoin transaction: {txs:?}");
+        };
+        let tx = tx.inner().clone();
+        assert_eq!(tx.output.last().unwrap().script_pubkey, p2wpkh(3));
+        let mut unsigned = tx.clone();
+        unsigned.output.pop();
+        unsigned
+            .input
+            .iter_mut()
+            .for_each(|input| input.witness = Witness::new());
+        let witnesses = SCROLLS_WITNESS_WEIGHT_UNITS * scrolls as u64
+            + KEY_PATH_WITNESS_WEIGHT_UNITS * (ins.len() - scrolls) as u64;
+        let reserved = unsigned.weight() + Weight::from_wu(witnesses + CHANGE_OUTPUT_WEIGHT_UNITS);
+        let fee = FeeRate::from_sat_per_kwu(500).fee_wu(reserved).unwrap();
+        let paid: Amount = prevouts.iter().map(|out| out.value).sum::<Amount>()
+            - tx.output.iter().map(|out| out.value).sum::<Amount>();
+        assert_eq!(paid, fee);
+        (tx, prevouts, prove_spell_tx)
+    }
+
+    /// The Scrolls witness of input 0 is a valid Tapscript spend by `key`, and teeVM was asked
+    /// to sign under `signing_nonce`.
+    fn assert_scrolls_signed(
+        tx: &bitcoin::Transaction,
+        prevouts: &[TxOut],
+        key: &bitcoin::XOnlyPublicKey,
+        signing_nonce: &[u8; 32],
+        prove_spell_tx: &ProveSpellTxImpl<FakeTeeVm>,
+    ) {
+        let witness = &tx.input[0].witness;
+        assert_eq!(witness.size() as u64, SCROLLS_WITNESS_WEIGHT_UNITS);
+        let sighash = scrolls_tapscript_sighash(tx, 0, prevouts, key).unwrap();
+        let signature: [u8; 64] = witness.nth(0).unwrap().try_into().unwrap();
+        assert!(verify_bip340(&key.serialize(), &sighash, &signature));
+        let calls = prove_spell_tx.prover.transport.calls.lock().unwrap();
+        let scrolls_runs: Vec<_> = (calls.iter())
+            .filter(|call| call.0 == "run" && call.1 == [0x52; 32])
+            .collect();
+        assert_eq!(scrolls_runs.len(), 1, "{calls:?}");
+        assert_eq!(&scrolls_runs[0].2, signing_nonce);
+        assert_eq!(scrolls_runs[0].3, Some(sighash.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_scrolls_output_of_a_spell_less_coinbase_is_detected_fee_estimated_and_signed() {
+        let signing_nonce = scrolls_signing_nonce(&coinbase_utxo_id(840_000), 0);
+        let key = scrolls_key(&signing_nonce);
+        let coinbase = bitcoin_tx(
+            TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: Builder::new().push_int(840_000).into_script(),
+                ..Default::default()
+            },
+            TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: scrolls_p2tr_script_pubkey(&key),
+            },
+        );
+
+        let (tx, prevouts, prove_spell_tx) =
+            spend_bitcoin_outputs(vec![coinbase, user_p2tr()], 1).await;
+
+        assert_scrolls_signed(&tx, &prevouts, &key, &signing_nonce, &prove_spell_tx);
+        assert!(
+            tx.input[1].witness.is_empty(),
+            "the user signs their own input"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scrolls_output_of_a_plain_transaction_is_detected_fee_estimated_and_signed() {
+        let signing_nonce = scrolls_signing_nonce(&UtxoId(TxId([9; 32]), 3), 0);
+        let key = scrolls_key(&signing_nonce);
+        let creator = bitcoin_tx(
+            spending([9; 32], 3),
+            TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: scrolls_p2tr_script_pubkey(&key),
+            },
+        );
+
+        let (tx, prevouts, prove_spell_tx) = spend_bitcoin_outputs(vec![creator], 1).await;
+
+        assert_scrolls_signed(&tx, &prevouts, &key, &signing_nonce, &prove_spell_tx);
+    }
+
+    #[tokio::test]
+    async fn a_user_taproot_input_is_not_taken_for_a_scrolls_input() {
+        let (tx, _, prove_spell_tx) = spend_bitcoin_outputs(vec![user_p2tr()], 0).await;
+
+        assert!(tx.input[0].witness.is_empty());
+        let calls = prove_spell_tx.prover.transport.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|call| !(call.0 == "run" && call.1 == [0x52; 32])),
+            "{calls:?}"
+        );
+    }
+
+    const ADA: u64 = 1_000_000;
+
+    /// A Wasm module whose `_start` accepts every transaction and whose `__app_version` returns
+    /// `version`.
+    fn versioned_wasm(version: u8) -> Vec<u8> {
+        assert!(version < 0x40, "one-byte SLEB128 immediate");
+        [
+            &b"\0asm\x01\0\0\0"[..],
+            &[0x01, 0x08, 0x02, 0x60, 0x00, 0x00, 0x60, 0x00, 0x01, 0x7f],
+            &[0x03, 0x03, 0x02, 0x00, 0x01],
+            &[0x05, 0x03, 0x01, 0x00, 0x01],
+            &[0x07, 0x23, 0x03, 0x06],
+            b"memory",
+            &[0x02, 0x00, 0x06],
+            b"_start",
+            &[0x00, 0x00, 0x0d],
+            b"__app_version",
+            &[0x00, 0x01],
+            &[
+                0x0a, 0x09, 0x02, 0x02, 0x00, 0x0b, 0x04, 0x00, 0x41, version, 0x0b,
+            ],
+        ]
+        .concat()
+    }
+
+    /// A versioned `TOKEN` app keyed by the BIP-340 secret `[seed; 32]`, and its binary at
+    /// `version` signed by that key.
+    fn signed_token(seed: u8, version: u8) -> (App, VersionedApp, AppInput) {
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        let public_key = keypair.x_only_public_key().0.serialize();
+        let wasm = versioned_wasm(version);
+        let wasm_hash = B32(Sha256::digest(&wasm).into());
+        let signature = secp
+            .sign_schnorr_no_aux_rand(&Message::from_digest(wasm_hash.0), &keypair)
+            .serialize();
+        let app = App {
+            tag: TOKEN,
+            identity: B32([0x31; 32]),
+            vk: B32(Sha256::digest(public_key).into()),
+        };
+        let app_input = AppInput {
+            app_binaries: BTreeMap::from([(wasm_hash.clone(), wasm)]),
+            app_private_inputs: BTreeMap::new(),
+            app_signatures: BTreeMap::from([(
+                app.vk.clone(),
+                AppSignature {
+                    public_key: B32(public_key),
+                    signature,
+                },
+            )]),
+        };
+        let version = VersionedApp {
+            version: version.into(),
+            wasm_hash,
+        };
+        (app, version, app_input)
+    }
+
+    fn key_address(byte: u8) -> Address {
+        EnterpriseAddress::new(0, Credential::new_pub_key(Ed25519KeyHash::from([byte; 28])))
+            .to_address()
+    }
+
+    fn ada_funding(seed: u8, lovelace: u64) -> Tx {
+        let input = TransactionInput::new(TransactionHash::from([seed; 32]), 0);
+        let value = Value::new(lovelace, MultiAsset::new());
+        let output = TransactionOutput::new(key_address(seed), value, None, None);
+        let body = TransactionBody::new(vec![input].into(), vec![output], 200_000);
+        let tx = CardanoTransaction::new(body, TransactionWitnessSet::new(), true, None);
+        Tx::Cardano(CardanoTx::Simple(tx))
+    }
+
+    /// Spends `ins` into one output holding `amount` of `app`, declaring `version`.
+    fn token_request(
+        app: &App,
+        version: Option<&VersionedApp>,
+        ins: &[&Tx],
+        amount: u64,
+        app_input: Option<&AppInput>,
+    ) -> ProveRequest {
+        let mut spell = NormalizedSpell::default();
+        spell.app_public_inputs.insert(app.clone(), Data::empty());
+        if let Some(version) = version {
+            spell.versioned_apps.insert(app.vk.clone(), version.clone());
+        }
+        spell.tx.ins = Some(ins.iter().map(|tx| UtxoId(tx.tx_id(), 0)).collect());
+        spell.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&amount))])];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 2 * ADA,
+            dest: key_address(9).to_raw_bytes(),
+            content: None,
+        }]);
+        let prev_txs = ins.iter().map(|tx| (*tx).clone()).collect();
+        let mut request = request(spell, prev_txs, Chain::Cardano);
+        request.change_address = key_address(8).to_bech32(None).unwrap();
+        request.collateral_utxo = Some(UtxoId(TxId([0x77; 32]), 0));
+        if let Some(app_input) = app_input {
+            request.binaries = app_input.app_binaries.clone();
+            request.app_signatures = app_input.app_signatures.clone();
+        }
+        request
+    }
+
+    async fn prove_one(prove_spell_tx: &ProveSpellTxImpl<FakeTeeVm>, request: ProveRequest) -> Tx {
+        let txs = prove_spell_tx.prove_spell_tx(request).await.unwrap();
+        let [tx] = txs.try_into().unwrap();
+        tx
+    }
+
+    fn runs(prove_spell_tx: &ProveSpellTxImpl<FakeTeeVm>) -> usize {
+        let calls = prove_spell_tx.prover.transport.calls.lock().unwrap();
+        calls.iter().filter(|call| call.0 == "run").count()
+    }
+
+    #[tokio::test]
+    async fn a_versioned_cardano_token_moved_plainly_can_be_burned() {
+        let (app, version, app_input) = signed_token(0x33, 1);
+        let pins = VerificationPins::from_deployment_pins(&pins());
+        let prove_spell_tx = prove_spell_tx();
+
+        let funding = ada_funding(1, 20 * ADA);
+        let mint = token_request(&app, Some(&version), &[&funding], 1000, Some(&app_input));
+        let minted = prove_one(&prove_spell_tx, mint).await;
+        minted
+            .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+            .unwrap();
+
+        let runs_before_transfer = runs(&prove_spell_tx);
+        let fees = ada_funding(2, 10 * ADA);
+        let transfer = token_request(&app, None, &[&minted, &fees], 1000, None);
+        let plain = prove_one(&prove_spell_tx, transfer).await;
+        assert_eq!(
+            runs(&prove_spell_tx),
+            runs_before_transfer,
+            "nothing to prove"
+        );
+        let Tx::Cardano(CardanoTx::Simple(plain_tx)) = &plain else {
+            panic!("a Cardano transaction: {plain:?}");
+        };
+        assert!(
+            plain_tx
+                .body
+                .outputs
+                .iter()
+                .all(|out| out.datum().is_none())
+        );
+        assert!(plain_tx.body.required_signers.is_none());
+        assert_eq!(
+            plain_cardano_prev_txids(&[plain.clone()], &SPELL_VK, &pins),
+            BTreeSet::from([plain.tx_id()])
+        );
+
+        let fees = ada_funding(3, 20 * ADA);
+        let burn = token_request(
+            &app,
+            Some(&version),
+            &[&plain, &fees],
+            600,
+            Some(&app_input),
+        );
+        let burned = prove_one(&prove_spell_tx, burn).await;
+
+        let proven = burned
+            .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+            .unwrap();
+        let input = SpellProverInput {
+            self_spell_vk: SPELL_VK,
+            prev_txs: vec![plain, fees],
+            spell: proven,
+            tx_ins_beamed_source_utxos: BTreeMap::new(),
+            app_input: Some(app_input),
+            v16_pubkey_attestation: None,
+            scroll_attestations: None,
+            scroll_chain: None,
+        };
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
     }
 }

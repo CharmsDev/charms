@@ -5,18 +5,17 @@ use anyhow::{anyhow, ensure};
 use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey, schnorr};
 use charms_client::{
     CURRENT_VERSION, NormalizedSpell, SpellProverInput, VerificationPins, attested_pins,
-    cardano_tx::PRE_V16_BURN_SCRIPT_HASH,
-    ethereum_tx::{ETHEREUM_FINALITY, eth_verifier_digest},
+    ethereum_tx::eth_verifier_digest,
     is_correct_with_pins,
     tx::{Tx, extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::util;
 use charms_teevm::{
-    SignatureScheme,
-    crypto::verify_falcon_1024,
-    pins::V16DeploymentPins,
-    types::{PRODUCTION_TEEVM_CANISTER_ID_BYTES, PublicKeyAttestation},
+    SignatureScheme, crypto::verify_falcon_1024, pins::V16DeploymentPins,
+    types::PublicKeyAttestation,
 };
+#[cfg(any(feature = "native", feature = "wasm", feature = "wasi-http"))]
+use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{Bytes, serde_as};
@@ -52,15 +51,38 @@ impl SealedRun {
     }
 }
 
+/// The ICP API boundary nodes.
+pub const IC_URL: &str = "https://icp-api.io";
+
+/// `Send` off Wasm. Wasm teeVM futures hold JavaScript or WASI handles.
+#[cfg(not(target_family = "wasm"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_family = "wasm"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_family = "wasm")]
+pub trait MaybeSend {}
+#[cfg(target_family = "wasm")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// `Sync` off Wasm.
+#[cfg(not(target_family = "wasm"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_family = "wasm"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+#[cfg(target_family = "wasm")]
+pub trait MaybeSync {}
+#[cfg(target_family = "wasm")]
+impl<T: ?Sized> MaybeSync for T {}
+
 /// The teeVM calls a Charms client makes. [`charms_teevm::client::TeeVmClient`] implements it
-/// over ICP.
-pub trait TeeVmTransport: Send + Sync {
+/// over `ic-agent`, and `teevm_wasi::WasiTeeVmClient` over `wasi:http`.
+pub trait TeeVmTransport: MaybeSend + MaybeSync {
     fn public_keys(
         &self,
         vk: &[u8; 32],
         signing_nonce: &[u8; 32],
         schemes: BTreeSet<SignatureScheme>,
-    ) -> impl Future<Output = anyhow::Result<PublicKeyAttestation>> + Send;
+    ) -> impl Future<Output = anyhow::Result<PublicKeyAttestation>> + MaybeSend;
 
     /// `prepare`, seal `private_input` to the caller, then `run`.
     fn run_sealed(
@@ -70,23 +92,41 @@ pub trait TeeVmTransport: Send + Sync {
         schemes: BTreeSet<SignatureScheme>,
         signing_nonce: &[u8; 32],
         committed: Option<Vec<u8>>,
-    ) -> impl Future<Output = anyhow::Result<SealedRun>> + Send;
+    ) -> impl Future<Output = anyhow::Result<SealedRun>> + MaybeSend;
 }
 
-#[cfg(feature = "native")]
+/// A ChaCha20 RNG seeded from the platform's randomness.
+#[cfg(any(feature = "native", feature = "wasm", feature = "wasi-http"))]
+pub fn seeded_rng() -> anyhow::Result<ChaCha20Rng> {
+    let mut seed = [0; 32];
+    getrandom::getrandom(&mut seed).map_err(|e| anyhow!("no platform randomness: {e}"))?;
+    Ok(ChaCha20Rng::from_seed(seed))
+}
+
+#[cfg(any(feature = "native", feature = "wasm"))]
 mod client {
-    use super::{SealedRun, TEEVM_CALL_FAILED, TeeVmTransport};
-    use anyhow::{Context, bail};
-    use charms_teevm::{SignatureScheme, client::TeeVmClient, types::PublicKeyAttestation};
+    use super::{
+        IC_URL, SealedRun, TEEVM_CALL_FAILED, TeeVmTransport, deployment_pins,
+        deployment_pins_overridden_by, seeded_rng,
+    };
+    use crate::spell::{ProveSpellTxImpl, TeeVmSpellProver};
+    use anyhow::{Context, anyhow, bail};
+    use charms_teevm::{
+        SignatureScheme, client::TeeVmClient, pins::V16DeploymentPins, types::PublicKeyAttestation,
+    };
     use ic_agent::{
         Agent, Identity,
         export::Principal,
-        identity::{BasicIdentity, Prime256v1Identity, Secp256k1Identity},
+        identity::{
+            BasicIdentity, DelegatedIdentity, Delegation, Prime256v1Identity, Secp256k1Identity,
+            SignedDelegation,
+        },
     };
-    use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
-    use std::{collections::BTreeSet, path::Path};
-
-    pub const IC_URL: &str = "https://icp-api.io";
+    use serde::Deserialize;
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+    #[cfg(feature = "native")]
+    use std::path::Path;
 
     impl TeeVmTransport for TeeVmClient {
         async fn public_keys(
@@ -108,7 +148,7 @@ mod client {
             signing_nonce: &[u8; 32],
             committed: Option<Vec<u8>>,
         ) -> anyhow::Result<SealedRun> {
-            let mut rng = ChaCha20Rng::from_seed(bitcoin::secp256k1::rand::random());
+            let mut rng = seeded_rng()?;
             let response = TeeVmClient::run_sealed(
                 self,
                 vk,
@@ -130,38 +170,181 @@ mod client {
     }
 
     /// An ICP identity from a PEM file: secp256k1 (`dfx` default), Ed25519 or P-256.
+    #[cfg(feature = "native")]
     pub fn load_identity(pem_path: &Path) -> anyhow::Result<Box<dyn Identity>> {
         let pem = std::fs::read(pem_path)
             .with_context(|| format!("reading ICP identity {}", pem_path.display()))?;
-        if let Ok(identity) = Secp256k1Identity::from_pem(pem.as_slice()) {
-            return Ok(Box::new(identity));
-        }
-        if let Ok(identity) = BasicIdentity::from_pem(pem.as_slice()) {
-            return Ok(Box::new(identity));
-        }
-        if let Ok(identity) = Prime256v1Identity::from_pem(pem.as_slice()) {
-            return Ok(Box::new(identity));
-        }
-        bail!(
-            "{} is not a secp256k1, Ed25519 or P-256 PEM identity",
-            pem_path.display()
-        )
+        load_identity_from_pem_bytes(&pem).map_err(|e| anyhow!("{}: {e}", pem_path.display()))
     }
 
-    /// A teeVM client calling `canister_id` as the identity in `pem_path`. Refuses the anonymous
-    /// principal.
-    pub fn connect(pem_path: &Path, canister_id: Principal) -> anyhow::Result<TeeVmClient> {
+    /// An ICP identity from PEM bytes: secp256k1 (`dfx` default), Ed25519 or P-256.
+    pub fn load_identity_from_pem_bytes(pem: &[u8]) -> anyhow::Result<Box<dyn Identity>> {
+        if let Ok(identity) = Secp256k1Identity::from_pem(pem) {
+            return Ok(Box::new(identity));
+        }
+        if let Ok(identity) = BasicIdentity::from_pem(pem) {
+            return Ok(Box::new(identity));
+        }
+        if let Ok(identity) = Prime256v1Identity::from_pem(pem) {
+            return Ok(Box::new(identity));
+        }
+        bail!("not a secp256k1, Ed25519 or P-256 PEM identity")
+    }
+
+    /// `@dfinity/identity` `DelegationChain.toJSON()`: hex keys, signatures and targets, and a
+    /// hex nanosecond expiration.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DelegationChainJson {
+        delegations: Vec<SignedDelegationJson>,
+        public_key: String,
+    }
+
+    #[derive(Deserialize)]
+    struct SignedDelegationJson {
+        delegation: DelegationJson,
+        signature: String,
+    }
+
+    #[derive(Deserialize)]
+    struct DelegationJson {
+        pubkey: String,
+        expiration: String,
+        #[serde(default)]
+        targets: Option<Vec<String>>,
+    }
+
+    fn signed_delegation(json: SignedDelegationJson) -> anyhow::Result<SignedDelegation> {
+        let targets = (json.delegation.targets)
+            .map(|targets| {
+                (targets.iter())
+                    .map(|target| Ok(Principal::try_from_slice(&hex::decode(target)?)?))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(SignedDelegation {
+            delegation: Delegation {
+                pubkey: hex::decode(&json.delegation.pubkey)?,
+                expiration: u64::from_str_radix(&json.delegation.expiration, 16)
+                    .context("delegation expiration is not hex")?,
+                targets,
+                permissions: None,
+            },
+            signature: hex::decode(&json.signature)?,
+        })
+    }
+
+    /// The session key in `session_key_pem`, acting for the principal that `delegation_chain`
+    /// (`DelegationChain.toJSON()` of `@dfinity/identity`) delegates from. Refuses a chain whose
+    /// signatures do not link that principal to the session key.
+    pub fn load_delegated_identity(
+        session_key_pem: &[u8],
+        delegation_chain: &str,
+    ) -> anyhow::Result<Box<dyn Identity>> {
+        let chain: DelegationChainJson =
+            serde_json::from_str(delegation_chain).context("parsing the delegation chain")?;
+        let delegations = (chain.delegations.into_iter())
+            .map(signed_delegation)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let identity = DelegatedIdentity::new(
+            hex::decode(&chain.public_key)?,
+            load_identity_from_pem_bytes(session_key_pem)?,
+            delegations,
+        )
+        .map_err(|e| anyhow!("the delegation chain does not reach the session key: {e}"))?;
+        Ok(Box::new(identity))
+    }
+
+    /// A prover calling teeVM at `ic_url` as `identity`. `canister_id` overrides the pinned
+    /// canister. Refuses the anonymous principal.
+    pub fn teevm_prover(
+        identity: Box<dyn Identity>,
+        ic_url: &str,
+        canister_id: Option<Principal>,
+        mut pins: V16DeploymentPins,
+    ) -> anyhow::Result<ProveSpellTxImpl<TeeVmClient>> {
+        let canister_id =
+            canister_id.unwrap_or_else(|| Principal::from_slice(pins.teevm_canister_id()));
+        pins.teevm_canister_id = Some(canister_id.as_slice().to_vec());
         let agent = Agent::builder()
-            .with_url(IC_URL)
-            .with_boxed_identity(load_identity(pem_path)?)
+            .with_url(ic_url)
+            .with_boxed_identity(identity)
             .build()
             .context("building the ICP agent")?;
-        Ok(TeeVmClient::new(agent, canister_id)?)
+        let transport = TeeVmClient::new(agent, canister_id)?;
+        Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
+            transport, pins,
+        )))
+    }
+
+    /// How `proveSpell` authenticates to teeVM.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    pub enum ProverAuth {
+        Pem {
+            pem: String,
+        },
+        /// `delegationChain` is `DelegationChain.toJSON()`, or that JSON as a string.
+        #[serde(rename_all = "camelCase")]
+        Delegation {
+            session_key_pem: String,
+            delegation_chain: Value,
+        },
+    }
+
+    /// Where `proveSpell` reaches teeVM. `pins` overrides the compiled deployment pins,
+    /// field by field, in the `CHARMS_V16_PINS_FILE` format.
+    #[derive(Deserialize, Default)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ProverOptions {
+        pub teevm_canister_id: Option<String>,
+        pub ic_url: Option<String>,
+        pub pins: Option<Value>,
+    }
+
+    pub fn prover_for(
+        auth: ProverAuth,
+        options: ProverOptions,
+    ) -> anyhow::Result<ProveSpellTxImpl<TeeVmClient>> {
+        let identity = match auth {
+            ProverAuth::Pem { pem } => load_identity_from_pem_bytes(pem.as_bytes())?,
+            ProverAuth::Delegation {
+                session_key_pem,
+                delegation_chain,
+            } => {
+                let chain = match delegation_chain {
+                    Value::String(json) => json,
+                    chain => chain.to_string(),
+                };
+                load_delegated_identity(session_key_pem.as_bytes(), &chain)?
+            }
+        };
+        let pins = match &options.pins {
+            Some(pins) => deployment_pins_overridden_by(&pins.to_string())?,
+            None => deployment_pins()?,
+        };
+        let canister_id = (options.teevm_canister_id.as_deref())
+            .map(|text| {
+                Principal::from_text(text)
+                    .with_context(|| format!("teevmCanisterId {text} is not a principal"))
+            })
+            .transpose()?;
+        teevm_prover(
+            identity,
+            options.ic_url.as_deref().unwrap_or(IC_URL),
+            canister_id,
+            pins,
+        )
     }
 }
 
 #[cfg(feature = "native")]
-pub use client::{IC_URL, connect, load_identity};
+pub use client::load_identity;
+#[cfg(any(feature = "native", feature = "wasm"))]
+pub use client::{
+    ProverAuth, ProverOptions, load_delegated_identity, load_identity_from_pem_bytes, prover_for,
+    teevm_prover,
+};
 
 /// Clears the inputs and coins a chain fills back in from the hosting transaction.
 pub fn clear_inputs_and_coins(mut norm_spell: NormalizedSpell) -> NormalizedSpell {
@@ -179,8 +362,32 @@ pub fn deployment_pins() -> anyhow::Result<V16DeploymentPins> {
 pub fn deployment_pins_from(
     env: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<V16DeploymentPins> {
-    let mut fields = json_fields(&compiled_deployment_pins())?;
-    for (name, value) in json_fields(&V16DeploymentPins::from_env(env)?)? {
+    overridden_pins(charms_lib::compiled_deployment_pins(), env)
+}
+
+/// The compiled pins, with every pin set in `overrides` (`CHARMS_V16_PINS_FILE` JSON) replaced.
+pub fn deployment_pins_overridden_by(overrides: &str) -> anyhow::Result<V16DeploymentPins> {
+    merged_pins(
+        charms_lib::compiled_deployment_pins(),
+        &V16DeploymentPins::from_json(overrides)?,
+    )
+}
+
+/// `compiled`, with every pin `env` sets replaced.
+fn overridden_pins(
+    compiled: V16DeploymentPins,
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<V16DeploymentPins> {
+    merged_pins(compiled, &V16DeploymentPins::from_env(env)?)
+}
+
+/// `base`, with every pin set in `overrides` replaced.
+fn merged_pins(
+    base: V16DeploymentPins,
+    overrides: &V16DeploymentPins,
+) -> anyhow::Result<V16DeploymentPins> {
+    let mut fields = json_fields(&base)?;
+    for (name, value) in json_fields(overrides)? {
         if !value.is_null() {
             fields.insert(name, value);
         }
@@ -194,31 +401,6 @@ fn json_fields(pins: &V16DeploymentPins) -> anyhow::Result<serde_json::Map<Strin
     match serde_json::to_value(pins)? {
         Value::Object(fields) => Ok(fields),
         _ => unreachable!("pins serialize to a JSON object"),
-    }
-}
-
-fn compiled_deployment_pins() -> V16DeploymentPins {
-    let pins = charms_lib::compiled_pins();
-    let key = |key: [u8; 32]| (key != [0; 32]).then_some(key);
-    V16DeploymentPins {
-        teevm_canister_id: (pins.teevm_canister_id != PRODUCTION_TEEVM_CANISTER_ID_BYTES)
-            .then(|| pins.teevm_canister_id.clone()),
-        attestation_key: (!pins.attestation_key.is_empty()).then(|| pins.attestation_key.clone()),
-        spell_vk: key(charms_lib::SPELL_VK),
-        v16_falcon_pubkey: pins.v16_falcon_pubkey.clone(),
-        scrolls_bitcoin_vk: key(pins.scrolls_bitcoin_vk),
-        scrolls_litecoin_vk: key(pins.scrolls_litecoin_vk),
-        cardano_vkey_hash: (pins.cardano_vkey_hash != [0; 28]).then_some(pins.cardano_vkey_hash),
-        v16_cardano_script: (!pins.v16_cardano_script.is_empty())
-            .then(|| pins.v16_cardano_script.clone()),
-        pre_v16_burn_script_hash: (pins.pre_v16_burn_script_hash != PRE_V16_BURN_SCRIPT_HASH)
-            .then_some(pins.pre_v16_burn_script_hash),
-        bitcoin_finality_vkey: key(pins.finality_vkeys.bitcoin),
-        litecoin_finality_vkey: key(pins.finality_vkeys.litecoin),
-        cardano_finality_vkey: key(pins.finality_vkeys.cardano),
-        ethereum_finality_vkey: (pins.finality_vkeys.ethereum.vkey != ETHEREUM_FINALITY.vkey)
-            .then_some(pins.finality_vkeys.ethereum.vkey),
-        ..Default::default()
     }
 }
 
@@ -589,6 +771,7 @@ mod tests {
     use super::{test_transport::*, *};
     use charms_client::{NormalizedCharms, bitcoin_tx::BitcoinTx, tx::EnchantedTx};
     use charms_data::{NativeOutput, TxId, UtxoId};
+    use charms_teevm::types::PRODUCTION_TEEVM_CANISTER_ID_BYTES;
 
     fn input(spell: NormalizedSpell, prev_txs: Vec<Tx>) -> SpellProverInput {
         SpellProverInput {
@@ -712,6 +895,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn without_env_overrides_every_compiled_pin_is_kept() {
+        assert_eq!(
+            deployment_pins_from(|_| None).unwrap(),
+            charms_lib::compiled_deployment_pins()
+        );
+    }
+
+    #[test]
+    fn env_overrides_keep_the_compiled_signing_pins() {
+        let compiled = V16DeploymentPins {
+            metadata_vk: Some([0x56; 32]),
+            metadata_signer_v16_pubkey: Some([0x57; 32]),
+            ..pins()
+        };
+        let pins = overridden_pins(compiled.clone(), |name| {
+            (name == "CHARMS_V16_SPELL_VK").then(|| "44".repeat(32))
+        })
+        .unwrap();
+        assert_eq!(
+            pins,
+            V16DeploymentPins {
+                spell_vk: Some([0x44; 32]),
+                ..compiled.clone()
+            }
+        );
+        assert!(
+            [
+                pins.cardano_vk,
+                pins.cardano_vkey,
+                pins.eth_verifier_vk,
+                pins.eth_verifier_pubkey,
+                pins.metadata_vk,
+                pins.metadata_signer_v16_pubkey,
+            ]
+            .iter()
+            .all(Option::is_some)
+        );
+    }
+
     #[tokio::test]
     async fn the_eth_verifier_signs_the_digest_of_the_proven_spell() {
         let prover = prover();
@@ -731,5 +954,140 @@ mod tests {
         let calls = prover.transport.calls.lock().unwrap();
         assert_eq!(calls[0].1, [0x55; 32]);
         assert_eq!(calls[0].3, Some(digest.to_vec()));
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod client_tests {
+    use super::*;
+    use ed25519_dalek::pkcs8::{EncodePrivateKey, spki::der::pem::LineEnding};
+    use ic_agent::{
+        Identity,
+        export::Principal,
+        identity::{BasicIdentity, Delegation},
+    };
+    use serde_json::json;
+
+    const OTHER_CANISTER: &str = "rrkah-fqaaa-aaaaa-aaaaq-cai";
+
+    fn ed25519_pem(seed: u8) -> String {
+        (ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    fn basic_identity(seed: u8) -> BasicIdentity {
+        BasicIdentity::from_pem(ed25519_pem(seed).as_bytes()).unwrap()
+    }
+
+    /// `DelegationChain.toJSON()` from the key of `root_seed` to the key of `session_seed`.
+    fn delegation_chain(root_seed: u8, session_seed: u8, tampered: bool) -> Value {
+        let root = basic_identity(root_seed);
+        let target = Principal::from_text(OTHER_CANISTER).unwrap();
+        let delegation = Delegation {
+            pubkey: basic_identity(session_seed).public_key().unwrap(),
+            expiration: 0x1800_0000_0000_0000,
+            targets: Some(vec![target]),
+            permissions: None,
+        };
+        let mut signature = (root.sign_delegation(&delegation).unwrap().signature).unwrap();
+        if tampered {
+            signature[0] ^= 1;
+        }
+        json!({
+            "delegations": [{
+                "delegation": {
+                    "expiration": format!("{:x}", delegation.expiration),
+                    "pubkey": hex::encode(&delegation.pubkey),
+                    "targets": [hex::encode_upper(target.as_slice())],
+                },
+                "signature": hex::encode(signature),
+            }],
+            "publicKey": hex::encode(root.public_key().unwrap()),
+        })
+    }
+
+    #[test]
+    fn pem_identities_of_each_supported_curve_load() {
+        let secp256k1 = k256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let p256 = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+        for pem in [
+            ed25519_pem(7),
+            secp256k1.to_sec1_pem(LineEnding::LF).unwrap().to_string(),
+            p256.to_sec1_pem(LineEnding::LF).unwrap().to_string(),
+        ] {
+            let identity = load_identity_from_pem_bytes(pem.as_bytes()).unwrap();
+            assert_ne!(identity.sender().unwrap(), Principal::anonymous());
+        }
+        assert_eq!(
+            load_identity_from_pem_bytes(b"not a key")
+                .err()
+                .unwrap()
+                .to_string(),
+            "not a secp256k1, Ed25519 or P-256 PEM identity"
+        );
+    }
+
+    #[test]
+    fn a_session_key_acts_for_the_principal_its_delegation_chain_starts_from() {
+        let root = basic_identity(1).sender().unwrap();
+        let chain = delegation_chain(1, 2, false);
+        let identity = load_delegated_identity(ed25519_pem(2).as_bytes(), &chain.to_string());
+        assert_eq!(identity.unwrap().sender().unwrap(), root);
+
+        for chain in [Value::String(chain.to_string()), chain] {
+            let auth: ProverAuth = serde_json::from_value(json!({
+                "sessionKeyPem": ed25519_pem(2),
+                "delegationChain": chain,
+            }))
+            .unwrap();
+            let prover = prover_for(auth, ProverOptions::default()).unwrap();
+            assert_eq!(prover.prover.transport.caller(), root);
+        }
+    }
+
+    #[test]
+    fn a_delegation_chain_that_does_not_reach_the_session_key_is_refused() {
+        for (chain, session_seed) in [
+            (delegation_chain(1, 2, true), 2),
+            (delegation_chain(1, 2, false), 3),
+        ] {
+            let err =
+                load_delegated_identity(ed25519_pem(session_seed).as_bytes(), &chain.to_string())
+                    .err()
+                    .unwrap();
+            assert!(
+                err.to_string()
+                    .starts_with("the delegation chain does not reach the session key"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn prover_options_override_the_canister_and_the_pins() {
+        let auth: ProverAuth = serde_json::from_value(json!({ "pem": ed25519_pem(1) })).unwrap();
+        let options: ProverOptions = serde_json::from_value(json!({
+            "teevmCanisterId": OTHER_CANISTER,
+            "icUrl": "http://127.0.0.1:4943",
+            "pins": { "cardano_vk": "44".repeat(32) },
+        }))
+        .unwrap();
+        let prover = prover_for(auth, options).unwrap();
+        let canister = Principal::from_text(OTHER_CANISTER).unwrap();
+        assert_eq!(prover.prover.transport.canister_id(), canister);
+        assert_eq!(
+            prover.prover.pins,
+            V16DeploymentPins {
+                teevm_canister_id: Some(canister.as_slice().to_vec()),
+                cardano_vk: Some([0x44; 32]),
+                ..charms_lib::compiled_deployment_pins()
+            }
+        );
+        assert!(
+            serde_json::from_value::<ProverOptions>(json!({ "canisterId": OTHER_CANISTER }))
+                .is_err()
+        );
     }
 }

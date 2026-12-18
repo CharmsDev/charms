@@ -9,7 +9,7 @@ pub use prove_spell_tx::{ProveSpellTxImpl, is_teevm_failure};
 pub use request::ProveRequest;
 pub use validate::{
     adjust_coin_contents, ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
-    ensure_versioned_apps_have_signatures, validate_prove_request,
+    ensure_versioned_apps_have_signatures, host_prev_spells, validate_prove_request,
 };
 
 pub use charms_client::{

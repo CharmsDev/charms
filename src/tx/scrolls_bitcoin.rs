@@ -1,10 +1,7 @@
 //! Bitcoin and Litecoin Scrolls outputs. teeVM's Scrolls module keys each output by
 //! `scrolls_signing_nonce(ins[0], vout)` and signs a spend only for a proven v16 spell.
 
-use crate::{
-    spell::prove::{TeeVmTransport, pinned, verify_bip340},
-    tx::bitcoin_tx::scrolls_inputs,
-};
+use crate::spell::prove::{TeeVmTransport, pinned, verify_bip340};
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::{Transaction, TxOut, XOnlyPublicKey, consensus::serialize, hashes::Hash};
 use charms_client::{
@@ -78,8 +75,56 @@ pub async fn fill_scroll_outputs<T: TeeVmTransport>(
     Ok(Some(attestations))
 }
 
+/// The attested key and `signing_nonce` of each input spending a Scrolls output.
+pub type ScrollsInputs = BTreeMap<usize, (XOnlyPublicKey, [u8; 32])>;
+
+/// Inputs of `tx` spending a Scrolls output, by key rather than by spell: a P2TR prevout that
+/// pays the Scrolls Taproot output of the key teeVM attests for its creating transaction's
+/// `signing_nonce`. The creator may be a coinbase or carry no spell. Creators missing from
+/// `prev_txs_by_id`, and coinbases without a BIP34 height, are skipped.
+pub async fn detect_scrolls_inputs<T: TeeVmTransport>(
+    transport: &T,
+    pins: &V16DeploymentPins,
+    chain: Chain,
+    tx: &Transaction,
+    prev_txs_by_id: &BTreeMap<TxId, Tx>,
+) -> anyhow::Result<ScrollsInputs> {
+    let mut detected = BTreeMap::new();
+    for (index, tx_in) in tx.input.iter().enumerate() {
+        let out_point = tx_in.previous_output;
+        let Some(Ok(creating_tx)) =
+            (prev_txs_by_id.get(&TxId(out_point.txid.to_byte_array()))).map(bitcoin_tx)
+        else {
+            continue;
+        };
+        let Some(prevout) = creating_tx.output.get(out_point.vout as usize) else {
+            continue;
+        };
+        if !prevout.script_pubkey.is_p2tr() {
+            continue;
+        }
+        let Ok(signing_nonce) = scrolls_signing_nonce_from_creating_tx(creating_tx, out_point.vout)
+        else {
+            continue;
+        };
+        let attestation = transport
+            .public_keys(
+                &scrolls_vk(pins, chain)?,
+                &signing_nonce,
+                BTreeSet::from([SCHNORR]),
+            )
+            .await?;
+        let pubkey = attested_key(&attestation)?;
+        if prevout.script_pubkey == scrolls_p2tr_script_pubkey(&pubkey) {
+            detected.insert(index, (pubkey, signing_nonce));
+        }
+    }
+    Ok(detected)
+}
+
 /// Has teeVM sign Scrolls input `input_index` of `spending_tx`, which carries a proven v16
-/// spell, and attaches the Tapscript witness.
+/// spell, under the attested `pubkey` of `signing_nonce`, and attaches the Tapscript witness.
+#[allow(clippy::too_many_arguments)]
 pub async fn sign_scrolls_input<T: TeeVmTransport>(
     transport: &T,
     pins: &V16DeploymentPins,
@@ -88,15 +133,9 @@ pub async fn sign_scrolls_input<T: TeeVmTransport>(
     input_index: usize,
     creating_tx: &Transaction,
     prevouts: &[TxOut],
+    (pubkey, signing_nonce): (XOnlyPublicKey, [u8; 32]),
 ) -> anyhow::Result<()> {
     let vk = scrolls_vk(pins, chain)?;
-    let tx_in = (spending_tx.input.get(input_index))
-        .with_context(|| format!("input_index {input_index} is out of range"))?;
-    let vout = tx_in.previous_output.vout;
-    let signing_nonce = scrolls_signing_nonce_from_creating_tx(creating_tx, vout)?;
-    let attestation =
-        (transport.public_keys(&vk, &signing_nonce, BTreeSet::from([SCHNORR]))).await?;
-    let pubkey = attested_key(&attestation)?;
     ensure!(
         prevouts.get(input_index).map(|out| &out.script_pubkey)
             == Some(&scrolls_p2tr_script_pubkey(&pubkey)),
@@ -138,16 +177,16 @@ fn bitcoin_tx(tx: &Tx) -> anyhow::Result<&Transaction> {
     }
 }
 
-/// Signs every input of `spending_tx` that spends a Scrolls output listed by its creating spell.
+/// Signs every input of `spending_tx` that [`detect_scrolls_inputs`] found.
 pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
     transport: &T,
     pins: &V16DeploymentPins,
     chain: Chain,
     spending_tx: &mut Transaction,
     prev_txs_by_id: &BTreeMap<TxId, Tx>,
+    detected: &ScrollsInputs,
 ) -> anyhow::Result<()> {
-    let indexes = scrolls_inputs(spending_tx, prev_txs_by_id);
-    if indexes.is_empty() {
+    if detected.is_empty() {
         return Ok(());
     }
     let prevouts: Vec<TxOut> = (spending_tx.input.iter())
@@ -162,8 +201,11 @@ pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
             .with_context(|| format!("{out_point} does not exist"))
         })
         .collect::<anyhow::Result<_>>()?;
-    for index in indexes {
-        let txid = spending_tx.input[index].previous_output.txid;
+    for (&index, &key) in detected {
+        let txid = (spending_tx.input.get(index))
+            .with_context(|| format!("input_index {index} is out of range"))?
+            .previous_output
+            .txid;
         let creating_tx = bitcoin_tx(&prev_txs_by_id[&TxId(txid.to_byte_array())])?.clone();
         sign_scrolls_input(
             transport,
@@ -173,6 +215,7 @@ pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
             index,
             &creating_tx,
             &prevouts,
+            key,
         )
         .await?;
     }
@@ -182,8 +225,16 @@ pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spell::prove::test_transport::{FakeTeeVm, pins};
-    use charms_client::scrolls::coinbase_utxo_id;
+    use crate::{
+        spell::prove::test_transport::{FakeTeeVm, pins},
+        tx::bitcoin_tx::tx_input,
+    };
+    use bitcoin::{Amount, ScriptBuf, WPubkeyHash};
+    use charms_client::{
+        bitcoin_tx::BitcoinTx,
+        scrolls::coinbase_utxo_id,
+        tx::{EnchantedTx, by_txid},
+    };
     use charms_data::{NativeOutput, UtxoId};
     use hex_literal::hex;
 
@@ -279,6 +330,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(teevm.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inputs_without_a_taproot_prevout_need_no_scrolls_key() {
+        let teevm = FakeTeeVm::new(&[]);
+        let creator = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&[UtxoId(TxId([1; 32]), 0)]),
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2; 20])),
+            }],
+        };
+        let creator = Tx::Bitcoin(BitcoinTx::Simple(creator));
+        let spending = Transaction {
+            input: tx_input(&[UtxoId(creator.tx_id(), 0), UtxoId(TxId([3; 32]), 0)]),
+            output: vec![],
+            ..bitcoin_tx(&creator).unwrap().clone()
+        };
+        let prev_txs = by_txid(&[creator]);
+
+        let detected = detect_scrolls_inputs(
+            &teevm,
+            &V16DeploymentPins::default(),
+            Chain::Bitcoin,
+            &spending,
+            &prev_txs,
+        )
+        .await
+        .unwrap();
+
+        assert!(detected.is_empty());
         assert!(teevm.calls.lock().unwrap().is_empty());
     }
 

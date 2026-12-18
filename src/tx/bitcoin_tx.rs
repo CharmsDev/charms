@@ -8,23 +8,20 @@ use bitcoin::{
     script::PushBytesBuf, transaction::Version,
 };
 use charms_client::{
-    NormalizedSpell, NormalizedTransaction, V16,
+    NormalizedSpell, NormalizedTransaction,
     bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
     scrolls::{SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell},
-    tx::{Chain, Tx, extract_spell_for_display},
+    tx::{Chain, Tx},
 };
 use charms_data::{TxId, UtxoId, util};
 use charms_teevm::crypto::FALCON_1024_SIG_LEN;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    str::FromStr,
-};
+use std::{collections::BTreeMap, str::FromStr};
 
 pub(crate) const DUST_LIMIT: Amount = Amount::from_sat(300);
 
 /// Witness of a Taproot key-path spend by the user's wallet.
 pub const KEY_PATH_WITNESS_WEIGHT_UNITS: u64 = 65;
-const CHANGE_OUTPUT_WEIGHT_UNITS: u64 = 172;
+pub(crate) const CHANGE_OUTPUT_WEIGHT_UNITS: u64 = 172;
 
 const LTC_MAIN_PUBKEY_VERSION: u8 = 48;
 const LTC_MAIN_SCRIPT_VERSIONS: [u8; 2] = [5, 50];
@@ -256,26 +253,8 @@ pub fn estimated_spell_data(spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> 
     ))?)
 }
 
-/// Inputs of `tx` spending v16 Scrolls outputs: P2TR outputs their creating spell lists in
-/// `tx.scrolls`.
-pub fn scrolls_inputs(tx: &Transaction, prev_txs: &BTreeMap<TxId, Tx>) -> BTreeSet<usize> {
-    (tx.input.iter().enumerate())
-        .filter(|(_, tx_in)| {
-            let out_point = tx_in.previous_output;
-            let Some(prev) = prev_txs.get(&TxId(out_point.txid.to_byte_array())) else {
-                return false;
-            };
-            prevout(prev, out_point.vout).is_some_and(|out| out.script_pubkey.is_p2tr())
-                && extract_spell_for_display(prev).is_ok_and(|spell| {
-                    spell.version >= V16
-                        && (spell.tx.scrolls.as_ref()).is_some_and(|s| s.contains(&out_point.vout))
-                })
-        })
-        .map(|(i, _)| i)
-        .collect()
-}
-
-/// Appends the spell `OP_RETURN` and, when at least `change_dust`, the change output.
+/// Appends the spell `OP_RETURN` and, when at least `change_dust`, the change output. The fee
+/// covers `scrolls_inputs` Scrolls witnesses (see [`compute_change_amount`]).
 pub fn add_spell(
     mut tx: Transaction,
     spell_data: &[u8],
@@ -283,12 +262,12 @@ pub fn add_spell(
     fee_rate: FeeRate,
     prev_txs: &BTreeMap<TxId, Tx>,
     change_dust: Amount,
+    scrolls_inputs: usize,
 ) -> anyhow::Result<Transaction> {
     tx.output.push(TxOut {
         value: Amount::ZERO,
         script_pubkey: spell_op_return(spell_data)?,
     });
-    let scrolls_inputs = scrolls_inputs(&tx, prev_txs).len();
     let change_amount = compute_change_amount(fee_rate, &tx, prev_txs, scrolls_inputs)?;
     if change_amount >= change_dust {
         tx.output.push(TxOut {
@@ -416,6 +395,7 @@ pub fn from_spell(spell: &NormalizedSpell) -> anyhow::Result<Transaction> {
 
 /// The v16 Bitcoin or Litecoin transaction: coin outputs, the spell `OP_RETURN` and change.
 /// A coinbase-hosted spell yields the miner's coinbase template without change.
+/// `scrolls_inputs` counts the inputs spending Scrolls outputs.
 pub fn make_transaction(
     chain: Chain,
     spell: &NormalizedSpell,
@@ -423,6 +403,7 @@ pub fn make_transaction(
     prev_txs_by_id: &BTreeMap<TxId, Tx>,
     spell_data: &[u8],
     fee_rate: f64,
+    scrolls_inputs: usize,
 ) -> anyhow::Result<Tx> {
     if chain == Chain::Litecoin {
         ensure_litecoin_coin_dust(spell)?;
@@ -448,6 +429,7 @@ pub fn make_transaction(
                 fee_rate,
                 prev_txs_by_id,
                 change_dust,
+                scrolls_inputs,
             )?
         }
     };
@@ -468,6 +450,7 @@ mod tests {
     use charms_client::scrolls::{coinbase_utxo_id, scrolls_p2tr_script_pubkey};
     use charms_client::tx::EnchantedTx;
     use charms_data::{NativeOutput, util};
+    use std::collections::BTreeSet;
 
     fn funding_tx(sats: u64, script_pubkey: ScriptBuf) -> Transaction {
         Transaction {
@@ -540,6 +523,7 @@ mod tests {
             &prev_txs,
             &spell_data,
             2.0,
+            0,
         )
         .unwrap() else {
             panic!("a bitcoin tx");
@@ -593,6 +577,7 @@ mod tests {
             &prev_txs,
             &estimated_spell_data(&spell).unwrap(),
             10.0,
+            0,
         )
         .unwrap_err();
         assert!(err.to_string().contains("sufficient value"), "{err}");
@@ -606,27 +591,8 @@ mod tests {
             0x16, 0xf8, 0x17, 0x98,
         ])
         .unwrap();
-        let scrolls_spk = scrolls_p2tr_script_pubkey(&pubkey);
-
-        let mut creating_spell = coin_spell(
-            vec![],
-            vec![NativeOutput {
-                amount: 40_000,
-                dest: scrolls_spk.to_bytes(),
-                content: None,
-            }],
-        );
-        creating_spell.version = V16;
-        creating_spell.tx.ins = None;
-        creating_spell.tx.coins = None;
-        creating_spell.tx.scrolls = Some(BTreeSet::from([0]));
-        let creating_data = util::write(&(creating_spell, vec![0u8; FALCON_1024_SIG_LEN])).unwrap();
-        let mut creating = funding_tx(40_000, scrolls_spk.clone());
+        let mut creating = funding_tx(40_000, scrolls_p2tr_script_pubkey(&pubkey));
         creating.input = tx_input(&[UtxoId(TxId([7; 32]), 0)]);
-        creating.output.push(TxOut {
-            value: Amount::ZERO,
-            script_pubkey: spell_op_return(&creating_data).unwrap(),
-        });
         let user = funding_tx(60_000, ScriptBuf::new());
         let creating_id = TxId(creating.compute_txid().to_byte_array());
         let user_id = TxId(user.compute_txid().to_byte_array());
@@ -643,8 +609,6 @@ mod tests {
             }],
         );
         let tx = from_spell(&spell).unwrap();
-        assert_eq!(scrolls_inputs(&tx, &prev_txs), BTreeSet::from([0]));
-
         let fee_rate = FeeRate::from_sat_per_kwu(1_000);
         let change = compute_change_amount(fee_rate, &tx, &prev_txs, 1).unwrap();
         let expected_weight = tx.weight().to_wu()
@@ -680,6 +644,7 @@ mod tests {
             &BTreeMap::new(),
             b"spell-bytes",
             1.0,
+            0,
         )
         .unwrap() else {
             panic!("a bitcoin tx");
@@ -732,6 +697,7 @@ mod tests {
                 &prev_txs,
                 &spell_cbor,
                 0.0,
+                0,
             )
             .unwrap()
         };

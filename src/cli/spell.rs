@@ -1,27 +1,38 @@
 #[cfg(feature = "native")]
-use crate::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins, prove::connect};
+use crate::spell::prove::{load_identity, teevm_prover};
+#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
+use crate::spell::{ProveSpellTxImpl, prove::IC_URL};
 use crate::{
     cli,
     cli::{Output, SpellCheckParams, SpellProveParams, TeeVmParams},
     ethereum_raw::Eip1559Fee,
     spell::{
-        NormalizedSpell, ProveRequest, adjust_coin_contents, ensure_all_prev_txs_are_present,
-        ensure_exact_app_binaries, ensure_no_orphan_versioned_apps,
-        ensure_versioned_apps_have_signatures, from_strings, read_private_inputs,
+        NormalizedSpell, ProveRequest, adjust_coin_contents, deployment_pins,
+        ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
+        ensure_no_orphan_versioned_apps, ensure_versioned_apps_have_signatures, from_strings,
+        host_prev_spells, read_private_inputs,
     },
 };
+#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+use crate::{
+    spell::TeeVmSpellProver,
+    teevm_wasi::{IC_ROOT_KEY, PemIdentity, WasiHttp, WasiTeeVmClient, block_on},
+};
+#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+use anyhow::anyhow;
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
+use candid::Principal;
 use charms_app_runner::AppRunner;
 use charms_client::{
-    CURRENT_VERSION,
+    CURRENT_VERSION, VerificationPins, collect_version_changed_apps_with_plain_cardano,
     tx::{Chain, Tx, by_txid},
 };
 use charms_data::{AppSignature, B32, UtxoId, util};
 use charms_lib::SPELL_VK;
 #[cfg(feature = "native")]
 use charms_teevm::client::TeeVmClient;
-#[cfg(feature = "native")]
-use ic_agent::export::Principal;
+use charms_teevm::pins::V16DeploymentPins;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};
 
@@ -232,7 +243,7 @@ impl Prove for SpellCli {
 }
 
 /// Bitcoin and Litecoin: a JSON array of transaction hexes. Cardano: a Ledger CDDL envelope.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
 fn format_transactions(
     chain: Chain,
     transactions: &[Tx],
@@ -255,31 +266,92 @@ fn format_transactions(
     }
 }
 
+#[cfg(any(feature = "native", all(feature = "wasi-http", target_os = "wasi")))]
+impl TeeVmParams {
+    /// `--identity`. teeVM refuses the anonymous principal, so proving needs one.
+    fn identity_path(&self) -> Result<&std::path::Path> {
+        self.identity.as_deref().context(
+            "--identity or CHARMS_ICP_IDENTITY is required: teeVM refuses the anonymous principal",
+        )
+    }
+
+    /// `--teevm-canister`, if set.
+    fn canister_override(&self) -> Result<Option<Principal>> {
+        (self.teevm_canister.as_deref())
+            .map(|text| {
+                Principal::from_text(text)
+                    .with_context(|| format!("--teevm-canister {text} is not a principal"))
+            })
+            .transpose()
+    }
+}
+
 #[cfg(feature = "native")]
 impl TeeVmParams {
-    /// A prover calling teeVM as `--identity`. Refuses to run without one: teeVM refuses the
-    /// anonymous principal.
+    /// A prover calling teeVM as `--identity`.
     pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<TeeVmClient>> {
-        let identity = self.identity.as_deref().context(
-            "--identity or CHARMS_ICP_IDENTITY is required: teeVM refuses the anonymous principal",
-        )?;
+        let identity = load_identity(self.identity_path()?)?;
+        teevm_prover(
+            identity,
+            IC_URL,
+            self.canister_override()?,
+            deployment_pins()?,
+        )
+    }
+}
+
+#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+impl TeeVmParams {
+    /// A prover calling teeVM over `wasi:http` as `--identity`.
+    pub(crate) fn wasi_prover(&self) -> Result<ProveSpellTxImpl<WasiTeeVmClient<WasiHttp>>> {
+        let path = self.identity_path()?;
+        let pem = std::fs::read_to_string(path)
+            .with_context(|| format!("reading ICP identity {}", path.display()))?;
+        let identity =
+            PemIdentity::from_pem(&pem).map_err(|e| anyhow!("{}: {e}", path.display()))?;
         let mut pins = deployment_pins()?;
-        let canister = match &self.teevm_canister {
-            Some(text) => Principal::from_text(text)
-                .with_context(|| format!("--teevm-canister {text} is not a principal"))?,
-            None => Principal::from_slice(pins.teevm_canister_id()),
-        };
+        let canister = (self.canister_override()?)
+            .unwrap_or_else(|| Principal::from_slice(pins.teevm_canister_id()));
         pins.teevm_canister_id = Some(canister.as_slice().to_vec());
-        let transport = connect(identity, canister)?;
+        let transport =
+            WasiTeeVmClient::new(WasiHttp, IC_URL, identity, canister, IC_ROOT_KEY.to_vec());
         Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
             transport, pins,
         )))
     }
 }
 
+/// `spell prove` over `wasi:http`. Every teeVM call blocks, so the proof runs to completion
+/// without an async runtime.
+#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+pub(crate) fn prove_over_wasi_http(
+    PendingProof {
+        request,
+        fee,
+        teevm,
+    }: PendingProof,
+) -> Result<()> {
+    let chain = request.chain;
+    let prover = teevm.wasi_prover()?;
+    let transactions = block_on(prover.prove_spell_tx(request))?;
+    println!(
+        "{}",
+        format_transactions(chain, &transactions, fee.as_ref())?
+    );
+    Ok(())
+}
+
 impl Check for SpellCli {
-    #[tracing::instrument(level = "debug", skip(self, spell, app_bins))]
-    fn check(
+    fn check(&self, params: SpellCheckParams) -> Result<()> {
+        self.check_with_pins(params, &deployment_pins()?)
+    }
+}
+
+impl SpellCli {
+    /// `spell check` under `deployment`. Offline, with no teeVM attestation, v16 previous
+    /// proofs verify under its pinned `V16_FALCON_PUBKEY`.
+    #[tracing::instrument(level = "debug", skip_all)]
+    fn check_with_pins(
         &self,
         SpellCheckParams {
             spell,
@@ -290,7 +362,10 @@ impl Check for SpellCli {
             prev_txs,
             chain,
         }: SpellCheckParams,
+        deployment: &V16DeploymentPins,
     ) -> Result<()> {
+        let spell_vk = deployment.spell_vk.unwrap_or_default();
+        let pins = VerificationPins::from_deployment_pins(deployment);
         let mut norm_spell: NormalizedSpell = serde_yaml::from_slice(&std::fs::read(spell)?)?;
 
         let app_private_inputs = private_inputs
@@ -323,21 +398,33 @@ impl Check for SpellCli {
             .unwrap_or_default();
         ensure_no_orphan_versioned_apps(&norm_spell)?;
 
-        let pins = charms_lib::compiled_pins();
-        let prev_spells = charms_client::prev_spells(&prev_txs, &SPELL_VK, &norm_spell, &pins)?;
-
+        let (prev_spells, plain_cardano) =
+            host_prev_spells(&prev_txs, &spell_vk, &norm_spell, &pins)?;
         let charms_tx = charms_client::to_tx(
             &norm_spell,
             &prev_spells,
             &tx_ins_beamed_source_utxos,
             &prev_txs,
         );
+        let version_changed_apps = collect_version_changed_apps_with_plain_cardano(
+            &norm_spell,
+            &prev_spells,
+            &tx_ins_beamed_source_utxos,
+            &plain_cardano,
+        );
 
-        ensure_exact_app_binaries(&norm_spell, &app_private_inputs, &charms_tx, &binaries)?;
+        ensure_exact_app_binaries(
+            &norm_spell,
+            &app_private_inputs,
+            &charms_tx,
+            &version_changed_apps,
+            &binaries,
+        )?;
         ensure_versioned_apps_have_signatures(
             &norm_spell,
             &app_private_inputs,
             &charms_tx,
+            &version_changed_apps,
             &app_signatures,
         )?;
 
@@ -351,7 +438,7 @@ impl Check for SpellCli {
         };
 
         let input = charms_client::SpellProverInput {
-            self_spell_vk: SPELL_VK,
+            self_spell_vk: spell_vk,
             prev_txs: prev_txs.clone(),
             spell: norm_spell.clone(),
             tx_ins_beamed_source_utxos: tx_ins_beamed_source_utxos.clone(),
@@ -360,18 +447,13 @@ impl Check for SpellCli {
             scroll_attestations: None,
             scroll_chain: None,
         };
-        if !charms_client::is_correct_with_pins(&input, &pins)? {
+        if !charms_client::is_correct_with_trusted_pins(&input, &pins)? {
             eprintln!(
                 "warning: spell has Scrolls outputs whose keys are not yet attested; \
                  spell prove binds them through teeVM"
             );
         }
 
-        let version_changed_apps = charms_client::collect_version_changed_apps(
-            &norm_spell,
-            &prev_spells,
-            &tx_ins_beamed_source_utxos,
-        );
         let cycles_spent = self.app_runner.run_all(
             &binaries,
             &norm_spell.versioned_apps,
@@ -558,4 +640,163 @@ fn parse_fixed<const N: usize>(text: &str) -> Result<[u8; N]> {
     bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected {N} bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        spell::{
+            prove::test_transport::{falcon_keypair, pins},
+            prove_spell_tx::tests::{ethereum_hosted, prove_spell_tx, request},
+        },
+        tx::bitcoin_tx::{spell_op_return, tx_input},
+    };
+    use bitcoin::{
+        Amount, ScriptBuf, TxOut, WPubkeyHash,
+        hashes::Hash,
+        secp256k1::rand::{SeedableRng, rngs::StdRng},
+    };
+    use charms_client::{
+        NormalizedCharms,
+        bitcoin_tx::BitcoinTx,
+        tx::{EnchantedTx, extract_spell_for_display, to_serialized_pv},
+    };
+    use charms_data::{App, Data, NativeOutput, TOKEN, TxId};
+    use charms_teevm::crypto::sign_falcon_1024;
+    use std::path::PathBuf;
+
+    fn p2wpkh(byte: u8) -> ScriptBuf {
+        ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([byte; 20]))
+    }
+
+    fn token() -> App {
+        App {
+            tag: TOKEN,
+            identity: B32([0x41; 32]),
+            vk: B32([0x42; 32]),
+        }
+    }
+
+    /// A v16 Bitcoin transaction whose output 0 holds `amount` [`token`]s, proven under the
+    /// test pins.
+    fn v16_bitcoin_tokens(amount: u64) -> Tx {
+        let mut carried = NormalizedSpell::default();
+        carried.app_public_inputs.insert(token(), Data::empty());
+        carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&amount))])];
+        let enchanted = |proof: Vec<u8>| {
+            let op_return = spell_op_return(&util::write(&(&carried, proof)).unwrap()).unwrap();
+            let tx = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: tx_input(&[UtxoId(TxId([0x61; 32]), 0)]),
+                output: vec![
+                    TxOut {
+                        value: Amount::from_sat(10_000),
+                        script_pubkey: p2wpkh(1),
+                    },
+                    TxOut {
+                        value: Amount::ZERO,
+                        script_pubkey: op_return,
+                    },
+                ],
+            };
+            Tx::Bitcoin(BitcoinTx::Simple(tx))
+        };
+        let committed = extract_spell_for_display(&enchanted(vec![])).unwrap();
+        let public_values =
+            to_serialized_pv(CURRENT_VERSION, &pins().spell_vk.unwrap(), &committed);
+        let proof = sign_falcon_1024(
+            &falcon_keypair().0,
+            &public_values,
+            &mut StdRng::seed_from_u64(5),
+        )
+        .unwrap();
+        enchanted(proof)
+    }
+
+    fn write_spell(name: &str, spell: &NormalizedSpell) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("charms-check-{}-{name}.yaml", std::process::id()));
+        std::fs::write(&path, serde_yaml::to_string(spell).unwrap()).unwrap();
+        path
+    }
+
+    fn check(
+        name: &str,
+        spell: &NormalizedSpell,
+        prev_txs: &[Tx],
+        chain: Chain,
+        deployment: &V16DeploymentPins,
+    ) -> Result<()> {
+        let params = SpellCheckParams {
+            spell: write_spell(name, spell),
+            private_inputs: None,
+            beamed_from: None,
+            app_bins: vec![],
+            app_signatures: None,
+            prev_txs: Some(
+                prev_txs
+                    .iter()
+                    .map(|tx| serde_json::to_string(tx).unwrap())
+                    .collect(),
+            ),
+            chain,
+        };
+        cli::spell_cli().check_with_pins(params, deployment)
+    }
+
+    #[test]
+    fn offline_check_reads_v16_bitcoin_charms_under_the_deployment_pins() {
+        let prev = v16_bitcoin_tokens(1000);
+        let mut transfer = NormalizedSpell::default();
+        transfer.app_public_inputs.insert(token(), Data::empty());
+        transfer.tx.ins = Some(vec![UtxoId(prev.tx_id(), 0)]);
+        transfer.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&1000u64))])];
+        transfer.tx.coins = Some(vec![NativeOutput {
+            amount: 9_000,
+            dest: p2wpkh(2).to_bytes(),
+            content: None,
+        }]);
+        let prev = [prev];
+
+        check("v16-bitcoin", &transfer, &prev, Chain::Bitcoin, &pins()).unwrap();
+        let unpinned = V16DeploymentPins {
+            v16_falcon_pubkey: None,
+            ..pins()
+        };
+        let err = check("v16-bitcoin", &transfer, &prev, Chain::Bitcoin, &unpinned).unwrap_err();
+        assert!(
+            err.to_string().contains("binaries must contain exactly"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_check_accepts_a_spell_spending_a_proven_v16_ethereum_record() {
+        let (spell, prev_txs) = ethereum_hosted(0);
+        let txs = prove_spell_tx()
+            .prove_spell_tx(request(spell, prev_txs, Chain::Ethereum))
+            .await
+            .unwrap();
+        let [Tx::Ethereum(record)] = txs.as_slice() else {
+            panic!("one Ethereum record: {txs:?}");
+        };
+        let mut next = NormalizedSpell::default();
+        next.tx.ins = Some(vec![UtxoId(record.tx_id(), 0)]);
+        next.tx.outs = vec![NormalizedCharms::new()];
+        next.tx.coins = Some(vec![NativeOutput {
+            amount: 0,
+            dest: vec![2; 20],
+            content: None,
+        }]);
+        let prev = [Tx::Ethereum(record.clone())];
+
+        check("v16-ethereum", &next, &prev, Chain::Ethereum, &pins()).unwrap();
+        let unpinned = V16DeploymentPins {
+            v16_falcon_pubkey: None,
+            ..pins()
+        };
+        assert!(check("v16-ethereum", &next, &prev, Chain::Ethereum, &unpinned).is_err());
+    }
 }

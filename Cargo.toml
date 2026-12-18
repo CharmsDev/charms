@@ -88,8 +88,41 @@ native = [
     "dep:ic-agent",
     "dep:candid",
     "dep:rand_chacha",
+    "dep:getrandom",
+    "pre-v16-groth16",
 ]
-wasm = ["charms-lib/wasm", "dep:wasm-bindgen", "dep:serde-wasm-bindgen", "dep:getrandom"]
+# Verifies released v0 to v15 Groth16 proofs on the host. Left out of the Wasm builds.
+pre-v16-groth16 = ["charms-lib/pre-v16-groth16"]
+# `proveSpell` for JavaScript: teeVM over `ic-agent` in the browser or Node.js.
+wasm = [
+    "charms-lib/wasm",
+    "charms-teevm/wasm",
+    "dep:ic-agent",
+    "dep:candid",
+    "dep:rand_chacha",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:serde-wasm-bindgen",
+    "dep:getrandom",
+]
+# `spell prove` on `wasm32-wasip2`: teeVM over `wasi:http`.
+wasi-http = [
+    "charms-teevm/candid",
+    "charms-teevm/hpke",
+    "dep:candid",
+    "dep:serde_bytes",
+    "dep:rand_chacha",
+    "dep:getrandom",
+    "dep:wasi",
+    "dep:ic-transport-types",
+    "dep:ic-certification",
+    "dep:ic-verify-bls-signature",
+    "dep:serde_cbor",
+    "dep:k256",
+    "dep:p256",
+    "ed25519-dalek/pkcs8",
+    "ed25519-dalek/pem",
+]
 
 [dependencies]
 alloy-consensus = { version = "1.8.3", default-features = false, features = ["std"] }
@@ -114,10 +147,16 @@ clap_complete = { version = "4.6.11", features = ["unstable-dynamic"], optional 
 cml-chain = { workspace = true }
 cml-core = { workspace = true }
 ed25519-dalek = { workspace = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.2", features = ["js"], optional = true }
 hex = { workspace = true }
 hex-literal = { version = "1.1.0" }
 ic-agent = { version = "0.49", optional = true }
+ic-certification = { version = "3", optional = true }
+ic-transport-types = { version = "0.49", optional = true }
+ic-verify-bls-signature = { version = "0.6", optional = true }
+k256 = { version = "0.13", features = ["ecdsa", "pem"], optional = true }
+p256 = { version = "0.13", features = ["ecdsa", "pem"], optional = true }
 secp256k1 = { version = "0.29", features = ["std"] }
 pallas-addresses = { workspace = true }
 pallas-codec = { workspace = true }
@@ -129,6 +168,7 @@ reqwest = { version = "0.13.5", features = ["json"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde-wasm-bindgen = { version = "0.6.5", optional = true }
 serde_bytes = { version = "0.11", optional = true }
+serde_cbor = { version = "0.11", optional = true }
 serde_json = { workspace = true }
 serde_with = { version = "3.24.0", features = ["base64"] }
 serde_yaml = { workspace = true }
@@ -140,11 +180,22 @@ tracing = { workspace = true }
 tracing-forest = { version = "0.3.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 wasm-bindgen = { version = "0.2.129", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
 
+[target.'cfg(target_os = "wasi")'.dependencies]
+wasi = { package = "wasip2", version = "1.0", optional = true }
 
 [dev-dependencies]
 alloy-signer = { version = "1.8.3", default-features = false }
 alloy-signer-local = { version = "1.8.3", default-features = false }
+ed25519-dalek = { workspace = true, features = ["pkcs8", "pem"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+ic-certification = { version = "3" }
+ic-transport-types = { version = "0.49" }
+ic-verify-bls-signature = { version = "0.6" }
+k256 = { version = "0.13", features = ["ecdsa", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+serde_cbor = { version = "0.11" }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 

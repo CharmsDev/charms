@@ -27,7 +27,8 @@ use std::{io, net::IpAddr, path::PathBuf};
 
 /// Why a build without the `native` feature cannot run a command.
 const NEEDS_ICP: &str = "this command calls teeVM on the Internet Computer, which this build \
-                         cannot reach; use a native build of charms";
+                         cannot reach; use a native build of charms, or a wasm32-wasip2 build \
+                         with the wasi-http feature for spell prove";
 
 #[derive(Parser)]
 #[command(
@@ -611,7 +612,8 @@ pub enum TeevmCommands {
     ///
     /// Without `--key` the module is immutable. With `--key`, signs version `--version` of the
     /// module. A replacement names the module it replaces with `--previous-wasm` or
-    /// `--previous-hash`.
+    /// `--previous-hash`. The request carries the module gzipped when that is smaller, and must
+    /// fit the 2 MiB ICP ingress limit.
     SignDeploy {
         /// Decompressed Wasm module to deploy.
         #[arg(long)]
@@ -636,6 +638,11 @@ pub enum TeevmCommands {
         /// Path to write the Candid request to (default: `<wasm>` with extension `deploy.bin`).
         #[arg(long)]
         out: Option<PathBuf>,
+
+        /// Write a request over the 2 MiB ICP ingress limit, for a canister that relays it to
+        /// teeVM by inter-canister call.
+        #[arg(long)]
+        allow_oversized: bool,
     },
 }
 
@@ -676,11 +683,21 @@ pub fn run() -> anyhow::Result<()> {
         Commands::Spell {
             command: SpellCommands::Prove(params),
         } => match spell_cli().prove_offline(params)? {
-            Some(_) => bail!(NEEDS_ICP),
+            Some(pending) => prove_without_native(pending),
             None => Ok(()),
         },
         command => run_offline(command),
     }
+}
+
+#[cfg(all(feature = "wasi-http", target_os = "wasi", not(feature = "native")))]
+fn prove_without_native(pending: spell::PendingProof) -> anyhow::Result<()> {
+    spell::prove_over_wasi_http(pending)
+}
+
+#[cfg(not(any(feature = "native", all(feature = "wasi-http", target_os = "wasi"))))]
+fn prove_without_native(_: spell::PendingProof) -> anyhow::Result<()> {
+    bail!(NEEDS_ICP)
 }
 
 /// Commands that do not call ICP.
@@ -726,6 +743,7 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
                 previous_wasm,
                 previous_hash,
                 out,
+                allow_oversized,
             } => {
                 let out = out.unwrap_or_else(|| teevm::default_out(&wasm));
                 let vk = teevm::sign_deploy(
@@ -735,6 +753,7 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
                     previous_wasm.as_deref(),
                     previous_hash.as_deref(),
                     &out,
+                    allow_oversized,
                 )?;
                 eprintln!("wrote {}", out.display());
                 println!("{}", hex::encode(vk));
@@ -1393,6 +1412,7 @@ app_public_inputs: {}
                     version,
                     previous_wasm,
                     out,
+                    allow_oversized,
                     ..
                 },
         } = cli.command
@@ -1402,5 +1422,17 @@ app_public_inputs: {}
         assert_eq!(version, Some(2));
         assert_eq!(previous_wasm, Some(PathBuf::from("old.wasm")));
         assert_eq!(out, None);
+        assert!(!allow_oversized);
+
+        let relayed = Cli::try_parse_from([unsigned.as_slice(), &["--allow-oversized"]].concat());
+        let Commands::Teevm {
+            command: TeevmCommands::SignDeploy {
+                allow_oversized, ..
+            },
+        } = relayed.unwrap().command
+        else {
+            panic!("teevm sign-deploy");
+        };
+        assert!(allow_oversized);
     }
 }
