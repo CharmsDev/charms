@@ -783,6 +783,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(pins.parent().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn dotdot_follows_the_symlink_before_choosing_the_directory() {
         let root = env::temp_dir().join(format!("charms-symlink-{}", std::process::id()));
@@ -818,6 +819,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_file_uses_the_resolved_parent_directory() {
         let root = env::temp_dir().join(format!("charms-newfile-{}", std::process::id()));
