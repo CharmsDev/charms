@@ -500,8 +500,12 @@ fn component() -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn canonical_temp_dir() -> PathBuf {
+        env::temp_dir().canonicalize().unwrap()
+    }
+
     fn outside_file(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("charms-guest-files-{name}"));
+        let dir = canonical_temp_dir().join(format!("charms-guest-files-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("spell.yaml");
@@ -805,7 +809,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dotdot_follows_the_symlink_before_choosing_the_directory() {
-        let root = env::temp_dir().join(format!("charms-symlink-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let current = root.join("releases/current");
         std::fs::create_dir_all(&current).unwrap();
@@ -840,7 +844,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_new_file_uses_the_resolved_parent_directory() {
-        let root = env::temp_dir().join(format!("charms-newfile-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-newfile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let current = root.join("releases/current");
         std::fs::create_dir_all(&current).unwrap();
@@ -872,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_missing_output_directory_is_created_and_preopened() {
-        let root = env::temp_dir().join(format!("charms-outdir-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-outdir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let signatures = root.join("signatures");
         std::fs::create_dir_all(&signatures).unwrap();
@@ -901,7 +905,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_yaml_symlink_keeps_its_name() {
-        let root = env::temp_dir().join(format!("charms-yaml-link-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-yaml-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let bare = root.join("bare");
@@ -935,7 +939,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_external_symlink_opens_its_target() {
-        let root = env::temp_dir().join(format!("charms-extlink-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-extlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let links = root.join("links");
         let spells = root.join("data/spells");
@@ -973,7 +977,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_named_vk_does_not_replace_the_subcommand() {
-        let root = env::temp_dir().join(format!("charms-vk-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-vk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let real = root.join("real.wasm");
@@ -999,7 +1003,7 @@ mod tests {
 
     #[test]
     fn app_sign_without_bin_preopens_the_target_directory() {
-        let root = env::temp_dir().join(format!("charms-ws-{}", std::process::id()));
+        let root = canonical_temp_dir().join(format!("charms-ws-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let member = root.join("member");
         std::fs::create_dir_all(root.join("target")).unwrap();
