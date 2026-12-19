@@ -10,16 +10,11 @@ pub mod teevm;
 pub mod tx;
 /// `charms util` commands.
 pub mod util;
-/// `charms wallet` commands.
-pub mod wallet;
 
 #[cfg(feature = "component")]
 use crate::cli::spell::Prove;
 use crate::{
-    cli::{
-        spell::{Check, SpellCli},
-        wallet::{List, WalletCli},
-    },
+    cli::spell::{Check, SpellCli},
     utils,
 };
 use anyhow::bail;
@@ -27,7 +22,7 @@ use charms_app_runner::AppRunner;
 use charms_client::tx::Chain;
 use charms_data::App;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::{CompleteEnv, Shell, generate};
+use clap_complete::{Shell, generate};
 use serde::Serialize;
 use std::{io, path::PathBuf};
 
@@ -87,13 +82,6 @@ pub enum Commands {
         command: AppCommands,
     },
 
-    /// List UTXOs with charms in the connected wallet.
-    Wallet {
-        /// `wallet` subcommand.
-        #[command(subcommand)]
-        command: WalletCommands,
-    },
-
     /// Create teeVM developer keys and sign teeVM module deploys.
     Teevm {
         /// `teevm` subcommand.
@@ -101,31 +89,8 @@ pub enum Commands {
         command: TeevmCommands,
     },
 
-    /// Generate shell completion scripts (static).
-    ///
-    /// For dynamic completions (recommended), run `charms completions --help`.
+    /// Generate shell completion scripts.
     #[command(after_long_help = "\
-DYNAMIC COMPLETIONS (RECOMMENDED):
-
-  Dynamic completions stay up-to-date automatically when charms is upgraded.
-
-  Bash (add to ~/.bashrc):
-    source <(COMPLETE=bash charms)
-
-  Zsh (add to ~/.zshrc):
-    source <(COMPLETE=zsh charms)
-
-  Fish (add to ~/.config/fish/completions/charms.fish):
-    COMPLETE=fish charms | source
-
-  Elvish (add to ~/.elvish/rc.elv):
-    eval (E:COMPLETE=elvish charms | slurp)
-
-STATIC COMPLETIONS:
-
-  Use this if you prefer pre-generated scripts or if dynamic completions
-  don't work in your environment.
-
   Bash (add to ~/.bashrc):
     source <(charms completions bash)
 
@@ -477,7 +442,7 @@ pub enum TxCommands {
 /// `charms app` subcommands.
 #[derive(Subcommand)]
 pub enum AppCommands {
-    /// Create a new app from template.
+    /// Create a new app from the vendored template.
     New {
         /// Name of the app. A directory with this name will be created.
         name: String,
@@ -494,11 +459,11 @@ pub enum AppCommands {
     /// For a simple (immutable) app the VK is SHA-256 of the Wasm binary.
     /// For a versioned app, pass `--pubkey` to compute SHA-256 of the signing public key.
     /// When neither `<PATH>` nor `--pubkey` is given, uses the `vk` from `.charms/app-key.json`
-    /// if that file exists (from `app keygen`); otherwise builds the app and hashes the Wasm.
+    /// if that file exists (from `app keygen`); otherwise hashes the built Wasm.
     /// Prints the hex-encoded VK to stdout.
     Vk {
-        /// Path to app Wasm binary (ignored when `--pubkey` is set; otherwise builds the app
-        /// if omitted and `.charms/app-key.json` does not exist).
+        /// Path to app Wasm binary (ignored when `--pubkey` is set; otherwise hashes the
+        /// release Wasm if omitted and `.charms/app-key.json` does not exist).
         path: Option<PathBuf>,
 
         /// Path to a BIP-340 x-only public key (secp256k1) in hex, or app keypair JSON.
@@ -510,13 +475,14 @@ pub enum AppCommands {
 
     /// Generate a new BIP-340 Schnorr signing keypair (secp256k1) for a versioned app.
     ///
-    /// Writes a JSON object with hex-encoded `public_key`, `secret_key`, and computed `vk`
-    /// (SHA-256 of public key) to `--out` (default: `.charms/app-key.json`).
+    /// Prints a JSON object with hex-encoded `public_key`, `secret_key`, and computed `vk`
+    /// (SHA-256 of public key) to stdout. The `charms` shell wrapper writes that JSON to
+    /// `--out` (default: `.charms/app-key.json`) with mode `0600`.
     ///
     /// **Security:** the `secret_key` field is sensitive. Do not commit it to source
     /// control or paste it into chats/logs.
     Keygen {
-        /// Path to write the keypair JSON to (default: `.charms/app-key.json`).
+        /// Path the wrapper writes the keypair JSON to (default: `.charms/app-key.json`).
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -556,23 +522,6 @@ pub enum AppCommands {
     },
 }
 
-/// `charms wallet` subcommands.
-#[derive(Subcommand)]
-pub enum WalletCommands {
-    /// List outputs with charms in the user's wallet.
-    ///
-    /// Outputs YAML (default) or JSON. Requires `bitcoin-cli` to be available.
-    List(#[command(flatten)] WalletListParams),
-}
-
-/// Flags of `charms wallet list`.
-#[derive(Args)]
-pub struct WalletListParams {
-    /// Output in JSON format (default is YAML).
-    #[arg(long)]
-    json: bool,
-}
-
 /// Flags of `charms util dest`.
 #[derive(Args)]
 pub struct DestParams {
@@ -595,10 +544,11 @@ pub struct DestParams {
 pub enum TeevmCommands {
     /// Generate a Falcon-1024 developer key for an updatable teeVM module.
     ///
-    /// Writes JSON with hex `public_key`, `secret_key` and the module `vk`. Whoever holds the
-    /// key can replace the module. Refuses to overwrite an existing file.
+    /// Prints JSON with hex `public_key`, `secret_key` and the module `vk` to stdout. Whoever
+    /// holds the key can replace the module. The `charms` shell wrapper writes that JSON to
+    /// `--out` with mode `0600` and refuses to overwrite an existing file.
     Keygen {
-        /// Path to write the key to.
+        /// Path the wrapper writes the key to.
         #[arg(long)]
         out: PathBuf,
     },
@@ -682,7 +632,6 @@ pub enum UtilCommands {
 
 fn parse() -> Cli {
     utils::logger::setup_logger();
-    CompleteEnv::with_factory(Cli::command).complete();
     Cli::parse()
 }
 
@@ -748,12 +697,12 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
             AppCommands::New { name } => app::new(&name),
             AppCommands::Vk { path, pubkey } => app::vk(path, pubkey),
             AppCommands::Build => app::build(),
-            AppCommands::Keygen { out } => app::keygen(out),
+            AppCommands::Keygen { out: _ } => app::keygen(),
             AppCommands::Sign { key, bin, out } => app::sign(key, bin, out),
             AppCommands::Verify { bin, sig } => app::verify(bin, sig),
         },
         Commands::Teevm { command } => match command {
-            TeevmCommands::Keygen { out } => teevm::keygen(&out),
+            TeevmCommands::Keygen { out: _ } => teevm::keygen(),
             TeevmCommands::Vk { pubkey, wasm } => {
                 println!(
                     "{}",
@@ -785,9 +734,6 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
                 Ok(())
             }
         },
-        Commands::Wallet { command } => match command {
-            WalletCommands::List(params) => wallet_cli().list(params),
-        },
         Commands::Completions { shell } => generate_completions(shell),
         Commands::Util { command } => match command {
             UtilCommands::Dest(params) => util::dest(params),
@@ -802,10 +748,6 @@ fn spell_cli() -> SpellCli {
     SpellCli {
         app_runner: AppRunner::new(true),
     }
-}
-
-fn wallet_cli() -> WalletCli {
-    WalletCli {}
 }
 
 fn generate_completions(shell: Shell) -> anyhow::Result<()> {

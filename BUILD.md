@@ -4,7 +4,7 @@ Build, test, and repository layout for Charms. People and coding agents use this
 
 ## Build Commands
 
-`just` with no recipe prints the list. `just test` runs the root workspace, pre-v16 charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the host `charms` binary and the `wasm32-wasip3` component with the test profile, then installs both to `~/.cargo/bin`. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
+`just` with no recipe prints the list. `just test` runs the root workspace, pre-v16 charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the `wasm32-wasip3` component with the test profile, then installs the `charms` shell wrapper, helper scripts, app template, and `charms.wasm` to `~/.cargo/bin`. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
 
 ```bash
 # Run the workspace tests. `cargo test` builds the host library and the `charms` binary.
@@ -19,18 +19,17 @@ cargo test --locked -p charms-client --features pre-v16-groth16,spv
 # Check charms-lib for browsers, Node, and Bun (extractAndVerifySpell)
 cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
 
-# Build the charms CLI. `cargo build --locked` builds the host `charms` binary from `src/main.rs`.
-# That program runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet`.
-# Every other command runs the wasm32-wasip3 component. WASI stays at 0.3.0.
+# Build the charms CLI component. WASI stays at 0.3.0.
 # .cargo/config.toml points secp256k1-sys at clang-23.
+# `bin/charms` is the POSIX wrapper that starts Wasmtime.
 cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
-cargo build --locked
-./target/debug/charms --version
-wasmtime run -S cli,http,p3,inherit-env=y --dir . target/wasm32-wasip3/debug/examples/charms.wasm spell prove --identity id.pem ...
+./bin/charms --version
+wasmtime run -S cli,http,p3 --dir . target/wasm32-wasip3/debug/examples/charms.wasm spell prove --identity id.pem ...
 
-# Install the Wasmtime CLI locally. Uses the test profile (`opt-level = 3`, LTO off).
-# Writes `~/.cargo/bin/charms` and `~/.cargo/bin/charms.wasm`. Put `~/.cargo/bin` on `PATH`.
-# Wasmtime 51 must be on `PATH`. `WASMTIME` selects another Wasmtime binary.
+# Install the CLI locally. Uses the test profile (`opt-level = 3`, LTO off).
+# Writes `~/.cargo/bin/charms`, helper scripts, the app template, and `charms.wasm`.
+# Put `~/.cargo/bin` on `PATH`. Wasmtime 51 must be on `PATH`.
+# `WASMTIME` selects another Wasmtime binary.
 just install
 charms --help
 
@@ -81,7 +80,7 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 The `charms` crate builds for these targets:
 
-- **Host `charms` binary.** `Cargo.toml` builds `[[bin]] charms` from `src/main.rs` when the `cli` feature is on. `cargo build --locked` writes `target/debug/charms`. That program runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet` on the host. Every other command runs the `wasm32-wasip3` component under Wasmtime. `WASMTIME` selects the Wasmtime binary. `CHARMS_COMPONENT` overrides the component path. When that variable is unset, the host looks for `charms.wasm` next to the running binary, then for `target/wasm32-wasip3/<profile>/examples/charms.wasm` beside a Cargo target directory. `just install` writes `~/.cargo/bin/charms` and `~/.cargo/bin/charms.wasm`. `cargo test` runs the CLI checks on the host.
+- **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments, and forwards `CHARMS_*` and `RUST_LOG`. `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `~/.cargo/bin`. `just stage-cli` writes the same files to `target/debug`.
 - **CLI component** (`wasm32-wasip3`, `--no-default-features --features component`, example `charms`). One component for Wasmtime 51 and for JavaScript. `wasi:cli/run@0.3.0` is the command. `spell prove` calls teeVM through `wasip3` 0.9 (`wasi:http/client@0.3.0`) in `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key. jco 1.44 maps the HTTP import through `@bytecodealliance/preview3-shim` 0.15.1. WASI stays at 0.3.0. Wasmtime 51 and jco 1.44 speak that WIT, not 0.3.2.
 - **`charms-lib` Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. The JavaScript binding is `extractAndVerifySpell`. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove.
 
@@ -91,7 +90,7 @@ Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as a
 
 The root Cargo workspace has these crates:
 
-- **charms** (root): host `charms` binary, client library, and the `wasm32-wasip3` CLI component. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
+- **charms** (root): client library, the `wasm32-wasip3` CLI component, and the `charms` shell wrapper. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
 - **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
 - **charms-client**: Multi-chain transaction handling and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check, and the frozen verification keys for v0 through v15. Optional features:
   - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. Guest and canister builds enable it. Wasm client builds leave it out.
@@ -176,36 +175,35 @@ Other directories:
 
 ## CLI Structure
 
-Main commands in `src/cli/`. The host `charms` binary runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet`. Every other command runs in the component.
+Main commands in `src/cli/`. The `charms` wrapper runs every command. `app new` and `app build` stay in shell scripts. Every other command runs in the component.
 
 - `spell check` - Run app contracts locally in WASM (`--spell`, `--app-bins`, `--private-inputs`, `--app-signatures`, `--prev-txs`, `--beamed-from`, `--chain`)
 - `spell prove` - Prove a spell through teeVM and print the chain transactions (adds `--identity` or `CHARMS_ICP_IDENTITY`, `--teevm-canister`, `--change-address`, `--fee-rate`, and `--collateral-utxo` for Cardano)
 - `spell vk` - Print the protocol version and `SPELL_VK`
 - `tx show-spell` - Extract and display a spell from a transaction (`--tx`, `--chain`, `--json`)
 - `tx build` - Encode an Ethereum Charms record as `transact` calldata
-- `app new <NAME>` - Create a new app from the `charms-app` template (uses `cargo-generate`)
+- `app new <NAME>` - Create a new app from the vendored `app-template` (shell script)
 - `app build` - Build the app to `wasm32-wasip1` (auto-signs versioned apps)
 - `app vk [PATH] [--pubkey <FILE>]` - Show the verification key (SHA256 of the WASM binary, or of the public key for versioned apps)
-- `app keygen [--out <FILE>]` - Generate a BIP-340 signing key (default `.charms/app-key.json`)
+- `app keygen [--out <FILE>]` - Generate a BIP-340 signing key (default `.charms/app-key.json`, mode `0600`)
 - `app sign [--key] [--bin] [--out]` - Sign an app binary (default out `<wasm>.sig.yaml`)
 - `app verify [--bin] [--sig]` - Verify an app binary's signature(s)
-- `teevm keygen --out <FILE>` - Generate a Falcon-1024 teeVM developer key
+- `teevm keygen --out <FILE>` - Generate a Falcon-1024 teeVM developer key (mode `0600`)
 - `teevm vk (--pubkey <FILE> | --wasm <FILE>)` - Print a developer-signed module VK, or an immutable module VK
 - `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] --out <FILE> [--allow-oversized]` - Write a Candid `DeployRequest` for teeVM `deploy`, with the module gzipped when that is smaller. Without `--key` it is an immutable deploy. Refuses a module over 10 MiB, and a request over the 2 MiB ICP ingress limit unless `--allow-oversized`
-- `wallet list` - List UTXOs with charms (calls `bitcoin-cli listunspent`)
 - `util dest` - Derive a hex `dest` from a Bitcoin, Litecoin, Cardano, or Ethereum address (`--addr`) or a Cardano proxy address (`--apps`)
-- `completions <SHELL>` - Generate shell completion scripts
+- `completions <SHELL>` - Generate static shell completion scripts
 
 ## Configuration
 
 - `CHARMS_V16_PINS_FILE` - Path to a JSON `V16DeploymentPins` file (hex values) that `build.rs` in `charms-lib` and in every guest compiles in.
 - `CHARMS_V16_<FIELD>` - Overrides one pin, for example `CHARMS_V16_SPELL_VK`.
-- The host binary and the component also read those two variables at run time and override the pins compiled into `charms-lib`.
+- The wrapper and the component also read those two variables at run time and override the pins compiled into `charms-lib`.
 - An unset pin compiles to a fail-closed sentinel. An unset `teevm_canister_id` means the production canister.
 - `CHARMS_ICP_IDENTITY` - ICP identity PEM for `spell prove`. teeVM refuses the anonymous principal.
-- `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the host binary runs.
-- `WASMTIME` - Wasmtime binary that the host `charms` program starts. The default is `wasmtime` on `PATH`.
-- `just install` copies the test-profile component to `~/.cargo/bin/charms.wasm`. The installed host binary loads that file when `CHARMS_COMPONENT` is unset.
+- `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the `charms` wrapper runs.
+- `WASMTIME` - Wasmtime binary that the `charms` wrapper starts. The default is `wasmtime` on `PATH`.
+- `just install` copies the test-profile component to `~/.cargo/bin/charms.wasm`. The installed wrapper loads that file when `CHARMS_COMPONENT` is unset.
 
 ## Testing
 
@@ -214,6 +212,6 @@ Tests use property-based testing with proptest. Shared vectors in `test-vectors/
 ## Toolchains
 
 - Rust 1.100.1 (Edition 2024). See `rust-toolchain.toml`. It is the first stable release whose prebuilt `wasm32-wasip3` standard library exists. Apps and teeVM guests target `wasm32-wasip1` with that same compiler.
-- Clang 23, Wasmtime 51.0.2, jco 1.44.0, and `@bytecodealliance/preview3-shim` 0.15.1 for the CLI component. `wasip3` stays `=0.9.0` (WASI 0.3.0).
+- Clang 23, Wasmtime 51.0.2, jco 1.44.0, and `@bytecodealliance/preview3-shim` 0.15.1 for the CLI component. `wasip3` stays `=0.9.0` (WASI 0.3.0). The `charms` wrapper is POSIX shell and does not need Python.
 - Foundry v1.8.5 for `ethereum/`.
 - Aiken v1.1.24 for `cardano/`.

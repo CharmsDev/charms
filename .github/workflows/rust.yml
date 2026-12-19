@@ -73,6 +73,11 @@ jobs:
       - name: Show-spell of a spell-less transaction runs in the component
         run: cargo test --locked --test show_spell_absent -- --ignored
 
+      - name: The charms wrapper runs the component
+        run: |
+          chmod 755 bin/charms bin/charms-app-new bin/charms-app-build bin/charms-package-name
+          CHARMS_COMPONENT=target/wasm32-wasip3/debug/examples/charms.wasm bin/charms --version
+
   scrolls:
     runs-on: ubuntu-latest
     steps:

@@ -1,6 +1,5 @@
 //! teeVM developer keys, module VKs and `deploy` requests. Runs offline.
 
-use crate::cli::app::write_secret_file;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use charms_teevm::{
     SignatureScheme,
@@ -40,10 +39,16 @@ pub struct DeveloperKey {
     pub vk: String,
 }
 
-/// Writes a new Falcon-1024 developer key to `out`. Refuses to overwrite.
-pub fn keygen(out: &Path) -> Result<()> {
+/// Prints a new Falcon-1024 developer key as JSON on stdout.
+pub fn keygen() -> Result<()> {
+    let key = generate_developer_key()?;
+    println!("{}", serde_json::to_string_pretty(&key)?);
+    Ok(())
+}
+
+fn generate_developer_key() -> Result<DeveloperKey> {
     let (secret_key, public_key) = keygen_falcon_1024(&mut crate::utils::os_rng()?);
-    let key = DeveloperKey {
+    Ok(DeveloperKey {
         scheme: SignatureScheme::Fn_Dsa_1024_V0_4_0,
         public_key: hex::encode(&public_key),
         secret_key: hex::encode(&secret_key),
@@ -51,17 +56,17 @@ pub fn keygen(out: &Path) -> Result<()> {
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &public_key,
         )),
-    };
+    })
+}
+
+#[cfg(test)]
+fn write_test_developer_key(out: &Path) -> Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    write_secret_file(out, serde_json::to_string_pretty(&key)?.as_bytes())?;
-    eprintln!(
-        "wrote teeVM developer key {} to {} (keep it offline; it can replace the module)",
-        key.vk,
-        out.display()
-    );
+    let key = generate_developer_key()?;
+    fs::write(out, serde_json::to_string_pretty(&key)?)?;
     Ok(())
 }
 
@@ -247,8 +252,7 @@ mod tests {
     fn a_signed_deploy_verifies_at_the_key_vk_and_chains_to_the_previous_module() {
         let dir = temp_dir("signed");
         let key = dir.join("keys/cardano.json");
-        keygen(&key).unwrap();
-        assert!(keygen(&key).is_err(), "keygen must not overwrite a key");
+        write_test_developer_key(&key).unwrap();
         let key_vk = vk(Some(&key), None).unwrap();
         let written: DeveloperKey = serde_json::from_slice(&fs::read(&key).unwrap()).unwrap();
         assert_eq!(written.vk, hex::encode(key_vk));
@@ -319,7 +323,7 @@ mod tests {
     fn a_compressible_module_is_deployed_gzipped_and_signed_decompressed() {
         let dir = temp_dir("gzipped");
         let key = dir.join("key.json");
-        keygen(&key).unwrap();
+        write_test_developer_key(&key).unwrap();
         let wasm = dir.join("big.wasm");
         let module = padded_module(3 * MAX_INGRESS_BYTES, |_| {});
         fs::write(&wasm, &module).unwrap();

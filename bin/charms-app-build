@@ -1,0 +1,77 @@
+#!/bin/sh
+
+set -eu
+
+die() {
+    echo "charms app build: $*" >&2
+    exit 1
+}
+
+case ${1:-} in
+    -h | --help)
+        echo "usage: charms app build"
+        echo "Build the app to wasm32-wasip1 and print the Wasm path."
+        exit 0
+        ;;
+esac
+
+[ -f Cargo.toml ] || die "Cargo.toml is missing; run this command in an app crate"
+
+if [ ! -f Cargo.lock ]; then
+    cargo generate-lockfile 1>&2
+fi
+cargo build --locked --release --target=wasm32-wasip1 1>&2
+
+helper_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+name=$("$helper_dir/charms-package-name") || die "Cargo.toml should set a package name"
+[ -n "$name" ] || die "Cargo.toml should set a package name"
+
+workspace_root() {
+    dir=$(pwd)
+    while :; do
+        if [ -f "$dir/Cargo.toml" ] && grep -q '^\[workspace\]' "$dir/Cargo.toml"; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        parent=$(dirname -- "$dir")
+        [ "$parent" = "$dir" ] && break
+        dir=$parent
+    done
+    pwd
+}
+
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    target=$CARGO_TARGET_DIR
+    case $target in
+        /*) ;;
+        *) target=$(pwd)/$target ;;
+    esac
+else
+    target=$(workspace_root)/target
+fi
+
+wasm="$target/wasm32-wasip1/release/${name}.wasm"
+[ -f "$wasm" ] || die "wasm binary not found at $wasm"
+
+if [ -f .charms/app-key.json ]; then
+    wrapper=${CHARMS_WRAPPER:-charms}
+    "$wrapper" app sign --bin "$wasm"
+fi
+
+root=$(workspace_root)
+cwd=$(pwd)
+case $wasm in
+    "$cwd"/*)
+        printf '%s\n' "${wasm#"$cwd"/}"
+        ;;
+    "$root"/target/*)
+        if [ "$cwd" = "$root" ]; then
+            printf './%s\n' "${wasm#"$root"/}"
+        else
+            printf '%s\n' "$wasm"
+        fi
+        ;;
+    *)
+        printf '%s\n' "$wasm"
+        ;;
+esac

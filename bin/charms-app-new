@@ -1,0 +1,75 @@
+#!/bin/sh
+
+set -eu
+
+die() {
+    echo "charms app new: $*" >&2
+    exit 1
+}
+
+case ${1:-} in
+    -h | --help)
+        echo "usage: charms app new <name>"
+        echo "Create a new app directory from the vendored template."
+        exit 0
+        ;;
+esac
+
+[ $# -eq 1 ] || die "usage: charms app new <name>"
+name=$1
+case $name in
+    [A-Za-z_]*) ;;
+    *)
+        die "app name must be a crate name: letters, digits, hyphen, underscore"
+        ;;
+esac
+case $name in
+    *[!A-Za-z0-9_-]* | _)
+        die "app name must be a crate name: letters, digits, hyphen, underscore"
+        ;;
+esac
+case $name in
+    build | deps | examples | incremental)
+        die "app name $name is reserved by cargo"
+        ;;
+esac
+crate_name=$(printf '%s' "$name" | tr '-' '_')
+case $crate_name in
+    as | break | const | continue | crate | else | enum | extern | false | fn | for | if | impl | in | let | loop | match | mod | move | mut | pub | ref | return | self | Self | static | struct | super | trait | true | type | unsafe | use | where | while | async | await | dyn | abstract | become | box | do | final | macro | override | priv | typeof | unsized | virtual | yield | try | gen)
+        die "app name $name is not a valid Rust crate identifier"
+        ;;
+esac
+[ ! -e "$name" ] || die "path already exists: $name"
+
+template=${CHARMS_APP_TEMPLATE:-}
+[ -n "$template" ] && [ -d "$template" ] || die "CHARMS_APP_TEMPLATE is not a directory"
+
+upcase=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
+
+mkdir -- "$name"
+(
+    CDPATH= cd -- "$template"
+    find . -print
+) | while IFS= read -r rel; do
+    [ "$rel" = "." ] && continue
+    src="$template/$rel"
+    dest_rel=$rel
+    case $rel in
+        *.liquid)
+            dest_rel=${rel%.liquid}
+            ;;
+    esac
+    dest="$name/$dest_rel"
+    if [ -d "$src" ]; then
+        mkdir -p -- "$dest"
+        continue
+    fi
+    mkdir -p -- "$(dirname -- "$dest")"
+    sed \
+        -e "s/{{project-name | upcase}}/${upcase}/g" \
+        -e "s/{{project-name}}/${name}/g" \
+        -e "s/{{crate_name}}/${crate_name}/g" \
+        "$src" >"$dest"
+done
+
+echo "created app $name"

@@ -5,7 +5,7 @@ description: "Drive the Charms CLI (charms) the way a user does: build the wasm3
 
 # Verify Charms
 
-Charms is a Rust CLI for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. The user-facing surface this skill drives is the `wasm32-wasip3` component, wrapped so the harness can execute it as `charms`. The Foundry contracts in `ethereum/` (`forge test`) are out of this harness. `charms wallet list` shells out to `bitcoin-cli` and is not an isolated check.
+Charms is a Rust CLI for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. The user-facing surface this skill drives is the `wasm32-wasip3` component, wrapped so the harness can execute it as `charms`. The Foundry contracts in `ethereum/` (`forge test`) are out of this harness.
 
 The CLI is short-lived. Launch builds the binary once. Each drive runs in its own tmux session, with a disposable work directory. Proof transcripts stay under `/tmp/charms-verify-evidence/$CHARMS_VERIFY_RUN_ID/` and cleanup does not delete them.
 
@@ -25,10 +25,9 @@ Launch needs `wasmtime` 51 and `clang-23` on `PATH`. It builds the component and
 
 ```bash
 cargo build --profile=test --target wasm32-wasip3 --example charms --no-default-features --features component
-cargo build --profile=test --bin charms
 ```
 
-That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). The component is `target/wasm32-wasip3/debug/examples/charms.wasm`. The host program is `target/debug/charms`. It runs `app new`, `app build`, `wallet`, and the key generators itself. Every other command runs the component under Wasmtime. Launch records that host program and ignores `CHARMS_BIN`. Launch is finished when both builds exit 0 and that file is executable. There is no server to wait for.
+That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). The component is `target/wasm32-wasip3/debug/examples/charms.wasm`. Launch copies `bin/charms`, the helper scripts, the app template, and the component into `target/debug/`. The recorded program is `target/debug/charms`. Launch ignores `CHARMS_BIN`. Launch is finished when the component build exits 0 and that wrapper is executable. There is no server to wait for.
 
 Launch also creates:
 
