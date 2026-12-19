@@ -115,7 +115,33 @@ test-pocket:
 build-component:
     cargo build --locked --profile=test --target wasm32-wasip3 --no-default-features --features component --example charms
 
+# Install the test-profile Wasmtime CLI and charms.wasm to ~/.cargo/bin.
+[group: 'build']
+install: build-component
+    #!/bin/sh
+    set -eu
+    cargo install --locked --path . --profile test --bin charms --root "$HOME/.cargo" --force
+    target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+    component="$target_dir/wasm32-wasip3/debug/examples/charms.wasm"
+    mkdir -p "$HOME/.cargo/bin"
+    install -m 644 "$component" "$HOME/.cargo/bin/charms.wasm"
+
 # Seven teeVM guest modules. Fails when a module is over 10 MiB.
 [group: 'build']
 build-guests:
     charms-spell-checker/build-guests.sh
+
+# Every release artifact in this repository. Does not deploy.
+[group: 'build']
+build-all:
+    cargo build --locked --release --workspace
+    cargo build --locked --release --target wasm32-wasip3 --no-default-features --features component --example charms
+    cargo build --locked --release --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
+    charms-spell-checker/build-guests.sh
+    env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID -u NEXT_SCROLLS_LITECOIN_CANISTER_ID cargo build --locked --release --target wasm32-unknown-unknown --manifest-path scrolls/Cargo.toml -p scrolls_bitcoin -p scrolls_litecoin -p scrolls_cardano -p scrolls_ethereum -p charms_metadata -p finality_bitcoin -p finality_litecoin -p finality_cardano
+    cargo build --locked --release --manifest-path teevm-pocket-tests/Cargo.toml
+    cargo build --locked --release --manifest-path ethereum/vectors/Cargo.toml
+    cd scrolls/src/scrolls-api && RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --locked --release --target wasm32-unknown-unknown
+    cd cardano && aiken build
+    cd ethereum && forge soldeer install
+    cd ethereum && forge build
