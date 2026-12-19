@@ -48,6 +48,13 @@ cargo build --locked
 ./target/debug/charms --help
 ```
 
+Install the same CLI to `~/.cargo/bin` with the test profile:
+
+```sh
+just install
+charms --help
+```
+
 Create your first app (your own token on Bitcoin):
 
 ```sh

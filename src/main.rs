@@ -454,6 +454,10 @@ fn component() -> Result<PathBuf> {
         bail!("CHARMS_COMPONENT={} is not a file", path.display());
     }
     let exe = env::current_exe().context("finding this program")?;
+    let beside = exe.with_extension("wasm");
+    if beside.is_file() {
+        return Ok(beside);
+    }
     let profile = exe.parent().context("program directory")?;
     let target = profile.parent().context("target directory")?;
     let profile_name = profile.file_name().context("profile name")?;
@@ -465,10 +469,11 @@ fn component() -> Result<PathBuf> {
         return Ok(path);
     }
     bail!(
-        "the charms component is not at {}.\n\
+        "the charms component is not at {} or {}.\n\
          Build it with:\n\
          cargo build --target wasm32-wasip3 --no-default-features --features component --example charms\n\
          or set CHARMS_COMPONENT to that file",
+        beside.display(),
         path.display()
     )
 }

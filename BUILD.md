@@ -4,7 +4,7 @@ Build, test, and repository layout for Charms. People and coding agents use this
 
 ## Build Commands
 
-`just` with no recipe prints the list. `just test` runs the root workspace, pre-v16 charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
+`just` with no recipe prints the list. `just test` runs the root workspace, pre-v16 charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the host `charms` binary and the `wasm32-wasip3` component with the test profile, then installs both to `~/.cargo/bin`. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
 
 ```bash
 # Run the workspace tests. `cargo test` builds the host library and the `charms` binary.
@@ -27,6 +27,17 @@ cargo build --locked --target wasm32-wasip3 --no-default-features --features com
 cargo build --locked
 ./target/debug/charms --version
 wasmtime run -S cli,http,p3,inherit-env=y --dir . target/wasm32-wasip3/debug/examples/charms.wasm spell prove --identity id.pem ...
+
+# Install the Wasmtime CLI locally. Uses the test profile (`opt-level = 3`, LTO off).
+# Writes `~/.cargo/bin/charms` and `~/.cargo/bin/charms.wasm`. Put `~/.cargo/bin` on `PATH`.
+# Wasmtime 51 must be on `PATH`. `WASMTIME` selects another Wasmtime binary.
+just install
+charms --help
+
+# Build every release artifact. Needs the Rust wasm targets, clang 23, Aiken, and Foundry.
+# Does not deploy canisters or contracts. Does not build teeVM.
+# CHIP-0020 bench crates clone Helios and are not part of this recipe.
+just build-all
 
 # Host that same component in JavaScript. jco 1.44.0 and preview3-shim 0.15.1
 # speak wasi:http@0.3.0. Node 26 provides WebAssembly.Suspending.
@@ -70,7 +81,7 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 The `charms` crate builds for these targets:
 
-- **Host `charms` binary.** `Cargo.toml` builds `[[bin]] charms` from `src/main.rs` when the `cli` feature is on. `cargo build --locked` writes `target/debug/charms`. That program runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet` on the host. Every other command runs the `wasm32-wasip3` component under Wasmtime. `WASMTIME` selects the Wasmtime binary. `CHARMS_COMPONENT` overrides the component path. `cargo test` runs the CLI checks on the host.
+- **Host `charms` binary.** `Cargo.toml` builds `[[bin]] charms` from `src/main.rs` when the `cli` feature is on. `cargo build --locked` writes `target/debug/charms`. That program runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet` on the host. Every other command runs the `wasm32-wasip3` component under Wasmtime. `WASMTIME` selects the Wasmtime binary. `CHARMS_COMPONENT` overrides the component path. When that variable is unset, the host looks for `charms.wasm` next to the running binary, then for `target/wasm32-wasip3/<profile>/examples/charms.wasm` beside a Cargo target directory. `just install` writes `~/.cargo/bin/charms` and `~/.cargo/bin/charms.wasm`. `cargo test` runs the CLI checks on the host.
 - **CLI component** (`wasm32-wasip3`, `--no-default-features --features component`, example `charms`). One component for Wasmtime 51 and for JavaScript. `wasi:cli/run@0.3.0` is the command. `spell prove` calls teeVM through `wasip3` 0.9 (`wasi:http/client@0.3.0`) in `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key. jco 1.44 maps the HTTP import through `@bytecodealliance/preview3-shim` 0.15.1. WASI stays at 0.3.0. Wasmtime 51 and jco 1.44 speak that WIT, not 0.3.2.
 - **`charms-lib` Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. The JavaScript binding is `extractAndVerifySpell`. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove.
 
@@ -194,6 +205,7 @@ Main commands in `src/cli/`. The host `charms` binary runs `app new`, `app build
 - `CHARMS_ICP_IDENTITY` - ICP identity PEM for `spell prove`. teeVM refuses the anonymous principal.
 - `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the host binary runs.
 - `WASMTIME` - Wasmtime binary that the host `charms` program starts. The default is `wasmtime` on `PATH`.
+- `just install` copies the test-profile component to `~/.cargo/bin/charms.wasm`. The installed host binary loads that file when `CHARMS_COMPONENT` is unset.
 
 ## Testing
 
