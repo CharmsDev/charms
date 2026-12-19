@@ -13,6 +13,8 @@ pub use charms_client::{
 };
 pub use charms_teevm::pins::V16DeploymentPins;
 #[cfg(feature = "wasm")]
+use getrandom as _;
+#[cfg(feature = "wasm")]
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));

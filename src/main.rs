@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -360,29 +360,6 @@ fn guest_file_path(original: &Path) -> Option<PathBuf> {
     }
 }
 
-fn absolute_path(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut out = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(component.as_os_str()),
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
-}
-
 /// Directory Wasmtime must expose for an absolute guest path. `.` covers the rest.
 fn directory_to_expose(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
@@ -499,6 +476,30 @@ fn component() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Component;
+
+    fn absolute_path(path: &Path) -> PathBuf {
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut out = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+                Component::RootDir => out.push(component.as_os_str()),
+                Component::Normal(part) => out.push(part),
+            }
+        }
+        out
+    }
 
     fn canonical_temp_dir() -> PathBuf {
         env::temp_dir().canonicalize().unwrap()
