@@ -21,10 +21,8 @@ function main() {
 
     const tx = JSON.parse(fs.readFileSync(txJsonPath, 'utf8'));
 
-    assert.throws(() => wasm.extractAndVerifySpell(tx), (err) => {
-        console.log('rejected: %s', err);
-        return String(err).includes('pre-v16-groth16');
-    });
+    const spell = wasm.extractAndVerifySpell(tx);
+    assert.equal(spell.version, 12);
     console.log('[extractAndVerifySpell.test] OK');
 }
 

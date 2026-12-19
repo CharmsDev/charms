@@ -2,6 +2,9 @@
 //!
 //! [`extract_and_verify_spell`] uses the [`SPELL_VK`] and pins compiled into this build.
 //! The `wasm` feature exports the same check to JavaScript as `extractAndVerifySpell`.
+//! Default features verify released v0 to v15 Groth16 proofs. They also compile
+//! the Litecoin scrypt header-chain checker. Build with `--no-default-features`
+//! to leave those checks out.
 //! This crate does not prove spells.
 
 #![warn(missing_docs)]
@@ -117,6 +120,21 @@ mod tests {
                 tx::extract_spell_for_display(&tx).unwrap().tx.ins
             );
         }
+    }
+
+    #[cfg(feature = "spv")]
+    #[test]
+    fn a_litecoin_scrypt_header_chain_is_final() {
+        let json = include_str!("../test/litecoin-block-proof.json");
+        let carried: charms_client::litecoin_tx::LitecoinCarried =
+            serde_json::from_str(json).unwrap();
+        assert!(carried.scrypt_chain_is_final());
+
+        let mut short: serde_json::Value = serde_json::from_str(json).unwrap();
+        short["headers"].as_array_mut().unwrap().pop();
+        let short: charms_client::litecoin_tx::LitecoinCarried =
+            serde_json::from_value(short).unwrap();
+        assert!(!short.scrypt_chain_is_final());
     }
 
     #[test]

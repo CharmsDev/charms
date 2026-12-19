@@ -55,7 +55,7 @@ jobs:
         run: cargo test --locked -p charms-teevm --all-features
 
       - name: Check charms-lib for wasm32-unknown-unknown
-        run: cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
+        run: cargo check --locked --target wasm32-unknown-unknown -p charms-lib --features wasm
 
       - name: Build the charms CLI component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms

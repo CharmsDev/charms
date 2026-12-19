@@ -14,7 +14,7 @@ homepage.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["pre-v16-groth16", "spv"]
 wasm = ["wasm-bindgen", "serde-wasm-bindgen", "getrandom"]
 pre-v16-groth16 = ["charms-client/pre-v16-groth16"]
 spv = ["charms-client/spv"]
