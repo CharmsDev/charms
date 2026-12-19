@@ -1,5 +1,4 @@
 #!/bin/sh
-# Create a Charms app crate from the vendored template.
 
 set -eu
 
@@ -24,7 +23,6 @@ crate_name=$(printf '%s' "$name" | tr '-' '_')
 upcase=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
 
 mkdir -- "$name"
-# Copy the template, then substitute names. Directories stay directories.
 (
     CDPATH= cd -- "$template"
     find . -print

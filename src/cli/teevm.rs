@@ -40,7 +40,6 @@ pub struct DeveloperKey {
 }
 
 /// Prints a new Falcon-1024 developer key as JSON on stdout.
-/// The `charms` shell wrapper writes that JSON to a file with mode `0600`.
 pub fn keygen() -> Result<()> {
     let key = generate_developer_key()?;
     println!("{}", serde_json::to_string_pretty(&key)?);

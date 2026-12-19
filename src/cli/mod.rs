@@ -443,8 +443,6 @@ pub enum TxCommands {
 #[derive(Subcommand)]
 pub enum AppCommands {
     /// Create a new app from the vendored template.
-    ///
-    /// The `charms` shell wrapper runs this command. The component does not start cargo.
     New {
         /// Name of the app. A directory with this name will be created.
         name: String,
@@ -454,7 +452,6 @@ pub enum AppCommands {
     ///
     /// Prints the path to the built .wasm binary to stdout. If `.charms/app-key.json`
     /// exists (from `app keygen`), also signs the binary and writes `<wasm-path>.sig.yaml`.
-    /// The `charms` shell wrapper runs this command. The component does not start cargo.
     Build,
 
     /// Show verification key (VK) for an app.

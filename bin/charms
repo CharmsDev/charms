@@ -1,7 +1,4 @@
 #!/bin/sh
-# Portable charms launcher. Runs the wasm32-wasip3 component under Wasmtime.
-# app new and app build run as host shell scripts. Key files are written here
-# with mode 0600 after the component prints the key on stdout.
 
 set -eu
 
@@ -419,16 +416,37 @@ print(json.dumps(mapping, separators=(",", ":")))
 write_secret() {
     dest=$1
     src=$2
-    if [ -e "$dest" ]; then
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
         die "refusing to overwrite existing keypair at $dest; delete it first or pass --out <path>"
     fi
     parent=$(dirname -- "$dest")
     if [ -n "$parent" ] && [ "$parent" != "." ]; then
         mkdir -p -- "$parent"
     fi
-    umask 077
-    cat -- "$src" >"$dest"
-    chmod 0600 "$dest"
+    python3 - "$dest" "$src" <<'PY'
+import os, sys
+dest, src = sys.argv[1], sys.argv[2]
+with open(src, "rb") as handle:
+    data = handle.read()
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+old_umask = os.umask(0o077)
+try:
+    fd = os.open(dest, flags, 0o600)
+except OSError as exc:
+    sys.stderr.write("charms: refusing to write %s: %s\n" % (dest, exc.strerror))
+    raise SystemExit(1)
+finally:
+    os.umask(old_umask)
+try:
+    written = 0
+    while written < len(data):
+        written += os.write(fd, data[written:])
+    os.fchmod(fd, 0o600)
+finally:
+    os.close(fd)
+PY
 }
 
 if [ "${1:-}" = app ] && [ "${2:-}" = new ]; then
@@ -486,7 +504,7 @@ if [ "${1:-}" = app ] && [ "${2:-}" = keygen ]; then
         done <"$env_file"
         exec "$wasmtime_bin" "$@" "$component" app keygen --help
     fi
-    if [ -e "$keygen_out" ]; then
+    if [ -e "$keygen_out" ] || [ -L "$keygen_out" ]; then
         die "refusing to overwrite existing keypair at $keygen_out; delete it first or pass --out <path>"
     fi
     prepare_guest app keygen
@@ -537,7 +555,7 @@ if [ "${1:-}" = teevm ] && [ "${2:-}" = keygen ]; then
         exec "$wasmtime_bin" "$@" "$component" teevm keygen --help
     fi
     [ -n "$keygen_out" ] || die "teevm keygen requires --out <path>"
-    if [ -e "$keygen_out" ]; then
+    if [ -e "$keygen_out" ] || [ -L "$keygen_out" ]; then
         die "refusing to overwrite existing keypair at $keygen_out; delete it first or pass --out <path>"
     fi
     prepare_guest teevm keygen --out "$keygen_out"

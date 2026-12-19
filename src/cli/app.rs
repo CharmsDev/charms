@@ -24,13 +24,13 @@ fn signatures_path_for_wasm(wasm_path: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// `app new` runs in the `charms` shell wrapper, which copies the vendored template.
+/// Rejects `app new` in the component. The shell wrapper copies the template.
 pub fn new(name: &str) -> Result<()> {
     let _ = name;
     anyhow::bail!("`app new` runs in the charms shell wrapper, not the component")
 }
 
-/// `app build` runs in the `charms` shell wrapper, which starts cargo.
+/// Rejects `app build` in the component. The shell wrapper starts cargo.
 pub fn build() -> Result<()> {
     anyhow::bail!("`app build` runs in the charms shell wrapper, not the component")
 }
@@ -64,7 +64,6 @@ fn package_name(cargo_toml: &[u8]) -> Result<String> {
 }
 
 /// Wasm path `app sign` and `app verify` open when `--bin` is omitted.
-/// The wrapper reads the manifests. The component receives only this path.
 /// `CARGO_TARGET_DIR` replaces the workspace `target` directory.
 pub fn component_wasm_path(start: &Path) -> Option<PathBuf> {
     component_wasm_path_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
@@ -282,7 +281,6 @@ pub struct AppKeypair {
 }
 
 /// Prints a BIP-340 app keypair as JSON on stdout.
-/// The `charms` shell wrapper writes that JSON to a file with mode `0600`.
 pub fn keygen() -> Result<()> {
     let keypair = generate_app_keypair()?;
     println!("{}", serde_json::to_string_pretty(&keypair)?);

@@ -1,6 +1,4 @@
 #!/bin/sh
-# Build the current crate to wasm32-wasip1 and print the Wasm path.
-# If .charms/app-key.json exists, sign the binary with charms app sign.
 
 set -eu
 
@@ -59,7 +57,6 @@ if [ -f .charms/app-key.json ]; then
     "$wrapper" app sign --bin "$wasm"
 fi
 
-# Print a path relative to the crate when the target dir is the workspace target.
 root=$(workspace_root)
 cwd=$(pwd)
 case $wasm in

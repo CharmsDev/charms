@@ -1,5 +1,3 @@
-//! Wrapper lookup of the wasip3 component: override, sibling file, then Cargo layout.
-
 use std::{
     env, fs,
     path::{Path, PathBuf},

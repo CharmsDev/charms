@@ -71,6 +71,22 @@ fn token_contract_satisfied(token_app: &App, tx: &Transaction) -> bool {
     true
 }
 
+fn one_managing_nft<'a>(
+    nft_app: &'a App,
+    charms: impl Iterator<Item = &'a charms_sdk::data::Charms>,
+) -> Option<NftContent> {
+    let mut found = None;
+    for data in charm_values(nft_app, charms) {
+        let content: NftContent = data.value().ok()?;
+        if found.is_some() {
+            eprintln!("managing NFT must appear once");
+            return None;
+        }
+        found = Some(content);
+    }
+    found
+}
+
 fn can_mint_token(token_app: &App, tx: &Transaction) -> bool {
     let nft_app = App {
         tag: NFT,
@@ -78,17 +94,13 @@ fn can_mint_token(token_app: &App, tx: &Transaction) -> bool {
         vk: token_app.vk.clone(),
     };
 
-    let Some(nft_content): Option<NftContent> =
-        charm_values(&nft_app, tx.ins.iter().map(|(_, v)| v)).find_map(|data| data.value().ok())
-    else {
+    let Some(nft_content) = one_managing_nft(&nft_app, tx.ins.iter().map(|(_, v)| v)) else {
         eprintln!("could not determine incoming remaining supply");
         return false;
     };
     let incoming_supply = nft_content.remaining;
 
-    let Some(nft_content): Option<NftContent> =
-        charm_values(&nft_app, tx.outs.iter()).find_map(|data| data.value().ok())
-    else {
+    let Some(nft_content) = one_managing_nft(&nft_app, tx.outs.iter()) else {
         eprintln!("could not determine outgoing remaining supply");
         return false;
     };
@@ -129,5 +141,80 @@ mod test {
         let data = dbg!(utxo_id.to_string());
         let expected = "f54f6d40bd4ba808b188963ae5d72769ad5212dd1d29517ecc4063dd9f033faa";
         assert_eq!(&hash(&data).to_string(), expected);
+    }
+
+    fn apps() -> (App, App) {
+        let identity = B32([1u8; 32]);
+        let vk = B32([2u8; 32]);
+        (
+            App {
+                tag: NFT,
+                identity: identity.clone(),
+                vk: vk.clone(),
+            },
+            App {
+                tag: TOKEN,
+                identity,
+                vk,
+            },
+        )
+    }
+
+    fn nft_charms(nft: &App, remaining: u64) -> charms_sdk::data::Charms {
+        let mut charms = charms_sdk::data::Charms::new();
+        charms.insert(
+            nft.clone(),
+            Data::from(&NftContent {
+                ticker: "TOK".into(),
+                remaining,
+            }),
+        );
+        charms
+    }
+
+    #[test]
+    fn duplicate_managing_nft_outputs_cannot_mint() {
+        let (nft, token) = apps();
+        let tx = Transaction {
+            ins: vec![(
+                UtxoId::from_str(
+                    "dc78b09d767c8565c4a58a95e7ad5ee22b28fc1685535056a395dc94929cdd5f:1",
+                )
+                .unwrap(),
+                nft_charms(&nft, 100_000),
+            )],
+            refs: vec![],
+            outs: vec![nft_charms(&nft, 100_000), nft_charms(&nft, 100_000)],
+            coin_ins: None,
+            coin_outs: None,
+            prev_txs: Default::default(),
+            app_public_inputs: Default::default(),
+        };
+        assert!(!can_mint_token(&token, &tx));
+        assert!(!app_contract(&nft, &tx, &Data::empty(), &Data::empty()));
+    }
+
+    #[test]
+    fn one_managing_nft_can_mint_against_the_remaining_supply() {
+        let (nft, token) = apps();
+        let input = nft_charms(&nft, 100);
+        let mut output = nft_charms(&nft, 90);
+        output.insert(token.clone(), Data::from(&10u64));
+        let tx = Transaction {
+            ins: vec![(
+                UtxoId::from_str(
+                    "dc78b09d767c8565c4a58a95e7ad5ee22b28fc1685535056a395dc94929cdd5f:1",
+                )
+                .unwrap(),
+                input,
+            )],
+            refs: vec![],
+            outs: vec![output],
+            coin_ins: None,
+            coin_outs: None,
+            prev_txs: Default::default(),
+            app_public_inputs: Default::default(),
+        };
+        assert!(can_mint_token(&token, &tx));
     }
 }
