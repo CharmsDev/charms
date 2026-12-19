@@ -6,3 +6,4 @@
 /tmp
 /charms-lib/target/
 /charms-proof-wrapper/vk/target/
+/bin/node_modules/
