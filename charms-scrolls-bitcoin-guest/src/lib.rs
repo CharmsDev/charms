@@ -1,15 +1,20 @@
 //! teeVM guest behind `SCROLLS_BITCOIN_VK`. Outputs the Tapscript sighash of a Bitcoin Scrolls
 //! input once its spending transaction carries a proven v16 spell.
 
+#![warn(missing_docs)]
+
 use charms_scrolls_guest_common::{ScrollsChain, ScrollsPins, verify_and_sighash};
 use charms_teevm::pins::V16DeploymentPins;
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 
+/// This guest serves Bitcoin.
 pub const CHAIN: ScrollsChain = ScrollsChain::Bitcoin;
 
+/// Spell-checker pins compiled into this guest.
 pub type Pins = ScrollsPins;
 
+/// Pins from the build environment. Unset pins fail closed.
 pub fn compiled_pins() -> Pins {
     ScrollsPins::from_deployment(
         &V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).expect("build.rs validated the pins"),

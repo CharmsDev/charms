@@ -6,6 +6,8 @@
 //! signing, and deployment pins. `candid` adds the canister wire types, `hpke` adds private-input
 //! sealing, and `client` adds an authenticated ICP client.
 
+#![warn(missing_docs)]
+
 #[cfg(feature = "client")]
 pub mod client;
 pub mod crypto;

@@ -1,8 +1,7 @@
 [package]
 name = "charms-app-runner"
+readme = "README.md"
 description = "Charms app runner"
-
-readme = "../README.md"
 
 version.workspace = true
 authors.workspace = true

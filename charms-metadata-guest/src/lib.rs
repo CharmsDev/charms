@@ -1,6 +1,9 @@
 //! teeVM guest behind `METADATA_VK`. Certifies the metadata a Bitcoin-final spell puts on a
 //! token's reference NFT by signing `CharmsMetadata.v16Digest` for `Charms.setMetadata`.
 
+#![warn(missing_docs)]
+
+/// CHIP-0020 reference-NFT metadata parsing and hashing.
 pub mod metadata;
 
 use anyhow::{Context, bail, ensure};
@@ -22,9 +25,12 @@ include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 /// version (Unix seconds).
 pub const V16_METADATA_VERSION_BIT: u64 = 1 << 63;
 
+/// Guest stdin: the token, the Bitcoin-final transaction that created its reference NFT, and the Ethereum target.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct MetadataGuestInput {
+    /// Ethereum chain id bound into the metadata digest.
     pub chain_id: u64,
+    /// Charms proxy address bound into the metadata digest.
     pub charms_proxy: [u8; 20],
     /// The token whose metadata gets certified.
     pub app: App,
@@ -33,10 +39,14 @@ pub struct MetadataGuestInput {
     pub tx: BitcoinTx,
 }
 
+/// Deployment pins compiled into this guest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pins {
+    /// Verification key of the v16 spell checker. `[0; 32]` until pinned.
     pub spell_vk: [u8; 32],
+    /// Falcon-1024 key that v16 spell proofs verify under. `None` until pinned.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
+    /// Ed25519 key of the Bitcoin finality canister. `[0; 32]` until pinned.
     pub bitcoin_finality_vkey: [u8; 32],
 }
 
@@ -51,6 +61,7 @@ impl Pins {
     }
 }
 
+/// Pins from the build environment. Unset pins fail closed.
 pub fn compiled_pins() -> Pins {
     Pins::from_deployment(
         &V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).expect("build.rs validated the pins"),

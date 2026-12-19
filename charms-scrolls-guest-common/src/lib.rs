@@ -2,6 +2,8 @@
 //! the Tapscript sighash of one Scrolls input once the spending transaction carries a v16 spell
 //! proven under the pinned `(SPELL_VK, V16_FALCON_PUBKEY)`.
 
+#![warn(missing_docs)]
+
 use anyhow::{Context, ensure};
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, XOnlyPublicKey, consensus::deserialize};
 use charms_client::{
@@ -16,24 +18,30 @@ use charms_client::{
 use charms_data::util;
 use charms_teevm::pins::V16DeploymentPins;
 
+/// Fixtures for Scrolls guest tests.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 /// The chain a Scrolls guest serves, fixed when the guest is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollsChain {
+    /// Bitcoin Scrolls outputs and transactions.
     Bitcoin,
+    /// Litecoin Scrolls outputs and transactions.
     Litecoin,
 }
 
 /// v16's spell-checker. Unset pins fail closed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScrollsPins {
+    /// Verification key of the v16 spell checker. `[0; 32]` until pinned.
     pub spell_vk: [u8; 32],
+    /// Falcon-1024 key that v16 spell proofs verify under. `None` until pinned.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
 }
 
 impl ScrollsPins {
+    /// Copy the spell-checker pins. Unset values stay fail-closed.
     pub fn from_deployment(pins: &V16DeploymentPins) -> Self {
         Self {
             spell_vk: pins.spell_vk.unwrap_or_default(),

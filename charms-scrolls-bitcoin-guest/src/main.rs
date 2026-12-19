@@ -1,3 +1,5 @@
+//! WASI entry point for the Bitcoin Scrolls guest.
+
 use std::io::{Read, Write};
 
 fn main() {

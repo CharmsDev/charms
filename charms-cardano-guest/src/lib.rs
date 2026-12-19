@@ -2,6 +2,8 @@
 //! spell and mints, burns, migrates and pays exactly what that spell commits to, then returns the
 //! transaction's original body hash for teeVM to sign as `CARDANO_VKEY`.
 
+#![warn(missing_docs)]
+
 use anyhow::{Context, anyhow, ensure};
 use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, Proof, apps, beamed_out_to_hash,
@@ -30,9 +32,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 
+/// Guest stdin: the Cardano transaction to check and the transactions it spends.
 #[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CardanoSignInput {
+    /// CBOR encoding of the transaction whose body hash teeVM signs.
     #[serde_as(as = "Bytes")]
     pub tx_cbor: Vec<u8>,
     /// Every transaction whose outputs `tx_cbor` spends.
@@ -40,9 +44,12 @@ pub struct CardanoSignInput {
     pub prev_txs_cbor: Vec<Vec<u8>>,
 }
 
+/// Deployment pins compiled into this guest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pins {
+    /// Verification key of the v16 spell checker. `[0; 32]` until pinned.
     pub spell_vk: [u8; 32],
+    /// Falcon-1024 key that v16 spell proofs verify under. `None` until pinned.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
     /// Unparameterized `V16_CARDANO_SCRIPT`.
     pub v16_cardano_script: Vec<u8>,
@@ -79,6 +86,7 @@ impl Pins {
     }
 }
 
+/// Pins from the build environment. Unset pins fail closed.
 pub fn compiled_pins() -> Pins {
     Pins::from_deployment(
         &V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).expect("build.rs validated the pins"),

@@ -1,3 +1,10 @@
+//! Core Charms types shared by apps, the client, and the spell checker.
+//!
+//! [`Transaction`], [`App`], [`Charms`], and [`Data`] are the values an app contract
+//! receives. [`util`] reads and writes those values as CBOR.
+
+#![warn(missing_docs)]
+
 use anyhow::{Result, anyhow, ensure};
 use ark_std::{
     cmp::Ordering,
@@ -15,6 +22,8 @@ use serde::{
     ser::SerializeTuple,
 };
 use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};
+
+/// CBOR serialization helpers for Charms values.
 pub mod util;
 
 /// Macro to check a condition and return false (early) if it does not hold.
@@ -66,12 +75,16 @@ pub struct Transaction {
     pub app_public_inputs: BTreeMap<App, Data>,
 }
 
+/// Native coin moved by a Charms transaction.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeOutput {
+    /// Amount of native coin in the chain's smallest unit.
     pub amount: u64,
+    /// Destination bytes. Human-readable encodings use hex.
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub dest: Vec<u8>,
+    /// Optional extra data attached to the coin output.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub content: Option<Data>,
 }
@@ -85,7 +98,12 @@ pub type Charms = BTreeMap<App, Data>;
 /// A UTXO ID is a pair of `(transaction ID, index of the output)`.
 #[cfg_attr(any(test, feature = "test"), derive(test_strategy::Arbitrary))]
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
-pub struct UtxoId(pub TxId, pub u32);
+pub struct UtxoId(
+    /// Transaction that created the output.
+    pub TxId,
+    /// Index of the output in that transaction.
+    pub u32,
+);
 
 impl UtxoId {
     /// Convert to a byte array (of 36 bytes).
@@ -201,6 +219,7 @@ impl<'de> Deserialize<'de> for UtxoId {
     }
 }
 
+/// CBOR preimage of `(tx_in_0, script_pubkeys)` signed for a Scrolls spend.
 pub fn signed_scroll_script_pubkeys_preimage(
     tx_in_0: &UtxoId,
     script_pubkeys: &impl Serialize,
@@ -234,8 +253,11 @@ pub fn is_null_outpoint(utxo_id: &UtxoId) -> bool {
 #[cfg_attr(any(test, feature = "test"), derive(proptest_derive::Arbitrary))]
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct App {
+    /// App kind. [`TOKEN`], [`NFT`], and [`SCROLL`] are the built-in tags.
     pub tag: char,
+    /// Distinguishes apps that share a verification key.
     pub identity: B32,
+    /// Verification key. Immutable apps use `SHA256(wasm)`. Versioned apps use `SHA256(public key)`.
     pub vk: B32,
 }
 
@@ -346,7 +368,10 @@ impl<'de> Deserialize<'de> for App {
 /// ID (hash) of a transaction in the underlying ledger (Bitcoin).
 #[cfg_attr(any(test, feature = "test"), derive(proptest_derive::Arbitrary))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct TxId(pub [u8; 32]);
+pub struct TxId(
+    /// Transaction hash in wire byte order. Display and `FromStr` reverse the bytes.
+    pub [u8; 32],
+);
 
 impl TxId {
     fn to_string_internal(&self) -> String {
@@ -447,7 +472,10 @@ impl<'de> Deserialize<'de> for TxId {
 /// 32-byte byte string (e.g. a hash, like SHA256).
 #[cfg_attr(any(test, feature = "test"), derive(proptest_derive::Arbitrary))]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct B32(pub [u8; 32]);
+pub struct B32(
+    /// The 32 bytes.
+    pub [u8; 32],
+);
 
 impl FromStr for B32 {
     type Err = anyhow::Error;
@@ -584,6 +612,7 @@ impl Data {
         util::write(&self).expect("serialization is expected to succeed")
     }
 
+    /// Decode a CBOR [`Data`] value from `bytes`.
     pub fn try_from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
         Ok(Self(util::read(bytes)?))
     }
@@ -824,9 +853,12 @@ mod tests {
     }
 }
 
+/// App binaries, private inputs, and versioned-app signatures supplied with a spell.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppInput {
+    /// Wasm binaries keyed by verification key, or by wasm hash for a versioned app.
     pub app_binaries: BTreeMap<B32, Vec<u8>>,
+    /// Private inputs keyed by app.
     pub app_private_inputs: BTreeMap<App, Data>,
     /// Signatures of Wasm binary hashes for versioned app modules, keyed by app `vk` (which is
     /// the SHA256 of the signing public key).

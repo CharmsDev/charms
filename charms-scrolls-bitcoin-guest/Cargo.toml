@@ -1,5 +1,6 @@
 [package]
 name = "charms-scrolls-bitcoin-guest"
+readme = "README.md"
 description = "teeVM guest behind SCROLLS_BITCOIN_VK: signs Bitcoin Scrolls inputs spent by proven v16 spells"
 version = "16.0.0"
 edition = "2024"

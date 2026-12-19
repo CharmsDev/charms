@@ -1,3 +1,11 @@
+//! Pre-v16 ICP canister that signs Cardano Charms transactions with Ed25519.
+//!
+//! Version 16 Cardano mints, burns, and Scrolls spends go through `V16_CARDANO_SCRIPT`
+//! and the `CARDANO_VK` teeVM guest. This canister stays deployed because it holds
+//! keys for pre-v16 outputs.
+
+#![warn(missing_docs)]
+
 mod mithril;
 
 use anyhow::{anyhow, ensure};
@@ -32,11 +40,15 @@ const FINALITY: &[u8] = b"finality";
 /// endpoint from being spammed with dust.
 const MIN_DEPOSIT_CYCLES: u128 = 1_000_000_000_000;
 
+/// Fee address for each Cardano network name, such as `mainnet` or `preprod`.
 pub type CardanoAddresses = BTreeMap<String, String>;
 
+/// Fee policy compiled into this canister from `config.yaml`.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
+    /// Address that must receive the fee on each supported network.
     pub fee_address: CardanoAddresses,
+    /// Configured fee in lovelace. Signing checks the fee address, not this amount.
     pub fixed_cost: u64,
 }
 
@@ -64,6 +76,7 @@ fn do_init() {
     }
 }
 
+/// Returns the fee policy compiled into this canister.
 #[ic_cdk::query]
 pub fn config() -> Config {
     CONFIG.clone()
@@ -109,6 +122,9 @@ const CIP68_REF_NFT_LABEL: [u8; 4] = hex!("000643b0");
 const CIP68_REF_NFT_SIGNER_VKEY: [u8; 32] =
     hex!("720c93bc822efbf4aabccaa7ae875cd46a556c99bc1b3f2fbdd8c561f4723d53");
 
+/// Hex-encoded Ed25519 verification key this canister uses to sign transactions.
+///
+/// The key is derived on path `["scrolls"]` with Schnorr key `key_1`.
 #[ic_cdk::update]
 pub async fn vkey() -> anyhow::Result<String, String> {
     let vkey_bytes = get_vkey(&[])
@@ -133,6 +149,9 @@ async fn get_vkey(path: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
     Ok(vkey_bytes)
 }
 
+/// Hex-encoded Ed25519 verification key this canister uses to certify finality.
+///
+/// The key is derived on path `["scrolls", "finality"]` with Schnorr key `key_1`.
 #[ic_cdk::update]
 pub async fn finality_vkey() -> anyhow::Result<String, String> {
     let vkey_bytes = get_vkey(&[FINALITY])
@@ -149,6 +168,11 @@ fn derivation_path(path: &[&[u8]]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Signs a hex-encoded Cardano transaction and returns the signed transaction as hex.
+///
+/// The transaction must carry a valid spell, except a CIP-68 reference NFT mint
+/// that meets the bypass rules. The output after the spell outputs must pay the
+/// configured mainnet fee address.
 #[ic_cdk::update]
 pub async fn sign(tx_to_sign: String) -> Result<String, String> {
     do_sign(tx_to_sign).await.map_err(|e| e.to_string())
@@ -200,6 +224,8 @@ async fn sign_tx_hash(tx_hash_bytes: [u8; 32], path: &[&[u8]]) -> anyhow::Result
     Ok(sign_result.signature)
 }
 
+/// A Cardano transaction and a finality signature. This type is unused by the
+/// current Candid methods.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct CertifiedTx {
     tx: String,
@@ -219,6 +245,11 @@ async fn verify_transaction_finality(tx_hash: &[u8; 32]) -> anyhow::Result<()> {
     mithril::verify_transaction_finality(&tx_hash_hex).await
 }
 
+/// Certifies that a hex-encoded Cardano transaction is final.
+///
+/// After the same spell and fee checks as [`sign`], this method asks the Mithril
+/// aggregator whether the transaction is certified, then signs the transaction
+/// body hash with the finality key. The return value is the hex-encoded signature.
 #[ic_cdk::update]
 pub async fn certify_final(tx: String) -> Result<String, String> {
     do_certify_final(tx).await.map_err(|e| e.to_string())
@@ -569,7 +600,14 @@ mod tests {
 }
 
 // Enable Candid export
-ic_cdk::export_candid!();
+::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
+
+/// Pointer to a C string of this canister's Candid interface.
+#[unsafe(no_mangle)]
+pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
+    let c_string = std::ffi::CString::new(__export_service()).unwrap();
+    c_string.into_raw()
+}
 
 register_custom_getrandom!(custom_getrandom);
 fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {

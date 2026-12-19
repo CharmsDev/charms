@@ -1,5 +1,6 @@
 [package]
 name = "teevm-pocket-tests"
+readme = "README.md"
 description = "Runs the Charms v16 teeVM guests on the teeVM canister in PocketIC"
 version = "16.0.0"
 edition = "2024"

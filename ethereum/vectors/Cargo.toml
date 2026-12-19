@@ -1,5 +1,6 @@
 [package]
 name = "charms-ethereum-vectors"
+readme = "README.md"
 version = "0.0.0"
 edition = "2024"
 publish = false

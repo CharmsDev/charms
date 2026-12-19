@@ -11,6 +11,7 @@ use alloy_trie::{Nibbles, proof::verify_proof};
 
 use crate::light::Chain;
 
+/// ERC-1967 implementation slot: `keccak256("eip1967.proxy.implementation") - 1`.
 pub const ERC1967_SLOT: [u8; 32] = [
     0x36, 0x08, 0x94, 0xa1, 0x3b, 0xa1, 0xa3, 0x21, 0x06, 0x67, 0xc8, 0x28, 0x49, 0x2d, 0xb9, 0x8d,
     0xca, 0x3e, 0x20, 0x76, 0xcc, 0x37, 0x35, 0xa9, 0x20, 0xa3, 0xca, 0x50, 0x5d, 0x38, 0x2b, 0xbc,
@@ -24,16 +25,27 @@ pub fn mapping_key(key: &[u8; 32], slot: u64) -> [u8; 32] {
     keccak256(preimage).0
 }
 
+/// One EIP-1186 storage proof for a logical slot key.
 pub struct StorageProof {
+    /// Logical storage key, before the keccak path used in the trie.
     pub key: [u8; 32],
+    /// RLP-encoded trie nodes from the storage root to the value.
     pub proof: Vec<Vec<u8>>,
 }
 
+/// Account and storage proofs for the Charms contract at a finalized block.
 pub struct ExecProofs {
+    /// EIP-1186 account proof for the Charms address.
     pub account_proof: Vec<Vec<u8>>,
+    /// Proofs for `beamSourceAt[eth_tx_id]` and the ERC-1967 implementation slot.
     pub storage_proofs: Vec<StorageProof>,
 }
 
+/// Checks that `proofs` place `eth_tx_id` in `beamSourceAt` at or before
+/// `block_number`, and that the proxy implementation matches `chain`.
+///
+/// The Charms account must exist, its code hash must equal `chain.proxy_code_hash`,
+/// and the proofs must be exactly those two storage keys.
 pub fn check_storage(
     state_root: B256,
     block_number: u64,

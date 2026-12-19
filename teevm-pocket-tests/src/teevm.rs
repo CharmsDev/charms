@@ -125,16 +125,23 @@ enum LedgerError {
 
 type BalanceResult = Result<Int, LedgerError>;
 
+/// Where teeVM is in hedge provisioning.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum HedgeState {
+    /// The provisioning key is not ready yet.
     WaitingForProvisioningKey,
+    /// The provisioning key is ready and teeVM is waiting for the sealed secret.
     AwaitingSecret,
+    /// teeVM holds the hedge secret.
     Ready,
 }
 
+/// Reply of `hedge_status` and of a successful `provision`.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct HedgeStatus {
+    /// Current provisioning state.
     pub state: HedgeState,
+    /// `BLAKE3-KDF("teevm/v0/hedge-check", S)` once teeVM holds S.
     pub check_value: Option<ByteBuf>,
 }
 
@@ -161,16 +168,22 @@ pub fn wasm_from_env(var: &str) -> Vec<u8> {
 /// One `run`: the canister's reply and the instruction count teeVM logged for it.
 #[derive(Clone, Debug)]
 pub struct Run {
+    /// Candid reply of the `run` call.
     pub result: RunResult,
     /// teeVM's `run instructions <n>` log line: setup, the guest's `exec_guest` message, and
     /// signing. `None` when teeVM logged none, which it does when the guest traps.
     pub instructions: Option<u64>,
 }
 
+/// A PocketIC instance with teeVM, its credit ledger, and a deploy relay.
 pub struct TeeVm {
+    /// PocketIC replica that hosts the canisters.
     pub pic: PocketIc,
+    /// teeVM canister id.
     pub id: Principal,
+    /// Credit ledger canister id.
     pub ledger: Principal,
+    /// Controller principal used to install and configure the canisters.
     pub controller: Principal,
     /// Deploys modules too large for an ingress message; see [`TeeVm::deploy_via_relay`].
     pub relay: Principal,
@@ -221,6 +234,7 @@ impl TeeVm {
         }
     }
 
+    /// Credits `account` with `dollars` whole dollars on the ledger.
     pub fn grant(&self, account: Principal, dollars: u64) {
         let request = GrantRequest {
             account,
@@ -274,6 +288,7 @@ impl TeeVm {
         result.map_err(|e| anyhow::anyhow!("provision: {e:?}"))
     }
 
+    /// Queries teeVM `hedge_status` as the controller.
     pub fn hedge_status(&self) -> HedgeStatusResult {
         let (result,) = update_candid_as(&self.pic, self.id, self.controller, "hedge_status", ())
             .expect("hedge_status is not rejected");
@@ -367,6 +382,7 @@ impl TeeVm {
         decode_one(&reply).expect("a DeployResult")
     }
 
+    /// Queries teeVM `module_metadata` for the module at `vk`.
     pub fn module_metadata(&self, vk: &[u8; 32]) -> ModuleMetadataResult {
         let request = ModuleMetadataRequest {
             vk: ByteBuf::from(vk.to_vec()),
@@ -382,6 +398,7 @@ impl TeeVm {
         result
     }
 
+    /// Calls teeVM `public_keys` as `caller` for `vk`, `signing_nonce`, and `schemes`.
     pub fn public_keys(
         &self,
         caller: Principal,
@@ -399,6 +416,7 @@ impl TeeVm {
         result
     }
 
+    /// Calls teeVM `prepare` as `caller` for `vk` and `nonce`.
     pub fn prepare(&self, caller: Principal, vk: &[u8; 32], nonce: &[u8; 32]) -> PrepareResult {
         let request = PrepareRequest {
             vk: ByteBuf::from(vk.to_vec()),

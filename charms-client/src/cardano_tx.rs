@@ -1,3 +1,5 @@
+//! Cardano transaction encoding, CNT mapping, and Cardano finality certificates.
+
 use crate::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, Proof, V10, V16, beamed_out_to_hash,
     charms,
@@ -32,17 +34,21 @@ serde_with::serde_conv!(
         .map_err(|e| anyhow!("{}", e))
 );
 
+/// A Cardano transaction, optionally carrying a finality certificate.
 #[serde_as]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum CardanoTx {
+    /// Bare Cardano transaction with no finality attachment.
     Simple(#[serde_as(as = "TransactionHex")] Transaction),
     /// Carries a Cardano finality canister Ed25519 signature over
     /// [`cardano_finality_message`] of the original body hash.
     WithFinalityCert {
+        /// The Cardano transaction.
         #[serde_as(as = "TransactionHex")]
         tx: Transaction,
 
+        /// Ed25519 signature of [`cardano_finality_message`] of the original body hash.
         #[serde_as(as = "Hex")]
         signature: [u8; 64],
     },
@@ -58,6 +64,7 @@ impl PartialEq for CardanoTx {
 }
 
 impl CardanoTx {
+    /// Decode a CBOR-hex Cardano transaction as [`CardanoTx::Simple`].
     pub fn from_hex(hex: &str) -> anyhow::Result<Self> {
         Ok(Self::Simple(
             Transaction::from_cbor_bytes(&hex::decode(hex.as_bytes())?)
@@ -65,6 +72,7 @@ impl CardanoTx {
         ))
     }
 
+    /// The Cardano transaction, ignoring any finality attachment.
     pub fn inner(&self) -> &Transaction {
         match self {
             CardanoTx::Simple(tx) => tx,
@@ -250,11 +258,15 @@ impl EnchantedTx for CardanoTx {
     }
 }
 
+/// Native Cardano output content stored on [`charms_data::NativeOutput::content`].
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct OutputContent {
+    /// Remaining multiasset after pre-v16 charm CNTs are subtracted. v16 keeps the full multiasset.
     pub multiasset: MultiAsset,
+    /// Output datum, if present.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub datum: Option<DatumOption>,
+    /// Reference script, if present.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub script_ref: Option<ScriptRef>,
 }
@@ -477,6 +489,7 @@ pub const PRE_V16_BURN_SCRIPT_BYTES: &[u8] = &hex!(
     "587601010029800aba2aba1aab9eaab9dab9a48888966002646465300130053754003300700398038012444b30013370e9001001c4c8cc892818058009805980600098049baa0048acc004cdc3a40000071324a06eb8c028c024dd5002459007200e18031803800980300098019baa0068a4d13656400401"
 );
 
+/// Script hash of [`PRE_V16_BURN_SCRIPT_BYTES`].
 pub const PRE_V16_BURN_SCRIPT_HASH: [u8; 28] =
     hex!("0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313");
 
@@ -494,6 +507,7 @@ pub fn v16_script_for_vk(
     Ok((script_hash(&script), script))
 }
 
+/// Policy id and applied script of `app` under `v16_cardano_script`.
 pub fn v16_policy_id(
     v16_cardano_script: &[u8],
     app: &App,
@@ -506,6 +520,7 @@ pub const CHARMS_APP_PROXY_SCRIPT: &[u8] = &hex!(
     "59024401010032229800aba2aba1aba0aab9faab9eaab9dab9a9bae0039bae0024888888889660033001300537540152259800800c530103d87a80008992cc004006266e9520003300a300b0024bd7044cc00c00c0050091805800a010918049805000cdc3a400091111991194c004c02cdd5000cc03c01e44464b30013008300f37540031325980099b87323322330020020012259800800c00e2646644b30013372201400515980099b8f00a0028800c01901544cc014014c06c0110151bae3014001375a602a002602e00280a8c8c8cc004004dd59806980a1baa300d3014375400844b3001001801c4c8cc896600266e4403000a2b30013371e0180051001803202c899802802980e002202c375c602a0026eacc058004c0600050160a5eb7bdb180520004800a264b3001300a301137540031323322330020020012259800800c528456600266ebc00cc050c0600062946266004004603200280990161bab30163017301730173017301730173017301730173013375400a66e952004330143374a90011980a180a98091baa0014bd7025eb822c8080c050c054c054c054c044dd5180518089baa0018b201e301330103754003164038600a6eb0c020c03cdd5000cc03c00d222259800980400244ca600201d375c005004400c6eb8c04cc040dd5002c56600266e1d200200489919914c0040426eb801200c8028c050004c050c054004c040dd5002c5900e201c1807180780118068021801801a29344d959003130011e581c1775920b2f415d295553835fb7d26d8186cff73d352c9e9b98cad2400001"
 );
 
+/// Pre-v16 policy id and applied [`CHARMS_APP_PROXY_SCRIPT`] for `app`.
 pub fn policy_id(app: &App) -> (PolicyId, PlutusV3Script) {
     let param_data = PlutusData::new_list(vec![PlutusData::new_bytes(app.vk.0.to_vec())]);
     let program =
@@ -517,6 +532,7 @@ pub fn policy_id(app: &App) -> (PolicyId, PlutusV3Script) {
     (policy_id, script)
 }
 
+/// Pre-v16 proxy script hash for the non-token `apps` locked at that address.
 pub fn proxy_script_hash(apps: &[&App]) -> (ScriptHash, PlutusV3Script) {
     let apps_hash = apps_hash(apps);
 
@@ -549,6 +565,7 @@ fn script_hash(script: &PlutusV3Script) -> ScriptHash {
     ScriptHash::from_raw_bytes(hash.as_ref()).expect("hash should be valid")
 }
 
+/// CIP-67 asset name of a token or NFT `app`. Other tags panic.
 pub fn asset_name(app: &App) -> AssetName {
     const FT_LABEL: &[u8] = &[0x00, 0x14, 0xdf, 0x10];
     const NFT_LABEL: &[u8] = &[0x00, 0x0d, 0xe1, 0x40];
@@ -561,6 +578,7 @@ pub fn asset_name(app: &App) -> AssetName {
         .expect(format!("error converting app to Cardano AssetName: {}", app).as_str())
 }
 
+/// CNT amount of `data` for `app`. Tokens use the `u64` value. NFTs are 1. Other tags panic.
 pub fn get_value(app: &App, data: &Data) -> u64 {
     match app.tag {
         TOKEN => data.value().expect("numeric value expected"),
@@ -569,6 +587,8 @@ pub fn get_value(app: &App, data: &Data) -> u64 {
     }
 }
 
+/// Pre-v16 CNT multiasset and proxy scripts for token and NFT charms. A beamed output
+/// yields an empty multiasset.
 pub fn multi_asset(
     charms: &Charms,
     beamed_out: bool,
@@ -660,6 +680,7 @@ fn native_out_address_complies(charms: &Charms, address: &Address) -> anyhow::Re
     Ok(())
 }
 
+/// Apps in `charms` whose tag is neither token nor NFT.
 pub fn non_token_apps(charms: &Charms) -> Vec<&App> {
     charms
         .keys()
@@ -754,6 +775,7 @@ fn extract_input_permutation(tx: &Transaction) -> anyhow::Result<Vec<u32>> {
     bail!("Transaction has no withdraw redeemer with input permutation")
 }
 
+/// Charms [`TxId`] of a Cardano transaction hash. Bytes are reversed to Bitcoin display order.
 pub fn tx_id(transaction_hash: TransactionHash) -> TxId {
     let mut txid: [u8; 32] = transaction_hash.into();
     txid.reverse(); // Charms use Bitcoin's reverse byte order for txids
@@ -761,6 +783,7 @@ pub fn tx_id(transaction_hash: TransactionHash) -> TxId {
     tx_id
 }
 
+/// Cardano transaction hash of a Charms [`TxId`]. Bytes are reversed from Bitcoin display order.
 pub fn tx_hash(tx_id: TxId) -> TransactionHash {
     let mut txid_bytes = tx_id.0;
     txid_bytes.reverse(); // Charms use Bitcoin's reverse byte order for txids

@@ -17,29 +17,44 @@ use tree_hash::TreeHash;
 
 use crate::trie::{ExecProofs, check_storage};
 
+/// Ethereum mainnet genesis time in Unix seconds.
 pub const GENESIS_TIME: u64 = 1_606_824_023;
+/// Ethereum mainnet chain id, mixed into [`finality_message`].
 pub const CHAIN_ID: u64 = 1;
 const GENESIS_ROOT: B256 =
     b256!("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95");
 const DOMAIN: &[u8] = b"charms/ethereum/finality/v1";
 
+/// Helios light-client store for Ethereum mainnet.
 pub type Store = LightClientStore<MainnetConsensusSpec>;
 
+/// Deploy-time Ethereum endpoints and Charms contract pins.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chain {
+    /// Beacon API base URL.
     pub beacon_api: String,
+    /// Execution API base URL.
     pub execution_api: String,
+    /// Charms proxy address.
     pub charms: [u8; 20],
+    /// Expected implementation address stored in the ERC-1967 slot.
     pub implementation: [u8; 20],
+    /// Expected code hash of the Charms proxy account.
     pub proxy_code_hash: [u8; 32],
+    /// Storage slot of the `beamSourceAt` mapping.
     pub beam_source_slot: u64,
+    /// Weak-subjectivity window in epochs.
     pub ws_period_epochs: u64,
 }
 
+/// One cached finality signature, tagged with the beacon header it was issued under.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignatureRecord {
+    /// Ethereum transaction id that was certified.
     pub eth_tx_id: [u8; 32],
+    /// Beacon header root current when the signature was issued.
     pub header: [u8; 32],
+    /// Ed25519 signature bytes.
     pub signature: Vec<u8>,
 }
 
@@ -53,6 +68,10 @@ pub(crate) struct CurrentSignatures {
     pub entries: Vec<StoredSignature>,
 }
 
+/// Signatures issued for the current finalized beacon header.
+///
+/// Records whose headers disagree stay in `pending` until [`SignatureCache::retain_current`]
+/// sees a matching header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureCache {
     header: Option<[u8; 32]>,
@@ -61,6 +80,7 @@ pub struct SignatureCache {
 }
 
 impl SignatureCache {
+    /// An empty cache.
     pub const fn empty() -> Self {
         Self {
             header: None,
@@ -69,16 +89,19 @@ impl SignatureCache {
         }
     }
 
+    /// Number of signatures stored for the current header.
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.by_tx.len()
     }
 
+    /// Whether the cache holds no current signatures and no pending records.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.by_tx.is_empty() && self.pending.is_empty()
     }
 
+    /// The cached signature for `eth_tx_id` when `header` is the current header.
     pub fn get(&self, eth_tx_id: &[u8; 32], header: &[u8; 32]) -> Option<Vec<u8>> {
         if self.header != Some(*header) {
             return None;
@@ -86,6 +109,8 @@ impl SignatureCache {
         self.by_tx.get(eth_tx_id).cloned()
     }
 
+    /// Drops signatures that are not for `header`. `None` clears the cache.
+    /// Pending records whose header matches `header` move into the current map.
     pub fn retain_current(&mut self, header: Option<[u8; 32]>) {
         let Some(header) = header else {
             *self = Self::empty();
@@ -102,6 +127,8 @@ impl SignatureCache {
         }
     }
 
+    /// Records `signature` for `eth_tx_id` when `signed_header` equals `current`.
+    /// First updates the cache to `current`.
     pub fn remember(
         &mut self,
         current: &[u8; 32],
@@ -203,23 +230,31 @@ impl<'de> Deserialize<'de> for SignatureCache {
     }
 }
 
+/// Canister state written to stable memory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Persisted {
+    /// Deploy-time chain pins.
     pub chain: Chain,
+    /// Light-client store after a checkpoint. `None` until [`reset_checkpoint`].
     pub store: Option<Store>,
+    /// Cached Schnorr public key. `None` until the management canister returns it.
     pub public_key: Option<Vec<u8>>,
+    /// Finality signatures for the current beacon header.
     #[serde(default)]
     pub signatures: SignatureCache,
 }
 
+/// Beacon slot at Unix time `now_secs`. Each slot is 12 seconds after [`GENESIS_TIME`].
 pub fn current_slot(now_secs: u64) -> u64 {
     now_secs.saturating_sub(GENESIS_TIME) / 12
 }
 
+/// Whether `bits` participating members meet the two-thirds sync-committee quorum of `committee`.
 pub fn participation_reaches_quorum(bits: u64, committee: u64) -> bool {
     bits * 3 >= committee * 2
 }
 
+/// Whether the current epoch is more than `ws_period_epochs` past the finalized epoch.
 pub fn outside_weak_subjectivity(
     finalized_slot: u64,
     now_secs: u64,
@@ -230,6 +265,12 @@ pub fn outside_weak_subjectivity(
     current_epoch > finalized_epoch.saturating_add(ws_period_epochs)
 }
 
+/// Whether a public `certify_final` call may fetch proofs.
+///
+/// Returns `Ok(None)` when the caller supplied proofs, so no cycles are taken.
+/// Returns `Ok(Some(quote_cycles))` when the canister should accept that many cycles
+/// and fetch. Fails when the checkpoint is unset, outside the weak-subjectivity
+/// window, or the attached cycles are below `quote_cycles`.
 pub fn admit_public_fetch(
     checkpoint_is_set: bool,
     within_weak_subjectivity: bool,
@@ -254,10 +295,13 @@ pub fn admit_public_fetch(
     Ok(Some(quote_cycles))
 }
 
+/// Tree-hash root of the store's finalized beacon header.
 pub fn finalized_beacon_root(store: &Store) -> [u8; 32] {
     store.finalized_header.beacon().tree_hash_root().0
 }
 
+/// Cycles to accept before signing. Fails when `quote_cycles` is zero or the
+/// caller attached fewer cycles than that quote.
 pub fn admit_signature(cycles_available: u128, quote_cycles: u128) -> Result<u128, String> {
     if quote_cycles == 0 || cycles_available < quote_cycles {
         return Err(format!(
@@ -267,6 +311,8 @@ pub fn admit_signature(cycles_available: u128, quote_cycles: u128) -> Result<u12
     Ok(quote_cycles)
 }
 
+/// `SHA-256("charms/ethereum/finality/v1" || chain_id || charms || eth_tx_id)`.
+/// `chain_id` is [`CHAIN_ID`] as 32 big-endian bytes.
 pub fn finality_message(charms: &[u8; 20], eth_tx_id: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN);
@@ -276,6 +322,10 @@ pub fn finality_message(charms: &[u8; 20], eth_tx_id: &[u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Builds a light-client store from a bootstrap payload.
+///
+/// The bootstrap must verify against the checkpoint header root and sit inside
+/// the weak-subjectivity window.
 pub fn reset_checkpoint(
     bytes: &[u8],
     now_secs: u64,
@@ -294,10 +344,14 @@ pub fn reset_checkpoint(
     Ok(store)
 }
 
+/// Sync-committee period of the store's finalized header.
 pub fn stored_period(store: &Store) -> u64 {
     calc_sync_period::<MainnetConsensusSpec>(store.finalized_header.beacon().slot)
 }
 
+/// Period of the next light-client update to fetch.
+///
+/// When the store already has a next sync committee, this is [`stored_period`] plus one.
 pub fn update_period_to_fetch(store: &Store) -> u64 {
     let stored = stored_period(store);
     if store.next_sync_committee.is_none() {
@@ -307,6 +361,7 @@ pub fn update_period_to_fetch(store: &Store) -> u64 {
     }
 }
 
+/// Sync-committee period of the finalized header in a light-client update.
 pub fn period_of_finalized_header(update: &[u8]) -> Result<u64, String> {
     let update = decode_update(update)?;
     Ok(calc_sync_period::<MainnetConsensusSpec>(
@@ -314,6 +369,11 @@ pub fn period_of_finalized_header(update: &[u8]) -> Result<u64, String> {
     ))
 }
 
+/// Advances the light client if needed, checks `proofs` against the finalized
+/// execution header, and returns [`finality_message`] for `eth_tx_id`.
+///
+/// `store` must already hold a checkpoint. `update` is required when the stored
+/// committee cannot verify `finality`.
 pub fn certify(
     store: &mut Option<Store>,
     now_secs: u64,
@@ -371,6 +431,7 @@ pub fn certify(
     Ok(finality_message(&chain.charms, eth_tx_id))
 }
 
+/// Verifies a light-client `update` and applies it to `store`.
 pub fn apply_period_update(
     store: &mut Store,
     bytes: &[u8],
@@ -392,6 +453,9 @@ pub fn apply_period_update(
     Ok(())
 }
 
+/// Whether `finality` needs a light-client update before the store can verify it.
+///
+/// Returns `false` when `finality` names the header the store already holds.
 pub fn needs_period_update(store: &Store, finality: &[u8]) -> Result<bool, String> {
     let update = decode_finality(finality)?;
     if update.finalized_header().beacon().tree_hash_root()
@@ -402,6 +466,7 @@ pub fn needs_period_update(store: &Store, finality: &[u8]) -> Result<bool, Strin
     Ok(!period_covered(store, *update.signature_slot()))
 }
 
+/// Execution block hash of the finalized header in `finality`.
 pub fn execution_block_hash(finality: &[u8]) -> Result<B256, String> {
     let update = decode_finality(finality)?;
     let execution = update
@@ -411,6 +476,7 @@ pub fn execution_block_hash(finality: &[u8]) -> Result<B256, String> {
     Ok(*execution.block_hash())
 }
 
+/// Light-client update payloads from raw SSZ or from Beacon API octet-stream chunks.
 pub fn update_payloads(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if decode_update(bytes).is_ok() {
         return Ok(vec![bytes.to_vec()]);
@@ -425,6 +491,7 @@ pub fn update_payloads(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(payloads)
 }
 
+/// One finality-update payload from raw SSZ or from a single Beacon API chunk.
 pub fn finality_payload(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if decode_finality(bytes).is_ok() {
         return Ok(bytes.to_vec());

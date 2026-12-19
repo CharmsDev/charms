@@ -1,3 +1,5 @@
+//! `charms app` commands: scaffold, build, keygen, sign, and verify.
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use charms_app_runner::AppRunner;
 use charms_data::{AppSignature, B32};
@@ -27,6 +29,7 @@ fn signatures_path_for_wasm(wasm_path: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Creates a new app directory named `name` from the `charms-app` template.
 pub fn new(name: &str) -> Result<()> {
     #[cfg(target_os = "wasi")]
     {
@@ -118,6 +121,7 @@ pub fn component_wasm_path(start: &Path) -> Option<PathBuf> {
     component_wasm_path_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
 }
 
+/// Like [`component_wasm_path`], using `cargo_target_dir` instead of `CARGO_TARGET_DIR`.
 pub fn component_wasm_path_with(
     start: &Path,
     cargo_target_dir: Option<&std::ffi::OsStr>,
@@ -137,6 +141,7 @@ pub fn workspace_target_dir(start: &Path) -> Option<PathBuf> {
     workspace_target_dir_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
 }
 
+/// Like [`workspace_target_dir`], using `cargo_target_dir` instead of `CARGO_TARGET_DIR`.
 pub fn workspace_target_dir_with(
     start: &Path,
     cargo_target_dir: Option<&std::ffi::OsStr>,
@@ -229,6 +234,7 @@ fn relative_path(from: &Path, to: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
+/// Builds the app to `wasm32-wasip1` and prints the Wasm path.
 pub fn build() -> Result<()> {
     let bin_path = do_build()?;
     maybe_auto_sign(&bin_path)?;
@@ -290,12 +296,14 @@ fn app_vk_from_key_or_wasm(key_path: &Path) -> Result<B32> {
     Ok(B32(Sha256::digest(&binary).into()))
 }
 
+/// Prints the app verification key for `path` or `pubkey`.
 pub fn vk(path: Option<PathBuf>, pubkey: Option<PathBuf>) -> Result<()> {
     println!("{}", resolve_app_vk(path, pubkey)?);
     Ok(())
 }
 
 #[tracing::instrument(level = "debug", skip(app_runner))]
+/// Reads each Wasm file and maps its verification key to the binary.
 pub fn binaries_by_vk(
     app_runner: &AppRunner,
     app_bins: Vec<PathBuf>,
@@ -329,6 +337,7 @@ pub struct AppKeypair {
     pub vk: String,
 }
 
+/// Writes a BIP-340 app keypair. Default path is `.charms/app-key.json`.
 pub fn keygen(out: Option<PathBuf>) -> Result<()> {
     let secp = Secp256k1::new();
     let (secret_key, public_key_bytes) = loop {
@@ -411,6 +420,7 @@ fn resolve_wasm_path(bin: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
+/// Signs a Wasm binary with the app key at `key`.
 pub fn sign(key: PathBuf, bin: Option<PathBuf>, out: Option<PathBuf>) -> Result<()> {
     let wasm_path = resolve_wasm_path(bin)?;
     let (vk, app_sig) = sign_wasm_at(&key, &wasm_path)?;
@@ -432,6 +442,7 @@ pub fn sign(key: PathBuf, bin: Option<PathBuf>, out: Option<PathBuf>) -> Result<
     Ok(())
 }
 
+/// Verifies a Wasm binary signature produced by [`sign`].
 pub fn verify(bin: Option<PathBuf>, sig: Option<PathBuf>) -> Result<()> {
     let wasm_path = resolve_wasm_path(bin)?;
     let sig_path = sig.unwrap_or_else(|| signatures_path_for_wasm(&wasm_path));
@@ -594,6 +605,7 @@ fn read_signature_entries(path: &Path) -> Result<BTreeMap<B32, AppSignature>> {
     Ok(map)
 }
 
+/// Reads app signatures from a YAML map or a JSON [`AppSignature`].
 pub fn read_app_signatures(path: &Path) -> Result<BTreeMap<B32, AppSignature>> {
     read_signature_entries(path)
 }

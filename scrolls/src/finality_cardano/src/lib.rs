@@ -1,3 +1,11 @@
+//! ICP canister that certifies Cardano transaction finality.
+//!
+//! `certify_final` verifies a Mithril certificate chain back to the pinned mainnet
+//! genesis key, checks Merkle inclusion and depth, then signs the Cardano finality
+//! message with Ed25519.
+
+#![warn(missing_docs)]
+
 mod mithril_verify;
 
 use std::cell::RefCell;
@@ -243,7 +251,14 @@ fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
     Err(getrandom::Error::UNSUPPORTED)
 }
 
-ic_cdk::export_candid!();
+::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
+
+/// Pointer to a C string of this canister's Candid interface.
+#[unsafe(no_mangle)]
+pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
+    let c_string = std::ffi::CString::new(__export_service()).unwrap();
+    c_string.into_raw()
+}
 
 #[cfg(test)]
 mod tests {

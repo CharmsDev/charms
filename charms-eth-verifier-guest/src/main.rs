@@ -1,3 +1,5 @@
+//! WASI entry point for the Ethereum verifier guest.
+
 use std::io::{Read, Write};
 
 fn main() {

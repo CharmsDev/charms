@@ -1,3 +1,5 @@
+//! CBOR serialization for Charms values.
+
 use anyhow::Result;
 use ciborium_io::Read;
 use core::fmt::Debug;

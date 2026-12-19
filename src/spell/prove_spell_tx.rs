@@ -22,15 +22,19 @@ use charms_client::{
 use charms_data::{AppInput, util};
 use cml_chain::address::Address;
 
+/// Validates a [`ProveRequest`], proves it on teeVM, and builds the chain transactions.
 pub struct ProveSpellTxImpl<T> {
+    /// Spell prover that talks to teeVM.
     pub prover: TeeVmSpellProver<T>,
 }
 
 impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
+    /// A prover that uses `prover` for teeVM calls.
     pub fn new(prover: TeeVmSpellProver<T>) -> Self {
         Self { prover }
     }
 
+    /// Validates `prove_request`, proves the spell, and returns the unsigned chain transactions.
     #[tracing::instrument(level = "info", skip_all)]
     pub async fn prove_spell_tx(&self, mut prove_request: ProveRequest) -> anyhow::Result<Vec<Tx>> {
         let prover = &self.prover;

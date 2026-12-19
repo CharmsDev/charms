@@ -30,13 +30,17 @@ pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
 /// A Falcon-1024 teeVM developer key, as `teevm keygen` writes it (hex fields).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeveloperKey {
+    /// Falcon-1024 scheme used by teeVM developer keys.
     pub scheme: SignatureScheme,
+    /// Hex-encoded Falcon-1024 public key.
     pub public_key: String,
+    /// Hex-encoded Falcon-1024 secret key.
     pub secret_key: String,
     /// VK of every module deployed under this key.
     pub vk: String,
 }
 
+/// Writes a new Falcon-1024 developer key to `out`. Refuses to overwrite.
 pub fn keygen(out: &Path) -> Result<()> {
     let (secret_key, public_key) = keygen_falcon_1024(&mut crate::utils::os_rng()?);
     let key = DeveloperKey {

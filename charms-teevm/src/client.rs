@@ -21,6 +21,7 @@ use crate::{
     },
 };
 
+/// Rejects [`Principal::anonymous`]. teeVM paid methods refuse that principal.
 pub fn ensure_authenticated_principal(principal: Principal) -> Result<(), TeeVmError> {
     if principal == Principal::anonymous() {
         Err(TeeVmError::AnonymousCallerNotAllowed)
@@ -29,6 +30,7 @@ pub fn ensure_authenticated_principal(principal: Principal) -> Result<(), TeeVmE
     }
 }
 
+/// Authenticated ICP client for one teeVM canister.
 pub struct TeeVmClient {
     agent: Agent,
     canister_id: Principal,
@@ -36,6 +38,8 @@ pub struct TeeVmClient {
 }
 
 impl TeeVmClient {
+    /// Builds a client for `canister_id`. Fails if `agent` is anonymous or cannot report a
+    /// principal.
     pub fn new(agent: Agent, canister_id: Principal) -> Result<Self, TeeVmError> {
         let caller = agent
             .get_principal()
@@ -48,10 +52,12 @@ impl TeeVmClient {
         })
     }
 
+    /// Canister this client calls.
     pub fn canister_id(&self) -> Principal {
         self.canister_id
     }
 
+    /// Principal of the agent's identity. Sealed inputs bind to this principal.
     pub fn caller(&self) -> Principal {
         self.caller
     }
@@ -63,6 +69,7 @@ impl TeeVmClient {
             .map_err(TeeVmError::Canister)
     }
 
+    /// Uncertified query for whether `vk` is immutable or updatable.
     pub async fn module_metadata(&self, vk: &[u8; 32]) -> Result<ModuleMetadata, TeeVmError> {
         let request = ModuleMetadataRequest { vk: bytes(vk) };
         self.query::<ModuleMetadataResult>("module_metadata", encode_one(request)?)
@@ -70,6 +77,8 @@ impl TeeVmClient {
             .map_err(TeeVmError::Canister)
     }
 
+    /// Derives the requested scheme keys for `(vk, signing_nonce)`. This method does not verify
+    /// the returned attestation.
     pub async fn public_keys(
         &self,
         vk: &[u8; 32],
@@ -101,6 +110,7 @@ impl TeeVmClient {
         Ok(response.encryption_key.into_vec())
     }
 
+    /// Calls `run` with an already-built [`RunRequest`].
     pub async fn run_raw(&self, request: &RunRequest) -> Result<RunResponse, TeeVmError> {
         self.update::<RunResult>("run", encode_one(request)?)
             .await?

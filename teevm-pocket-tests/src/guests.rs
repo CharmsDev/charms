@@ -16,6 +16,7 @@ use serde_json::Value;
 /// teeVM v0 rejects larger modules.
 pub const MAX_MODULE_BYTES: usize = 10 * 1024 * 1024;
 
+/// Repository root: the parent of this crate's manifest directory.
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -31,11 +32,13 @@ pub fn guests_target_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("teevm-pocket-tests-guests"))
 }
 
+/// Builds guest modules into one cargo target directory.
 pub struct GuestBuilder {
     target_dir: PathBuf,
 }
 
 impl GuestBuilder {
+    /// A builder that writes guest artifacts under `target_dir`.
     pub fn new(target_dir: PathBuf) -> Self {
         Self { target_dir }
     }
@@ -128,6 +131,7 @@ fn inherited_build_env() -> Vec<OsString> {
 pub struct CardanoScripts {
     /// `v16_charms` before its `app_vk` parameter is applied: `V16_CARDANO_SCRIPT`.
     pub v16_charms: Vec<u8>,
+    /// Hash of the `pre_v16_burn` spend validator.
     pub pre_v16_burn_hash: [u8; 28],
 }
 

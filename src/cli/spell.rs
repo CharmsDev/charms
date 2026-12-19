@@ -1,3 +1,5 @@
+//! `charms spell check`, `spell prove`, and `spell vk`.
+
 #[cfg(feature = "component")]
 use crate::spell::{ProveSpellTxImpl, prove::IC_URL};
 use crate::{
@@ -32,24 +34,33 @@ use charms_teevm::pins::V16DeploymentPins;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};
 
+/// Runs `spell check`.
 pub trait Check {
+    /// Checks `params` locally and prints the result.
     fn check(&self, params: SpellCheckParams) -> Result<()>;
 }
 
 #[cfg(feature = "component")]
+/// Runs `spell prove`, including the teeVM call.
 pub trait Prove {
+    /// Proves `params` and prints the chain result.
     fn prove(&self, params: SpellProveParams) -> impl Future<Output = Result<()>>;
 }
 
+/// Local spell checker and prover.
 pub struct SpellCli {
+    /// WASM runner used by `spell check`.
     pub app_runner: AppRunner,
 }
 
 /// A `spell prove` request that only teeVM can finish.
 #[derive(Debug)]
 pub struct PendingProof {
+    /// Prove request to send to teeVM.
     pub request: ProveRequest,
+    /// Unsigned EIP-1559 fees when `--tx-format unsigned-tx`.
     pub fee: Option<Eip1559Fee>,
+    /// Identity and canister used for the teeVM call.
     pub teevm: TeeVmParams,
 }
 

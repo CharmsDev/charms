@@ -21,6 +21,7 @@ const SCHNORR: SignatureScheme = SignatureScheme::Schnorr_Secp256k1;
 /// Maximum Scrolls `public_keys` lookups a single prove request may trigger.
 pub const MAX_SCROLLS_LOOKUPS: usize = 64;
 
+/// The pinned Scrolls module VK for `chain`.
 pub fn scrolls_vk(pins: &V16DeploymentPins, chain: Chain) -> anyhow::Result<[u8; 32]> {
     match chain {
         Chain::Bitcoin => pinned(pins.scrolls_bitcoin_vk, "SCROLLS_BITCOIN_VK"),

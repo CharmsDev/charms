@@ -21,6 +21,7 @@ use charms_data::util;
 use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
+/// Test spell-checker verification key. Not a production pin.
 pub const SPELL_VK: [u8; 32] = [0x16; 32];
 
 /// `(secret_key, public_key)` of a deterministic Falcon-1024 key.
@@ -34,6 +35,7 @@ pub fn scrolls_key(seed: u8) -> Keypair {
     Keypair::from_seckey_slice(&Secp256k1::new(), &[seed; 32]).unwrap()
 }
 
+/// Unsigned input that spends `outpoint`.
 pub fn spending(outpoint: OutPoint) -> TxIn {
     TxIn {
         previous_output: outpoint,
@@ -57,6 +59,7 @@ pub fn creating_tx(input: Vec<TxIn>) -> Transaction {
     }
 }
 
+/// Coinbase input with `script_sig`.
 pub fn coinbase(script_sig: &[u8]) -> TxIn {
     TxIn {
         script_sig: ScriptBuf::from_bytes(script_sig.to_vec()),
@@ -79,6 +82,7 @@ pub fn with_spell(mut tx: Transaction, spell: &NormalizedSpell, proof: &[u8]) ->
     tx
 }
 
+/// Current-version spell with one empty output.
 pub fn empty_spell() -> NormalizedSpell {
     let mut spell = NormalizedSpell::default();
     spell.tx.outs = vec![NormalizedCharms::new()];
@@ -87,13 +91,18 @@ pub fn empty_spell() -> NormalizedSpell {
 
 /// A spend of a Scrolls output whose Scrolls input is not signed yet.
 pub struct Spend {
+    /// Pins the spend verifies under.
     pub pins: ScrollsPins,
+    /// Transaction that spends the Scrolls output.
     pub spending_tx: Transaction,
+    /// Previous outputs of `spending_tx`, in input order.
     pub prevouts: Vec<TxOut>,
+    /// Guest stdin payload for this spend.
     pub input: ScrollsSpendInput,
 }
 
 impl Spend {
+    /// CBOR encoding of [`Self::input`].
     pub fn stdin(&self) -> Vec<u8> {
         util::write(&self.input).unwrap()
     }

@@ -1,3 +1,7 @@
+//! Bitcoin transaction encoding, spell `OP_RETURN` parsing, and Bitcoin finality certificates.
+//!
+//! [`crate::bitcoin_tx::LitecoinTx`] lives here because Litecoin reuses the Bitcoin transaction codec.
+
 use crate::{
     NormalizedSpell, Proof, V7, V10, V16,
     finality::{bitcoin_finality_message, verify_ed25519_finality},
@@ -38,39 +42,49 @@ serde_with::serde_conv!(
     |s: String| deserialize_hex(&s)
 );
 
+/// A Bitcoin transaction, optionally carrying a finality proof or certificate.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum BitcoinTx {
+    /// Bare Bitcoin transaction with no finality attachment.
     Simple(#[serde_as(as = "TransactionHex")] Transaction),
     /// Proof-of-work finality for the finality canister and legacy metadata. Not accepted by
     /// [`EnchantedTx::proven_final_with_pins`].
     WithBlockProof {
+        /// The Bitcoin transaction.
         #[serde_as(as = "TransactionHex")]
         tx: Transaction,
 
+        /// Merkle inclusion proof of `tx` in its block.
         #[serde_as(as = "MerkleBlockHex")]
         proof: MerkleBlock,
 
+        /// Headers after the inclusion block, used to accumulate proof of work.
         #[serde_as(as = "Vec<HeaderHex>")]
         headers: Vec<Header>,
     },
     /// Ed25519 certificate over [`bitcoin_finality_message`] from the Bitcoin finality canister.
     WithFinalityCert {
+        /// The Bitcoin transaction.
         #[serde_as(as = "TransactionHex")]
         tx: Transaction,
+        /// Height of the block that includes `tx`.
         block_height: u64,
+        /// Ed25519 signature of [`bitcoin_finality_message`] for `tx` at `block_height`.
         #[serde_as(as = "Hex")]
         signature: [u8; 64],
     },
 }
 
 impl BitcoinTx {
+    /// Decode a consensus-hex Bitcoin transaction as [`BitcoinTx::Simple`].
     pub fn from_hex(hex: &str) -> anyhow::Result<Self> {
         let tx = deserialize_hex(hex)?;
         Ok(Self::Simple(tx))
     }
 
+    /// The Bitcoin transaction, ignoring any finality attachment.
     pub fn inner(&self) -> &bitcoin::Transaction {
         match self {
             BitcoinTx::Simple(tx) => tx,
@@ -90,6 +104,7 @@ impl BitcoinTx {
     }
 }
 
+/// A Litecoin transaction. The codec is the Bitcoin transaction codec.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -99,16 +114,19 @@ pub struct LitecoinTx {
 }
 
 impl LitecoinTx {
+    /// Wrap a decoded Litecoin transaction.
     pub fn new(tx: Transaction) -> Self {
         Self { tx }
     }
 
+    /// Decode a consensus-hex Litecoin transaction.
     pub fn from_hex(hex: &str) -> anyhow::Result<Self> {
         Ok(Self {
             tx: deserialize_hex(hex)?,
         })
     }
 
+    /// The Litecoin transaction.
     pub fn inner(&self) -> &Transaction {
         &self.tx
     }
@@ -221,6 +239,8 @@ impl EnchantedTx for LitecoinTx {
     }
 }
 
+/// Compact target whose work is the Bitcoin proof-of-work finality threshold, about six
+/// mainnet blocks at `0x16507000`.
 pub const FINALITY_TARGET_BITS: u32 = 0x16507000; // mainnet finality target bits (~6 blocks)
 
 fn verify_finality_proof(
@@ -365,6 +385,7 @@ pub(crate) fn spell_with_committed_ins_and_coins(
     Ok(spell)
 }
 
+/// `OP_RETURN` push that marks a Charms spell payload.
 pub const SPELL_MARKER: &[u8] = b"spell";
 
 /// Check if a transaction output is a spell OP_RETURN.
@@ -399,6 +420,7 @@ pub(crate) fn parse_spell_and_proof(tx: &Transaction) -> anyhow::Result<(Normali
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
+/// Decode the `(NormalizedSpell, Proof)` pair from the single spell `OP_RETURN` output.
 pub fn parse_spell_and_proof_from_op_return(
     tx: &Transaction,
 ) -> anyhow::Result<(NormalizedSpell, Proof)> {

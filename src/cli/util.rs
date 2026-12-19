@@ -1,3 +1,5 @@
+//! `charms util dest`.
+
 use crate::cli::DestParams;
 use crate::spell::deployment_pins;
 use crate::tx::{bitcoin_tx::decode_litecoin_address, cardano_tx::v16_spend_address};
@@ -8,6 +10,7 @@ use std::str::FromStr;
 
 const CARDANO_MAINNET: u8 = 1;
 
+/// Prints the hex `dest` for `--addr` or `--apps`.
 pub fn dest(params: DestParams) -> anyhow::Result<()> {
     let has_addr = params.addr.is_some();
     let has_apps = !params.apps.is_empty();

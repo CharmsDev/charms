@@ -1,3 +1,5 @@
+//! Ethereum Charms records, native transfers, placeholders, and `transact` calldata.
+
 use crate::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, V15,
     finality::verify_ed25519_finality,
@@ -15,6 +17,7 @@ use sha3::{Digest, Keccak256};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
+/// Prefix of an Ethereum Charms envelope: `CHET` followed by CBOR of [`EthereumTx`].
 pub const ENVELOPE_PREFIX: &[u8] = b"CHET";
 
 const MAX_OUTPUTS: usize = 64;
@@ -30,6 +33,7 @@ pub const V16_METADATA_VERSION_BIT: u64 = 1 << 63;
 /// A v16 record proof: the `ETH_VERIFIER_VK` BIP-340 signature `r || s`, then the Falcon proof.
 pub const ETH_V16_PROOF_LEN: usize = 64 + FALCON_1024_SIG_LEN;
 
+/// Solidity signature of `CharmsApply.transact`.
 pub const TRANSACT_SIGNATURE: &str = "transact((uint32,(uint32,bytes32,bytes32)[],bytes[],(bytes32,uint32,bytes32)[],((bytes32,uint32),(uint32,uint64,bytes)[],(bytes32,uint32,bytes32)[])[],(bytes32,uint32)[],(address,(uint32,uint64,bytes)[])[],(uint32,bytes32)[],uint32[]),bytes32,bytes,bytes[])";
 
 /// One Ethereum Charms record. The id is `keccak256` of the CHIP-0020 preimage, not the
@@ -40,22 +44,30 @@ pub const TRANSACT_SIGNATURE: &str = "transact((uint32,(uint32,bytes32,bytes32)[
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct EthereumTx {
+    /// Ethereum chain id of the Charms contract.
     pub chain_id: u64,
+    /// Charms proxy address.
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub charms: [u8; 20],
+    /// Placeholder anchor. Set only when the spell has no inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex>>")]
     pub anchor: Option<[u8; 32]>,
+    /// CBOR of the [`NormalizedSpell`].
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub spell: Vec<u8>,
+    /// Spell proof. Empty on the native and placeholder paths.
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub proof: Vec<u8>,
+    /// Spell verification key a v16 proved record commits to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
     pub spell_vk: Option<[u8; 32]>,
+    /// Placeholder caller. Not part of the record id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex>>")]
     pub caller: Option<[u8; 20]>,
+    /// Placeholder salt. Not part of the record id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex>>")]
     pub salt: Option<[u8; 32]>,
@@ -64,37 +76,50 @@ pub struct EthereumTx {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex, serde_with::Bytes>>")]
     pub signature: Option<[u8; 64]>,
+    /// Creating records of a native spell's inputs. Empty on other paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_sources: Vec<InputSource>,
 }
 
+/// Creating record of one native-spell input.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputSource {
+    /// Ethereum chain id of the creating record.
     pub chain_id: u64,
+    /// Charms proxy of the creating record.
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub charms: [u8; 20],
+    /// Anchor of the creating record, if it was a placeholder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex>>")]
     pub anchor: Option<[u8; 32]>,
+    /// CBOR of the creating record's spell.
     #[serde_as(as = "IfIsHumanReadable<Hex>")]
     pub spell: Vec<u8>,
 }
 
+/// Charms and version pins opened from one native-spell input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
+    /// Charms on the spent output, reindexed to the spending spell's apps.
     pub charms: NormalizedCharms,
+    /// Version pins of those charms in the creating spell.
     pub pins: BTreeMap<B32, VersionedApp>,
 }
 
 /// Chain, Charms proxy, and Ed25519 key a finality signature is checked against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EthereumFinality {
+    /// Ed25519 verification key. All zeros never verifies.
     pub vkey: [u8; 32],
+    /// Ethereum chain id the signature is bound to.
     pub chain_id: u64,
+    /// Charms proxy address the signature is bound to. All zeros never verifies.
     pub charms: [u8; 20],
 }
 
+/// Production Ethereum finality pin: mainnet chain id 1 and the deployed Charms proxy.
 pub const ETHEREUM_FINALITY: EthereumFinality = EthereumFinality {
     vkey: hex!("864bdfb6bbfc5497e23314caab4accda88f6adb34c7e33b278961a6f5c9d2514"),
     chain_id: 1,
@@ -102,44 +127,106 @@ pub const ETHEREUM_FINALITY: EthereumFinality = EthereumFinality {
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
+/// Why a spell is not a native Ethereum transfer.
 pub enum NativeFailure {
+    /// App at `index` is neither a token nor an NFT.
     #[error("app {index} has tag {tag}, not t or n")]
-    NotTokenOrNft { index: u32, tag: char },
+    NotTokenOrNft {
+        /// Index of the app in the spell.
+        index: u32,
+        /// Tag of that app.
+        tag: char,
+    },
+    /// Public input at `index` is not empty.
     #[error("public input {index} is not null")]
-    PublicInput { index: u32 },
+    PublicInput {
+        /// Index of the public input.
+        index: u32,
+    },
+    /// A native spell listed reference inputs.
     #[error("a native spell has no reference inputs")]
     Refs,
+    /// A native spell listed Scrolls outputs.
     #[error("a native spell has no scroll outputs")]
     Scrolls,
+    /// Version pins of spent charms differ from the spending spell.
     #[error("pins differ from the inputs")]
     PinsChanged,
+    /// Token amounts of `app` overflow `u64`.
     #[error("token sums for app {app} do not fit in u64")]
-    SumOverflow { app: u32 },
+    SumOverflow {
+        /// Index of the token app.
+        app: u32,
+    },
+    /// Token amounts of `app` are not conserved.
     #[error("app {app} moves {input} in and {output} out")]
-    Unbalanced { app: u32, input: u128, output: u128 },
+    Unbalanced {
+        /// Index of the token app.
+        app: u32,
+        /// Sum of input amounts.
+        input: u128,
+        /// Sum of output amounts.
+        output: u128,
+    },
+    /// Token `app` has a zero amount.
     #[error("app {app} has a zero token amount")]
-    ZeroAmount { app: u32 },
+    ZeroAmount {
+        /// Index of the token app.
+        app: u32,
+    },
+    /// NFT multiset of `app` changed.
     #[error("nft multiset for app {app} changed")]
-    NftMismatch { app: u32 },
+    NftMismatch {
+        /// Index of the NFT app.
+        app: u32,
+    },
+    /// Input `index` has no creating record.
     #[error("input {index} has no creator in the witness")]
-    MissingSource { index: usize },
+    MissingSource {
+        /// Input index.
+        index: usize,
+    },
+    /// Creating record id of input `index` does not match the spent UTXO.
     #[error("input {index} creator id does not match")]
-    SourceId { index: usize },
+    SourceId {
+        /// Input index.
+        index: usize,
+    },
+    /// Creating record of input `index` has no output at that index.
     #[error("input {index} creator has no output at that index")]
-    SourceOutput { index: usize },
+    SourceOutput {
+        /// Input index.
+        index: usize,
+    },
+    /// Input `index` carries an app the spending spell does not list.
     #[error("input {index} carries an app the spending spell does not list")]
-    AppMissing { index: usize },
+    AppMissing {
+        /// Input index.
+        index: usize,
+    },
+    /// Creating records are not all on the same chain and Charms contract.
     #[error("creators are not all on the same chain and contract")]
     HostMismatch,
+    /// Embedded creating record of input `index` disagrees with `prev_txs`.
     #[error("embedded creator disagrees with the prev-tx pool")]
-    SourceConflict { index: usize },
+    SourceConflict {
+        /// Input index.
+        index: usize,
+    },
+    /// Native inputs are not all owned by one non-zero address.
     #[error("native transact sends from one input owner")]
     OneSender,
+    /// Native spells must be version 16.
     #[error("a native spell is version 16, not {version}")]
-    Version { version: u32 },
+    Version {
+        /// Spell version that was rejected.
+        version: u32,
+    },
 }
 
 impl NativeFailure {
+    /// True when this native-path failure also blocks proving. The CLI returns the error.
+    /// False means the spell is not native and proving may continue.
     pub fn blocks_prove(&self) -> bool {
         matches!(
             self,
@@ -155,9 +242,13 @@ impl NativeFailure {
     }
 }
 
+/// Native Ethereum record and the `transact` call that submits it.
 pub struct NativePlan {
+    /// Native record with empty proof and filled `input_sources`.
     pub record: EthereumTx,
+    /// Display form of [`EthereumTx::eth_tx_id`].
     pub tx_id: String,
+    /// `transact` call for `record`.
     pub call: EthCall,
 }
 
@@ -220,6 +311,7 @@ pub fn native_spell(spell: &NormalizedSpell, sources: &[InputSource]) -> Result<
     check_native_sums(spell, &input_openings)
 }
 
+/// Open each input of `spell` from the matching [`InputSource`].
 pub fn openings(
     spell: &NormalizedSpell,
     sources: &[InputSource],
@@ -260,6 +352,7 @@ pub fn openings(
     Ok(result)
 }
 
+/// Build a native Ethereum record for `spell` from creating records in `prev`.
 pub fn plan_native(spell: &NormalizedSpell, prev: &[Tx]) -> anyhow::Result<NativePlan> {
     let by_id = index_prev(prev);
     let mut used = BTreeSet::new();
@@ -571,37 +664,57 @@ fn ensure_beam_destinations(spell: &NormalizedSpell) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Inputs for creating an Ethereum placeholder record.
 pub struct PlaceholderRequest {
+    /// Ethereum chain id of the Charms contract.
     pub chain_id: u64,
+    /// Charms proxy address.
     pub charms: [u8; 20],
+    /// Address that will send `transact`.
     pub caller: [u8; 20],
+    /// Salt mixed into [`placeholder_anchor`].
     pub salt: [u8; 32],
+    /// Optional nonce hashed into each beamed-out destination.
     pub nonce: Option<u64>,
 }
 
+/// Ethereum call that submits a Charms record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EthCall {
+    /// Sender address as `0x`-prefixed hex.
     pub from: String,
+    /// Charms proxy address as `0x`-prefixed hex.
     pub to: String,
+    /// ABI-encoded `transact` calldata as `0x`-prefixed hex.
     pub data: String,
+    /// Call value. Always `"0"`.
     pub value: String,
 }
 
+/// Placeholder record, output ids, and the `transact` call that creates it.
 #[derive(Debug)]
 pub struct PlaceholderPlan {
+    /// Placeholder record.
     pub record: EthereumTx,
+    /// Display form of [`EthereumTx::eth_tx_id`].
     pub tx_id: String,
+    /// UTXO ids of the placeholder outputs.
     pub utxo_ids: Vec<String>,
+    /// Hex destination hashes of those outputs, keyed by output index.
     pub beamed_outs: BTreeMap<String, String>,
+    /// Nonce hashed into each destination, if the request supplied one.
     pub nonce: Option<u64>,
+    /// `transact` call for `record`.
     pub call: EthCall,
 }
 
 impl EthereumTx {
+    /// [`eth_tx_id`] of this record.
     pub fn eth_tx_id(&self) -> [u8; 32] {
         eth_tx_id(self.chain_id, &self.charms, self.anchor, &self.spell)
     }
 
+    /// Decode [`EthereumTx::spell`] as a [`NormalizedSpell`] without verifying a proof.
     pub fn decode(&self) -> anyhow::Result<NormalizedSpell> {
         util::read(self.spell.as_slice()).context("ethereum spell CBOR")
     }
@@ -907,6 +1020,8 @@ pub fn ensure_ethereum_output_coins(spell: &NormalizedSpell) -> anyhow::Result<(
     Ok(())
 }
 
+/// True when `spell` is a version 15 or 16 placeholder: no apps, no inputs, and empty charm
+/// outputs whose coin destinations are non-zero 20-byte addresses.
 pub fn is_placeholder(spell: &NormalizedSpell) -> bool {
     committed_placeholder(spell).is_ok()
 }
@@ -929,6 +1044,7 @@ pub fn hosting_chain(spell: &NormalizedSpell, prev_txs: &[Tx]) -> anyhow::Result
     Ok((host.chain_id, host.charms))
 }
 
+/// Proved Ethereum record for `spell` on `chain_id` and `charms`, carrying `proof` and `spell_vk`.
 pub fn record_with_proof(
     spell: &NormalizedSpell,
     proof: Vec<u8>,
@@ -950,6 +1066,7 @@ pub fn record_with_proof(
     })
 }
 
+/// Build a placeholder record and destination hashes from `spell` and `request`.
 pub fn plan_placeholder(
     spell: &NormalizedSpell,
     request: &PlaceholderRequest,
@@ -1007,6 +1124,7 @@ fn record_kind(record: &EthereumTx) -> anyhow::Result<RecordKind> {
     }
 }
 
+/// `transact` call for a placeholder, native, or proved `record`.
 pub fn transact_call(record: &EthereumTx) -> anyhow::Result<EthCall> {
     let (spell, from, salt, openings) = match record_kind(record)? {
         RecordKind::Placeholder => {

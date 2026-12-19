@@ -1,5 +1,6 @@
 [package]
 name = "charms-data"
+readme = "README.md"
 description = "Data types for Charms apps"
 
 version.workspace = true

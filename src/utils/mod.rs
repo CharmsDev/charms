@@ -19,6 +19,7 @@ pub fn open_path(path: &Path) -> PathBuf {
     open_path_with(path, map.as_ref())
 }
 
+/// Like [`open_path`], using `map` instead of [`OPEN_MAP_ENV`].
 pub fn open_path_with(path: &Path, map: Option<&BTreeMap<String, String>>) -> PathBuf {
     if path == Path::new("-") || path == Path::new("/dev/stdin") {
         return path.to_path_buf();
@@ -34,6 +35,7 @@ pub fn open_path_with(path: &Path, map: Option<&BTreeMap<String, String>>) -> Pa
     }
 }
 
+/// Absolute path of `path`, following each existing symlink.
 pub fn resolve_user_path(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -80,6 +82,7 @@ fn has_parent_dir(path: &Path) -> bool {
         .any(|component| matches!(component, Component::ParentDir))
 }
 
+/// Absolute path of `path` without following symlinks.
 pub fn lexical_absolute(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()

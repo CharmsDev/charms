@@ -1,5 +1,6 @@
 [package]
 name = "charms-metadata-guest"
+readme = "README.md"
 description = "teeVM guest behind METADATA_VK: certifies reference-NFT metadata of Bitcoin-final spells for Charms.setMetadata"
 version = "16.0.0"
 edition = "2024"

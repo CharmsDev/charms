@@ -1,5 +1,6 @@
 [package]
 name = "charms-eth-verifier-guest"
+readme = "README.md"
 description = "teeVM guest behind ETH_VERIFIER_VK: certifies Falcon-proven v16 spells for CharmsApply"
 version = "16.0.0"
 edition = "2024"

@@ -1,5 +1,6 @@
 [package]
 name = "charms"
+readme = "README.md"
 description = "Programmable assets on Bitcoin and beyond"
 
 version.workspace = true

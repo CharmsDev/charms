@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// v16 Cardano mint, spend, datum, and `CARDANO_VK` co-signing.
 pub mod v16;
 
 pub use charms_data::UtxoId;

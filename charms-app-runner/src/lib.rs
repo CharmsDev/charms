@@ -1,3 +1,11 @@
+//! Runs Charms app contracts compiled to `wasm32-wasip1`.
+//!
+//! [`AppRunner`] loads a Wasm binary with wasmi, applies a small WASI shim, and calls
+//! `app_contract`. It checks immutable apps against `SHA256(binary)` and versioned apps
+//! against [`charms_data::VersionedApp`] and [`charms_data::AppSignature`].
+
+#![warn(missing_docs)]
+
 use anyhow::{Result, bail, ensure};
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
@@ -23,6 +31,7 @@ fn secp_verifier() -> &'static Secp256k1<VerifyOnly> {
     CTX.get_or_init(Secp256k1::verification_only)
 }
 
+/// Wasm runtime for Charms app contracts.
 #[derive(Clone)]
 pub struct AppRunner {
     count_cycles: bool,
@@ -382,6 +391,7 @@ fn store_guest_memory(instance: &wasmi::Instance, store: &Store<HostState>) {
 }
 
 impl AppRunner {
+    /// Create a runner. When `count_cycles` is true, wasmi meters fuel.
     pub fn new(count_cycles: bool) -> Self {
         let mut config = Config::default();
         if count_cycles {
@@ -394,6 +404,7 @@ impl AppRunner {
         }
     }
 
+    /// SHA-256 of `binary`, the verification key of an immutable app.
     pub fn vk(&self, binary: &[u8]) -> B32 {
         let hash = Sha256::digest(binary);
         B32(hash.into())
@@ -460,6 +471,7 @@ impl AppRunner {
         Ok(binary_hash)
     }
 
+    /// Verify `app_binary` for `app` and run its contract. Returns the cycle count.
     pub fn run(
         &self,
         app_binary: &[u8],
@@ -547,6 +559,7 @@ impl AppRunner {
         Ok(cycles)
     }
 
+    /// Run every app named by `app_public_inputs`. Simple transfers skip the Wasm call.
     pub fn run_all(
         &self,
         app_binaries: &BTreeMap<B32, Vec<u8>>,

@@ -41,6 +41,7 @@ fn app_runs(
         || version_changed_apps.contains(app)
 }
 
+/// `binaries` must contain exactly the Wasm hashes of apps whose contracts run.
 pub fn ensure_exact_app_binaries(
     norm_spell: &NormalizedSpell,
     app_private_inputs: &BTreeMap<App, Data>,
@@ -72,8 +73,8 @@ pub fn ensure_exact_app_binaries(
     Ok(())
 }
 
-/// `app_signatures` must contain exactly one entry per versioned app whose binary runs (see
-/// [`app_runs`]). A simple transfer at an unchanged version is excluded: the spell-level
+/// `app_signatures` must contain exactly one entry per versioned app whose binary runs.
+/// A simple transfer at an unchanged version is excluded: the spell-level
 /// continuity check pins its `(version, wasm_hash)` to whatever the previous spell already
 /// authenticated, so no fresh binary or signature is needed.
 pub fn ensure_versioned_apps_have_signatures(
@@ -103,6 +104,7 @@ pub fn ensure_versioned_apps_have_signatures(
     Ok(())
 }
 
+/// `spell.tx.ins` must be present and contain no duplicate UTXO.
 pub fn ensure_unique_spell_inputs(spell: &NormalizedSpell) -> anyhow::Result<()> {
     let spell_ins = spell
         .tx
@@ -120,6 +122,7 @@ pub fn ensure_unique_spell_inputs(spell: &NormalizedSpell) -> anyhow::Result<()>
     Ok(())
 }
 
+/// `prev_txs` must be exactly the transactions that create the spell inputs, refs, and beam sources.
 pub fn ensure_all_prev_txs_are_present(
     spell: &NormalizedSpell,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,

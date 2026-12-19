@@ -8,13 +8,21 @@ use serde::Deserialize;
 use sha3::{Digest, Keccak256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// CHIP-0020 token metadata read from a reference NFT.
 pub struct Metadata {
+    /// Token name.
     pub name: String,
+    /// Token ticker. The NFT field is `ticker`.
     pub symbol: String,
+    /// Decimal places.
     pub decimals: u8,
+    /// Token description.
     pub description: String,
+    /// Token URL.
     pub url: String,
+    /// Token image URL.
     pub image: String,
+    /// Hash of the image bytes.
     pub image_hash: [u8; 32],
 }
 
@@ -70,6 +78,7 @@ pub fn created_reference<'a>(spell: &'a NormalizedSpell, nft: &App) -> anyhow::R
     Ok(data)
 }
 
+/// Parse and check CHIP-0020 metadata from reference NFT data.
 pub fn metadata_from(data: &Data) -> anyhow::Result<Metadata> {
     let fields: Fields = data
         .value()

@@ -49,10 +49,15 @@ pub fn verify_ed25519_finality(vkey: &[u8; 32], message: &[u8; 32], signature: &
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// Ed25519 verification keys of the dedicated finality canisters.
 pub struct FinalityVkeys {
+    /// Bitcoin finality canister key. All zeros never verifies.
     pub bitcoin: [u8; 32],
+    /// Litecoin finality canister key. All zeros never verifies.
     pub litecoin: [u8; 32],
+    /// Cardano finality canister key. All zeros never verifies.
     pub cardano: [u8; 32],
+    /// Ethereum finality pin: key, chain id, and Charms proxy.
     pub ethereum: EthereumFinality,
 }
 

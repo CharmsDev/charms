@@ -1,3 +1,10 @@
+//! Pre-v16 ICP canister that signs Litecoin Scrolls transactions.
+//!
+//! Version 16 Litecoin Scrolls spends go through the `SCROLLS_LITECOIN_VK` teeVM guest.
+//! This canister stays deployed because it holds keys for pre-v16 outputs.
+
+#![warn(missing_docs)]
+
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::{
     CompressedPublicKey, EcdsaSighashType, ScriptBuf, SegwitV0Sighash, Transaction, TxIn, Txid,
@@ -70,13 +77,19 @@ const MAX_BROADCAST_RESPONSE_BYTES: u64 = 16 * 1024;
 /// litecoind `sendrawtransaction` code for a transaction already in a block.
 const LITECOIND_TX_ALREADY_IN_CHAIN_RPC_CODE: i64 = -27;
 
+/// Fee address for each Litecoin network name, such as `main` or `test`.
 pub type LitecoinAddresses = BTreeMap<String, String>;
 
+/// Fee policy compiled into this canister from `config.yaml`.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
+    /// Address that must receive the fee on each supported network.
     pub fee_address: LitecoinAddresses,
+    /// Litoshis charged for each input this canister can sign.
     pub fee_per_input: u64,
+    /// Basis points of the summed input value. `10_000` is 100 percent.
     pub fee_basis_points: u64,
+    /// Flat litoshi amount added to every signed transaction.
     pub fixed_cost: u64,
 }
 
@@ -225,11 +238,16 @@ fn cached_secret_prefix() -> [u8; SECRET_PREFIX_LEN] {
         .unwrap_or_else(|| ic_cdk::trap("System error: secret prefix not initialized"))
 }
 
+/// Returns the fee policy compiled into this canister.
 #[ic_cdk::query]
 pub fn config() -> Config {
     CONFIG.clone()
 }
 
+/// Current cycle balance of this canister.
+///
+/// Anyone can query this after blackholing. `canister_status` on the management
+/// canister is controller-only and is unreachable once the controller list is empty.
 #[ic_cdk::query]
 pub fn cycles_balance() -> u128 {
     ic_cdk::api::canister_cycle_balance()
@@ -245,6 +263,9 @@ fn insufficient_deposit(available: u128) -> Option<String> {
     }
 }
 
+/// Accepts cycles attached to this call, at least `MIN_DEPOSIT_CYCLES`, and
+/// returns the new balance. If fewer cycles are attached, nothing is accepted
+/// and the system refunds the caller.
 #[ic_cdk::update]
 pub fn deposit_cycles() -> Result<u128, String> {
     let available = ic_cdk::api::msg_cycles_available();
@@ -255,6 +276,12 @@ pub fn deposit_cycles() -> Result<u128, String> {
     Ok(ic_cdk::api::canister_cycle_balance())
 }
 
+/// Verifies that a Litecoin transaction carries a correct spell.
+///
+/// Returns the extracted `NormalizedSpell` as hex-encoded CBOR on success.
+/// For a spell version this canister does not support, the call is forwarded
+/// to `NEXT_SCROLLS_LITECOIN_CANISTER_ID`.
+///
 /// `mock` stays in the Candid signature for wire compatibility; `true` is rejected.
 #[ic_cdk::update]
 pub async fn verify_spell(tx: String, mock: bool) -> Result<String, String> {
@@ -272,6 +299,17 @@ fn reject_mock(mock: bool) -> Result<(), String> {
     }
 }
 
+/// Inter-canister entry point for a delegated [`verify_spell`] call.
+///
+/// `spell_version` is the version learned from a previous hop. If it exceeds
+/// this canister's `CURRENT_VERSION`, local verification is skipped and the
+/// request is forwarded to the next canister.
+///
+/// `seen` is the list of canister IDs already in the delegation chain. This
+/// canister refuses to forward when the next ID is its own ID or already
+/// appears in `seen`. After those checks it appends its own ID to `seen`.
+///
+/// `mock` stays in the Candid signature for wire compatibility; `true` is rejected.
 #[ic_cdk::update]
 pub async fn verify_spell_delegated(
     tx: String,
@@ -390,7 +428,9 @@ fn spell_to_hex(spell: NormalizedSpell) -> Result<String, String> {
 /// `main` and `test`.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct Addresses {
+    /// Output index to the hex-encoded P2WPKH `scriptPubKey`.
     pub script_pubkeys: BTreeMap<u32, String>,
+    /// Hex-encoded BIP-340 signature over CBOR `(tx_in_0, scriptPubKey map)`.
     pub signature: String,
 }
 
@@ -498,6 +538,7 @@ fn key_id() -> EcdsaKeyId {
     }
 }
 
+/// A transaction and the inputs this canister should sign.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignRequest {
     sign_inputs: Vec<u32>,
@@ -505,12 +546,19 @@ pub struct SignRequest {
     tx_to_sign: String,
 }
 
+/// Identifiers of a transaction after this canister signed and broadcast it.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignAndSubmitResult {
+    /// Transaction id in Litecoin display order.
     pub txid: String,
+    /// Witness transaction id in Litecoin display order.
     pub wtxid: String,
 }
 
+/// Signs the listed inputs, then broadcasts the transaction.
+///
+/// `network` is `main` or `test`. The transaction must carry a valid spell and
+/// pay at least the configured fee to that network's fee address.
 #[ic_cdk::update]
 pub async fn sign_and_submit(
     network: String,
@@ -1143,7 +1191,7 @@ mod tests {
                 script_pubkey: ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([2u8; 20])),
             }],
         };
-        let err = verify_spell_locally(&serialize_hex(&tx), true)
+        let err = verify_spell_locally(&serialize_hex(&tx))
             .unwrap_err()
             .to_string();
         assert!(
@@ -1202,7 +1250,14 @@ mod tests {
     }
 }
 
-ic_cdk::export_candid!();
+::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
+
+/// Pointer to a C string of this canister's Candid interface.
+#[unsafe(no_mangle)]
+pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
+    let c_string = std::ffi::CString::new(__export_service()).unwrap();
+    c_string.into_raw()
+}
 
 register_custom_getrandom!(custom_getrandom);
 fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {

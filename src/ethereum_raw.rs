@@ -1,9 +1,9 @@
 //! Raw Ethereum transactions and the inverse of [`charms_client::ethereum_tx::transact_call`].
 //!
-//! A Charms `transact` carries the spell as an ABI struct. [`spell_from_transact_calldata`]
-//! rebuilds the [`NormalizedSpell`] that struct was encoded from. Any other call carries no
+//! A Charms `transact` carries the spell as an ABI struct. [`crate::ethereum_raw::spell_from_transact_calldata`]
+//! rebuilds the [`charms_client::NormalizedSpell`] that struct was encoded from. Any other call carries no
 //! spell. That includes an ERC-20 `transfer` or `transferFrom` of a charm token.
-//! [`spell_from_raw_transaction`] returns `Ok(None)` for those transactions.
+//! [`crate::ethereum_raw::spell_from_raw_transaction`] returns `Ok(None)` for those transactions.
 //!
 //! Dynamic-array offsets in that struct are relative to the head after the length word.
 //! [`alloy_sol_types::sol`] decodes that ABI. `ins` is always `Some`, including when the
@@ -22,49 +22,85 @@ use charms_data::{App, B32, Data, NativeOutput, TOKEN, TxId, UtxoId, VersionedAp
 use std::collections::{BTreeMap, BTreeSet};
 
 sol! {
+    /// ABI form of one [`App`](charms_data::App).
     struct CharmsApp {
+        /// App tag as a `uint32`.
         uint32 tag;
+        /// 32-byte app identity.
         bytes32 identity;
+        /// 32-byte app verification key.
         bytes32 vk;
     }
+    /// ABI form of one versioned-app pin.
     struct CharmsPin {
+        /// Versioned app verification key.
         bytes32 vk;
+        /// App version.
         uint32 version;
+        /// SHA-256 of the Wasm binary.
         bytes32 wasm_hash;
     }
+    /// ABI form of one UTXO id.
     struct CharmsUtxo {
+        /// Transaction id.
         bytes32 tx_id;
+        /// Output index.
         uint32 index;
     }
+    /// ABI form of one charm on an input or output.
     struct CharmsCharm {
+        /// Index into the spell's app list.
         uint32 app_index;
+        /// Token amount. Zero when the charm is not a token amount.
         uint64 amount;
+        /// CBOR charm data.
         bytes data;
     }
+    /// ABI form of one spell input.
     struct CharmsInput {
+        /// Spent UTXO.
         CharmsUtxo utxo;
+        /// Charms on that UTXO.
         CharmsCharm[] charms;
+        /// Versioned-app pins carried with the input.
         CharmsPin[] pins;
     }
+    /// ABI form of one spell output.
     struct CharmsOutput {
+        /// Output owner address.
         address owner;
+        /// Charms assigned to the output.
         CharmsCharm[] charms;
     }
+    /// ABI form of one beamed output.
     struct CharmsBeam {
+        /// Output index.
         uint32 index;
+        /// Destination hash.
         bytes32 dest;
     }
+    /// ABI form of a [`NormalizedSpell`].
     struct CharmsSpell {
+        /// Protocol version.
         uint32 version;
+        /// Apps referenced by the spell.
         CharmsApp[] apps;
+        /// Public inputs, one per app, as CBOR.
         bytes[] public_inputs;
+        /// Versioned-app pins.
         CharmsPin[] pins;
+        /// Spell inputs.
         CharmsInput[] inputs;
+        /// Reference UTXOs.
         CharmsUtxo[] refs;
+        /// Spell outputs.
         CharmsOutput[] outputs;
+        /// Beamed outputs.
         CharmsBeam[] beamed_outs;
+        /// Scrolls output indexes.
         uint32[] scrolls;
     }
+    /// Charms `transact` call.
     function transact(
         CharmsSpell spell,
         bytes32 salt,
@@ -82,15 +118,20 @@ pub struct DecodedEthereumCall {
     pub chain_id: Option<u64>,
     /// `None` when the transaction creates a contract.
     pub to: Option<[u8; 20]>,
+    /// Calldata, or empty for a plain transfer.
     pub input: Vec<u8>,
 }
 
 /// Fee fields of an unsigned type-2 transaction. Amounts are wei.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Eip1559Fee {
+    /// Account nonce.
     pub nonce: u64,
+    /// Max priority fee per gas, in wei.
     pub max_priority_fee_per_gas: u128,
+    /// Max fee per gas, in wei.
     pub max_fee_per_gas: u128,
+    /// Gas limit.
     pub gas_limit: u64,
 }
 

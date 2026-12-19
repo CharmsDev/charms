@@ -1,5 +1,6 @@
 [package]
 name = "charms-cardano-guest"
+readme = "README.md"
 description = "teeVM guest behind CARDANO_VK: checks a v16 Cardano transaction before teeVM cosigns it as CARDANO_VKEY"
 version = "16.0.0"
 edition = "2024"

@@ -1,5 +1,7 @@
 //! Block inclusion and header-chain work checks shared by the proof-of-work finality canisters.
 
+#![warn(missing_docs)]
+
 use anyhow::{anyhow, ensure};
 use bitcoin::{MerkleBlock, Transaction, Txid, Work, block::Header};
 use charms_client::scrolls::extract_coinbase_height;

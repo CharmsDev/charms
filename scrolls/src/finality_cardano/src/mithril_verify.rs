@@ -16,9 +16,12 @@ use mithril_common::{
 };
 use serde::Deserialize;
 
+/// Mithril network name this canister accepts on a certificate.
 pub const MITHRIL_NETWORK: &str = "mainnet";
+/// Ed25519 genesis verification key that must sign the first Mithril certificate.
 pub const MITHRIL_GENESIS_VK: [u8; 32] =
     hex!("bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0");
+/// Blocks a certified transaction must sit below the certificate's latest block.
 pub const MIN_CARDANO_FINALITY_DEPTH: u64 = 180;
 
 /// Decodes a Mithril `genesis.vkey` file: the hex of a JSON array of the key bytes.
@@ -28,12 +31,14 @@ pub fn decode_genesis_vkey_file(hex_json: &str) -> anyhow::Result<[u8; 32]> {
     serde_json::from_slice(&json).context("the genesis key file is not a JSON array of 32 bytes")
 }
 
+/// Parses Mithril certificate JSON into a Mithril `Certificate`.
 pub fn parse_certificate(json: &str) -> anyhow::Result<Certificate> {
     let message: CertificateMessage =
         serde_json::from_str(json).context("invalid certificate JSON")?;
     Certificate::try_from(message)
 }
 
+/// Parses Mithril Cardano transactions proof JSON.
 pub fn parse_transactions_proof(json: &str) -> anyhow::Result<CardanoTransactionsProofsMessage> {
     serde_json::from_str(json).context("invalid Cardano transactions proof JSON")
 }
@@ -55,6 +60,7 @@ pub struct VerifiedChain {
 }
 
 impl VerifiedChain {
+    /// An empty chain that trusts `genesis_vk` on `network`.
     pub fn new(genesis_vk: [u8; 32], network: &str) -> Self {
         Self {
             genesis_vk,
@@ -63,6 +69,7 @@ impl VerifiedChain {
         }
     }
 
+    /// Whether this chain already holds a verified certificate with `certificate_hash`.
     pub fn contains(&self, certificate_hash: &str) -> bool {
         self.certificates.contains_key(certificate_hash)
     }

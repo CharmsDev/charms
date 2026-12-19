@@ -1,4 +1,6 @@
+/// teeVM spell proving and deployment pins.
 pub mod prove;
+/// Prove a request on teeVM and build the hosting chain's transaction.
 pub mod prove_spell_tx;
 mod validate;
 
@@ -29,12 +31,14 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Deserialize)]
 struct AppPrivateInputs(#[serde_as(as = "BTreeMap<DisplayFromStr, _>")] BTreeMap<App, Data>);
 
+/// Reads a YAML or JSON map of app private inputs from `path`.
 pub fn read_private_inputs(path: &std::path::Path) -> anyhow::Result<BTreeMap<App, Data>> {
     let data = std::fs::read(crate::utils::open_path(path))?;
     let inputs: AppPrivateInputs = serde_yaml::from_slice(&data)?;
     Ok(inputs.0)
 }
 
+/// Parses each previous transaction from hex, JSON, or YAML. Empty strings are skipped.
 pub fn from_strings(prev_txs: &[String]) -> anyhow::Result<Vec<Tx>> {
     prev_txs
         .iter()

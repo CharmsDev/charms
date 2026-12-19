@@ -49,8 +49,11 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// An ICP identity read from a PEM file: secp256k1 (`dfx` default), Ed25519 or P-256.
 pub enum PemIdentity {
+    /// Ed25519 identity.
     Ed25519(ed25519_dalek::SigningKey),
+    /// secp256k1 identity. This is the `dfx` default.
     Secp256k1(k256::ecdsa::SigningKey),
+    /// P-256 identity.
     P256(p256::ecdsa::SigningKey),
 }
 
@@ -177,7 +180,9 @@ pub fn signed_envelope(
 /// A request's certified status that is not a rejection.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CallStatus {
+    /// The certified reply bytes.
     Replied(Vec<u8>),
+    /// The request is received or still processing.
     Pending,
 }
 
@@ -327,6 +332,7 @@ fn now_ns() -> u64 {
 
 /// One blocking HTTP POST of a CBOR body: the response status and body.
 pub trait HttpPost: MaybeSend + MaybeSync {
+    /// POSTs `body` as `application/cbor` to `url`.
     fn post_cbor(
         &self,
         url: &str,
@@ -345,6 +351,7 @@ pub struct WasiTeeVmClient<H> {
 }
 
 impl<H: HttpPost> WasiTeeVmClient<H> {
+    /// A client that posts through `http` to `url` as `identity`.
     pub fn new(
         http: H,
         url: &str,
@@ -572,6 +579,7 @@ mod wasi_http {
     /// `wasi:http/client@0.3.0`.
     pub struct WasiHttp;
 
+    /// POSTs `body` as CBOR through [`WasiHttp`].
     pub async fn post_cbor(url: &str, body: Vec<u8>) -> anyhow::Result<(u16, Vec<u8>)> {
         WasiHttp.post_cbor(url, body).await
     }

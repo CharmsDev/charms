@@ -33,11 +33,14 @@ pub const NO_SIGNING_NONCE: [u8; 32] = [0; 32];
 /// What teeVM returned from `run`: the module's committed output and its signatures over it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SealedRun {
+    /// Bytes the module printed.
     pub committed: Vec<u8>,
+    /// Signatures over [`Self::committed`], keyed by scheme.
     pub signatures: BTreeMap<SignatureScheme, Vec<u8>>,
 }
 
 impl SealedRun {
+    /// The signature for `scheme`, or an error if it is missing or the wrong length.
     pub fn signature(&self, scheme: SignatureScheme) -> anyhow::Result<&[u8]> {
         let signature = (self.signatures.get(&scheme))
             .ok_or_else(|| anyhow!("teeVM returned no {} signature", scheme.id()))?;
@@ -59,6 +62,7 @@ pub const IC_URL: &str = "https://icp-api.io";
 pub trait MaybeSend: Send {}
 #[cfg(not(target_family = "wasm"))]
 impl<T: Send + ?Sized> MaybeSend for T {}
+/// Wasm stand-in for `Send`. Wasm teeVM futures hold JavaScript or WASI handles.
 #[cfg(target_family = "wasm")]
 pub trait MaybeSend {}
 #[cfg(target_family = "wasm")]
@@ -69,14 +73,16 @@ impl<T: ?Sized> MaybeSend for T {}
 pub trait MaybeSync: Sync {}
 #[cfg(not(target_family = "wasm"))]
 impl<T: Sync + ?Sized> MaybeSync for T {}
+/// Wasm stand-in for `Sync`.
 #[cfg(target_family = "wasm")]
 pub trait MaybeSync {}
 #[cfg(target_family = "wasm")]
 impl<T: ?Sized> MaybeSync for T {}
 
-/// The teeVM calls a Charms client makes. [`charms_teevm::client::TeeVmClient`] implements it
-/// over `ic-agent`, and `teevm_wasi::WasiTeeVmClient` over `wasi:http`.
+/// The teeVM calls a Charms client makes. The host client implements it over `ic-agent`.
+/// `teevm_wasi::WasiTeeVmClient` implements it over `wasi:http`.
 pub trait TeeVmTransport: MaybeSend + MaybeSync {
+    /// teeVM `public_keys` for `vk` and `signing_nonce`.
     fn public_keys(
         &self,
         vk: &[u8; 32],
@@ -116,6 +122,7 @@ pub fn deployment_pins() -> anyhow::Result<V16DeploymentPins> {
     deployment_pins_from(|name| std::env::var(name).ok())
 }
 
+/// Compiled pins, with every pin `env` sets replaced.
 pub fn deployment_pins_from(
     env: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<V16DeploymentPins> {
@@ -193,19 +200,24 @@ fn eth_public_values(spell_vk: &[u8; 32], spell_cbor: &[u8]) -> anyhow::Result<V
 
 /// Proves v16 spells directly on teeVM.
 pub struct TeeVmSpellProver<T> {
+    /// teeVM client used for `public_keys` and `run`.
     pub transport: T,
+    /// Deployment pins this prover trusts.
     pub pins: V16DeploymentPins,
 }
 
 impl<T: TeeVmTransport> TeeVmSpellProver<T> {
+    /// A prover that calls `transport` under `pins`.
     pub fn new(transport: T, pins: V16DeploymentPins) -> Self {
         Self { transport, pins }
     }
 
+    /// The pinned [`SPELL_VK`](crate::SPELL_VK), or an error if it is unset.
     pub fn spell_vk(&self) -> anyhow::Result<[u8; 32]> {
         pinned(self.pins.spell_vk, "SPELL_VK")
     }
 
+    /// Verification pins derived from [`Self::pins`].
     pub fn verification_pins(&self) -> VerificationPins {
         VerificationPins::from_deployment_pins(&self.pins)
     }
@@ -318,6 +330,7 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
     }
 }
 
+/// True when `signature` is a BIP-340 signature of `digest` under the x-only `pubkey`.
 pub fn verify_bip340(pubkey: &[u8; 32], digest: &[u8; 32], signature: &[u8; 64]) -> bool {
     let (Ok(pubkey), Ok(signature)) = (
         XOnlyPublicKey::from_slice(pubkey),

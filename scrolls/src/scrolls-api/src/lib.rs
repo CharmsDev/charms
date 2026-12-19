@@ -1,3 +1,7 @@
+//! Cloudflare Workers HTTP API that wraps the pre-v16 Bitcoin canister.
+
+#![warn(missing_docs)]
+
 use anyhow::anyhow;
 use axum::{
     extract::{Path, State},
@@ -47,8 +51,10 @@ fn cors_layer() -> CorsLayer {
         .max_age(Duration::from_secs(3600))
 }
 
+/// Shared state for the HTTP handlers.
 #[derive(Clone)]
 pub struct AppState {
+    /// IC agent that talks to `https://ic0.app`.
     pub agent: Arc<Agent>,
 }
 
@@ -145,21 +151,29 @@ The returned signed transaction is a JSON string value (in double quotes).
 
 "#;
 
+/// Markdown greeting and API notes served at `GET /`.
 pub async fn root() -> &'static str {
     SCROLLS_BITCOIN_GREETING
 }
 
+/// Fee address for each Bitcoin network name, such as `main` or `testnet4`.
 pub type BitcoinAddresses = BTreeMap<String, String>;
 
+/// Fee policy returned by the Bitcoin canister `config` query.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
+    /// Address that must receive the fee on each supported network.
     pub fee_address: BitcoinAddresses,
 
+    /// Satoshis charged for each input the canister can sign.
     pub fee_per_input: u64,
+    /// Basis points of the summed input value. `10_000` is 100 percent.
     pub fee_basis_points: u64,
+    /// Flat satoshi amount added to every signed transaction.
     pub fixed_cost: u64,
 }
 
+/// `GET /config`. Queries the Bitcoin canister and returns its fee policy as JSON.
 #[worker::send]
 pub async fn config(
     State(app_state): State<AppState>,
@@ -185,6 +199,7 @@ pub async fn config(
     Ok(Json(config))
 }
 
+/// `GET /{network}/address/{nonce}`. Returns the canister-derived address as a JSON string.
 #[worker::send]
 pub async fn address(
     State(app_state): State<AppState>,
@@ -261,25 +276,36 @@ async fn wait_for_response(
     }
 }
 
+/// One input the Bitcoin canister should sign.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignInput {
+    /// Position of the input in the transaction.
     pub index: usize,
+    /// Derivation nonce for that input.
     pub nonce: u64,
 }
 
+/// JSON body of `POST /{network}/sign`.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignRequest {
+    /// Inputs the canister should sign.
     pub sign_inputs: Vec<SignInput>,
+    /// Hex-encoded transactions that create the outputs `tx_to_sign` spends.
     pub prev_txs: Vec<String>,
+    /// Hex-encoded transaction to sign.
     pub tx_to_sign: String,
 }
 
+/// Identifiers of a transaction after the Bitcoin canister signed and broadcast it.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignAndSubmitResult {
+    /// Transaction id in Bitcoin display order.
     pub txid: String,
+    /// Witness transaction id in Bitcoin display order.
     pub wtxid: String,
 }
 
+/// `POST /{network}/sign`. Forwards the request to the Bitcoin canister `sign_and_submit`.
 #[worker::send]
 pub async fn sign(
     State(app_state): State<AppState>,

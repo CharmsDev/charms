@@ -1,3 +1,10 @@
+//! Pre-v16 ICP canister that signs Bitcoin Scrolls transactions with threshold ECDSA.
+//!
+//! Version 16 Bitcoin Scrolls spends go through the `SCROLLS_BITCOIN_VK` teeVM guest.
+//! This canister stays deployed because it holds keys for pre-v16 outputs.
+
+#![warn(missing_docs)]
+
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::{
     Address, CompressedPublicKey, EcdsaSighashType, Network, ScriptBuf, SegwitV0Sighash,
@@ -90,14 +97,20 @@ const MAX_BROADCAST_RESPONSE_BYTES: u64 = 16 * 1024;
 /// bitcoind `sendrawtransaction` RPC code for an already-confirmed transaction.
 const MEMPOOL_TX_ALREADY_EXISTS_RPC_CODE: i64 = -27;
 
+/// Fee address for each Bitcoin network name, such as `main` or `testnet4`.
 pub type BitcoinAddresses = BTreeMap<String, String>;
 
+/// Fee policy compiled into this canister from `config.yaml`.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
+    /// Address that must receive the fee on each supported network.
     pub fee_address: BitcoinAddresses,
 
+    /// Satoshis charged for each input this canister can sign.
     pub fee_per_input: u64,
+    /// Basis points of the summed input value. `10_000` is 100 percent.
     pub fee_basis_points: u64,
+    /// Flat satoshi amount added to every signed transaction.
     pub fixed_cost: u64,
 }
 
@@ -257,6 +270,7 @@ fn cached_secret_prefix() -> [u8; SECRET_PREFIX_LEN] {
         .unwrap_or_else(|| ic_cdk::trap("System error: secret prefix not initialized"))
 }
 
+/// Returns the fee policy compiled into this canister.
 #[ic_cdk::query]
 pub fn config() -> Config {
     CONFIG.clone()
@@ -461,7 +475,9 @@ fn spell_to_hex(spell: NormalizedSpell) -> Result<String, String> {
 /// P2WPKH scripts have identical bytes on `main` and `testnet4`.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct Addresses {
+    /// Output index to the hex-encoded P2WPKH `scriptPubKey`.
     pub script_pubkeys: BTreeMap<u32, String>,
+    /// Hex-encoded BIP-340 signature over CBOR `(tx_in_0, scriptPubKey map)`.
     pub signature: String,
 }
 
@@ -573,6 +589,7 @@ fn key_id() -> EcdsaKeyId {
     }
 }
 
+/// A transaction and the inputs this canister should sign.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignRequest {
     sign_inputs: Vec<u32>,
@@ -586,7 +603,7 @@ pub struct SignRequest {
     v14_sign_inputs: Option<Vec<V14SignInput>>,
 }
 
-/// One entry of [`SignRequest::v14_sign_inputs`]. Identifies an input that
+/// One entry of the `v14_sign_inputs` field on [`SignRequest`]. Identifies an input that
 /// needs to be signed by the v14 `scrolls_bitcoin` canister: `index` is the
 /// input's position in the transaction, `nonce` is the v14 derivation nonce.
 ///
@@ -594,7 +611,9 @@ pub struct SignRequest {
 /// same `nat64` types).
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct V14SignInput {
+    /// Position of the input in the transaction.
     pub index: u64,
+    /// v14 derivation nonce for that input.
     pub nonce: u64,
 }
 
@@ -608,12 +627,20 @@ struct V14SignRequest {
     tx_to_sign: String,
 }
 
+/// Identifiers of a transaction after this canister signed and broadcast it.
 #[derive(CandidType, Clone, Debug, Deserialize, Serialize)]
 pub struct SignAndSubmitResult {
+    /// Transaction id in Bitcoin display order.
     pub txid: String,
+    /// Witness transaction id in Bitcoin display order.
     pub wtxid: String,
 }
 
+/// Signs the listed inputs, then broadcasts the transaction.
+///
+/// `network` is a Bitcoin Core network name that appears in [`Config::fee_address`].
+/// The transaction must carry a valid spell and pay at least the configured fee
+/// to that network's fee address.
 #[ic_cdk::update]
 pub async fn sign_and_submit(
     network: String,
@@ -1268,7 +1295,14 @@ mod tests {
 }
 
 // Enable Candid export
-ic_cdk::export_candid!();
+::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
+
+/// Pointer to a C string of this canister's Candid interface.
+#[unsafe(no_mangle)]
+pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
+    let c_string = std::ffi::CString::new(__export_service()).unwrap();
+    c_string.into_raw()
+}
 
 register_custom_getrandom!(custom_getrandom);
 fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
