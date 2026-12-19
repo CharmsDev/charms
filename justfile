@@ -113,7 +113,7 @@ test-pocket:
 # wasm32-wasip3 CLI component.
 [group: 'build']
 build-component:
-    cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+    cargo build --locked --profile=test --target wasm32-wasip3 --no-default-features --features component --example charms
 
 # Seven teeVM guest modules. Fails when a module is over 10 MiB.
 [group: 'build']
