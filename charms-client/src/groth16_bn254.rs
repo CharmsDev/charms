@@ -1,4 +1,6 @@
 //! Verifier for the SP1 gnark Groth16 (BN254) proofs of released spell versions V0..=V15.
+//!
+//! Version 16 proofs are Falcon-1024 signatures and are not verified here.
 
 use crate::{CURRENT_VERSION, V11, V13, tx::groth16_vk};
 use anyhow::{anyhow, bail, ensure};

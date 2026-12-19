@@ -1,3 +1,5 @@
+//! `charms tx show-spell` and `charms tx build`.
+
 use crate::{
     cli,
     cli::{ShowSpellParams, TxBuildParams},
@@ -14,6 +16,7 @@ use charms_client::{
 /// proof.
 const PRE_V16_GROTH16_DISABLED: &str = "pre-v16-groth16";
 
+/// Extracts the spell from `params.tx` and prints it.
 pub fn tx_show_spell(params: ShowSpellParams) -> Result<()> {
     let ShowSpellParams { chain, tx, json } = params;
     match chain {
@@ -74,6 +77,7 @@ fn show_ethereum_spell(tx: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Encodes an Ethereum Charms record as `transact` calldata JSON.
 pub fn tx_build(params: TxBuildParams) -> Result<()> {
     ensure!(
         params.chain == Chain::Ethereum,

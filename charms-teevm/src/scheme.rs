@@ -1,3 +1,5 @@
+//! teeVM v0 signature schemes, scheme ids, and key and signature lengths.
+
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ pub enum SignatureScheme {
     Ecdsa_Secp256k1,
     /// BIP-340.
     Schnorr_Secp256k1,
+    /// Ed25519. Public keys are 32 bytes and signatures are 64 bytes.
     Ed25519,
     /// fn-dsa 0.4.0, degree 1024: a pre-1.0 FN-DSA draft, not FIPS 206.
     Fn_Dsa_1024_V0_4_0,
@@ -32,6 +35,7 @@ impl PartialOrd for SignatureScheme {
 }
 
 impl SignatureScheme {
+    /// Every scheme, in declaration order.
     pub const ALL: [SignatureScheme; 4] = [
         SignatureScheme::Ecdsa_Secp256k1,
         SignatureScheme::Schnorr_Secp256k1,
@@ -49,6 +53,7 @@ impl SignatureScheme {
         }
     }
 
+    /// Byte length of a public key for this scheme.
     pub const fn public_key_len(self) -> usize {
         match self {
             SignatureScheme::Ecdsa_Secp256k1 => 33,
@@ -57,6 +62,7 @@ impl SignatureScheme {
         }
     }
 
+    /// Byte length of a signature for this scheme.
     pub const fn signature_len(self) -> usize {
         match self {
             SignatureScheme::Ecdsa_Secp256k1

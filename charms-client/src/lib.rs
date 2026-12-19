@@ -1,3 +1,16 @@
+//! Spell verification and chain transaction types for Charms.
+//!
+//! The current protocol is version 16. A v16 spell proof is a 1280-byte Falcon-1024
+//! (`Fn_Dsa_1024_V0_4_0`) signature from the teeVM spell-checker module.
+//! [`is_correct_with_pins`] checks a [`SpellProverInput`]. [`tx::committed_normalized_spell`]
+//! extracts and verifies the spell a [`tx::Tx`] carries.
+//!
+//! Released v0 to v15 proofs are SP1 gnark Groth16 proofs. Verification of those proofs
+//! needs the `pre-v16-groth16` feature. The `spv` feature checks proof-of-work header
+//! chains used by the finality canisters and by legacy metadata.
+
+#![warn(missing_docs)]
+
 use crate::{
     ethereum_tx::EthereumTx,
     scrolls::{is_coinbase_hosted_spell, scrolls_p2tr_script_pubkey, scrolls_signing_nonce},
@@ -17,66 +30,73 @@ use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Bitcoin transaction encoding, spell `OP_RETURN` parsing, and Bitcoin finality certificates.
 pub mod bitcoin_tx;
+/// Cardano transaction encoding, CNT mapping, and Cardano finality certificates.
 pub mod cardano_tx;
+/// Ethereum Charms records, native transfers, placeholders, and `transact` calldata.
 pub mod ethereum_tx;
 pub mod finality;
 #[cfg(feature = "pre-v16-groth16")]
 pub mod groth16_bn254;
+/// Litecoin transaction wrappers and Litecoin finality certificates.
 pub mod litecoin_tx;
+/// Prove-request types used to build a spell proof and the hosting chain transaction.
 pub mod request;
 pub mod scrolls;
+/// Sorted-map deserialization for [`NormalizedSpell::app_public_inputs`].
 pub mod sorted_app_map;
+/// Chain-agnostic transaction types, verification pins, and spell-proof checks.
 pub mod tx;
 
 pub use tx::{VerificationPins, verify_spell_proof};
 
-/// Verification key for version `0` of the protocol implemented by `charms-spell-checker` binary.
+/// Frozen verification key for released version `0`, implemented by the `charms-spell-checker` binary.
 pub const V0_SPELL_VK: [u8; 32] =
     hex!("00e9398ac819e6dd281f81db3ada3fe5159c3cc40222b5ddb0e7584ed2327c5d");
-/// Verification key for version `1` of the protocol implemented by `charms-spell-checker` binary.
+/// Frozen verification key for released version `1`, implemented by the `charms-spell-checker` binary.
 pub const V1_SPELL_VK: [u8; 32] =
     hex!("009f38f590ebca4c08c1e97b4064f39e4cd336eea4069669c5f5170a38a1ff97");
-/// Verification key for version `2` of the protocol implemented by `charms-spell-checker` binary.
+/// Frozen verification key for released version `2`, implemented by the `charms-spell-checker` binary.
 pub const V2_SPELL_VK: [u8; 32] =
     hex!("00bd312b6026dbe4a2c16da1e8118d4fea31587a4b572b63155252d2daf69280");
-/// Verification key for version `3` of the protocol implemented by `charms-spell-checker` binary.
+/// Frozen verification key for released version `3`, implemented by the `charms-spell-checker` binary.
 pub const V3_SPELL_VK: [u8; 32] =
     hex!("0034872b5af38c95fe82fada696b09a448f7ab0928273b7ac8c58ba29db774b9");
-/// Verification key for version `4` of the protocol implemented by `charms-spell-checker` binary.
+/// Frozen verification key for released version `4`, implemented by the `charms-spell-checker` binary.
 pub const V4_SPELL_VK: [u8; 32] =
     hex!("00c707a155bf8dc18dc41db2994c214e93e906a3e97b4581db4345b3edd837c5");
-/// Verification key for version `5` of the protocol implemented by `charms-spell-checker` binary.
+/// Frozen verification key for released version `5`, implemented by the `charms-spell-checker` binary.
 pub const V5_SPELL_VK: [u8; 32] =
     hex!("00e98665c417bd2e6e81c449af63b26ed5ad5c400ef55811b592450bf62c67cd");
-/// Verification key for version `6` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `6`, implemented by the `charms-proof-wrapper` binary.
 pub const V6_SPELL_VK: [u8; 32] =
     hex!("005a1df17094445572e4dd474b3e5dd9093936cba62ca3a62bb2ce63d9db8cba");
-/// Verification key for version `7` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `7`, implemented by the `charms-proof-wrapper` binary.
 pub const V7_SPELL_VK: [u8; 32] =
     hex!("0041d9843ec25ba04797a0ce29af364389f7eda9f7126ef39390c357432ad9aa");
-/// Verification key for version `8` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `8`, implemented by the `charms-proof-wrapper` binary.
 pub const V8_SPELL_VK: [u8; 32] =
     hex!("00e440d40e331c16bc4c78d2dbc6bb35876e6ea944e943de359a075e07385abc");
-/// Verification key for version `9` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `9`, implemented by the `charms-proof-wrapper` binary.
 pub const V9_SPELL_VK: [u8; 32] =
     hex!("00713f077ec2bd68157512835dc678053565a889935ecd5789ce2fa097c93ee9");
-/// Verification key for version `10` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `10`, implemented by the `charms-proof-wrapper` binary.
 pub const V10_SPELL_VK: [u8; 32] =
     hex!("00ccf030317cae019a4cd3c8557b2c5b522050e7e562e3adf287cd5ad596511f");
-/// Verification key for version `11` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `11`, implemented by the `charms-proof-wrapper` binary.
 pub const V11_SPELL_VK: [u8; 32] =
     hex!("00d41d49f54303acee4e7d064a31e0c9bd2e1bbdb60f39170a1461c71015c308");
-/// Verification key for version `12` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `12`, implemented by the `charms-proof-wrapper` binary.
 pub const V12_SPELL_VK: [u8; 32] =
     hex!("00cd44537c67da0dc50b88e794deed43c4507a862070ed83c99941789811a6a0");
-/// Verification key for version `13` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `13`, implemented by the `charms-proof-wrapper` binary.
 pub const V13_SPELL_VK: [u8; 32] =
     hex!("004ef5bd2f6ed0c33b022dcc263bde479421d81a82ca0cb1a99d9ff361f89895");
-/// Verification key for version `14` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `14`, implemented by the `charms-proof-wrapper` binary.
 pub const V14_SPELL_VK: [u8; 32] =
     hex!("001a2396afb7e376736d9cf82d33c0dec55cb66866bf7f141fdaa92ab70a0506");
-/// Verification key for version `15` of the protocol implemented by `charms-proof-wrapper` binary.
+/// Frozen verification key for released version `15`, implemented by the `charms-proof-wrapper` binary.
 pub const V15_SPELL_VK: [u8; 32] =
     hex!("00425796f4c4fa050043eee14d801b4f935244e44aad6a28de0cd5cb3de0ae52");
 
@@ -126,11 +146,15 @@ pub const CURRENT_VERSION: u32 = V16;
 #[cfg_attr(test, derive(test_strategy::Arbitrary))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BeamSource(
-    #[serde_as(as = "IfIsHumanReadable<DisplayFromStr>")] pub UtxoId,
-    #[serde(skip_serializing_if = "Option::is_none", default)] pub Option<u64>,
+    /// UTXO that beamed the charms.
+    #[serde_as(as = "IfIsHumanReadable<DisplayFromStr>")]
+    pub UtxoId,
+    /// Optional nonce appended as little-endian bytes before hashing the destination UTXO id.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub Option<u64>,
 );
 
-/// Maps the index of the charm's app (in [`NormalizedSpell`].`app_public_inputs`) to the charm's
+/// Maps the index of the charm's app in [`NormalizedSpell::app_public_inputs`] to the charm's
 /// data.
 pub type NormalizedCharms = BTreeMap<u32, Data>;
 
@@ -219,11 +243,13 @@ impl Default for NormalizedSpell {
     }
 }
 
+/// SHA-256 of [`UtxoId::to_bytes`].
 pub fn utxo_id_hash(utxo_id: &UtxoId) -> B32 {
     let hash = Sha256::digest(utxo_id.to_bytes());
     B32(hash.into())
 }
 
+/// SHA-256 of [`UtxoId::to_bytes`], then the little-endian nonce bytes when `nonce` is `Some`.
 pub fn utxo_id_hash_with_nonce(utxo_id: &UtxoId, nonce: Option<u64>) -> B32 {
     let mut hash = Sha256::default();
     hash.update(utxo_id.to_bytes());
@@ -428,6 +454,7 @@ pub fn to_tx(
     }
 }
 
+/// Charms on `utxo_id` in `prev_spell`, or `None` when that output is missing or empty.
 pub fn charms_in_utxo(prev_spell: &NormalizedSpell, utxo_id: &UtxoId) -> Option<Charms> {
     (prev_spell.tx.outs)
         .get(utxo_id.1 as usize)
@@ -444,12 +471,18 @@ pub fn charms(spell: &NormalizedSpell, n_charms: &NormalizedCharms) -> Charms {
         .collect()
 }
 
+/// Input to [`is_correct_with_pins`] and [`is_correct_with_trusted_pins`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpellProverInput {
+    /// Verification key of the spell-checker that will certify this spell.
     pub self_spell_vk: [u8; 32],
+    /// Previous transactions that create the spell's inputs, references, and beam sources.
     pub prev_txs: Vec<Tx>,
+    /// Spell to check.
     pub spell: NormalizedSpell,
+    /// Beam source of each beamed input, keyed by the input index in [`NormalizedTransaction::ins`].
     pub tx_ins_beamed_source_utxos: BTreeMap<usize, BeamSource>,
+    /// App binaries, signatures, and private inputs. `None` allows only simple transfers.
     pub app_input: Option<AppInput>,
     /// teeVM `public_keys(self_spell_vk, [0; 32], {Fn_Dsa_1024_V0_4_0})` response carrying
     /// `V16_FALCON_PUBKEY`. Without it no v16 previous proof verifies.
@@ -464,6 +497,8 @@ pub struct SpellProverInput {
     pub scroll_chain: Option<Chain>,
 }
 
+/// Previous transactions bound to `spell`: direct creators, plus Ethereum native-source
+/// records filled from `prev_txs` when a native record omitted `input_sources`.
 pub fn bind_prev_txs(
     spell: &NormalizedSpell,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
@@ -659,7 +694,7 @@ fn is_correct_inner(
 /// Gate on which a version change must hand off to the new app's contract: when any spent
 /// charm's app version differs from the spending spell's, `app_input` MUST supply the new
 /// Wasm binary so `run_all` can execute it and authorize the transition. Without binaries
-/// (the `None` branch of `is_correct`), no version change is permitted at all.
+/// (the `None` branch of [`is_correct_with_pins`]), no version change is permitted at all.
 fn authorize_version_changes(
     spell: &NormalizedSpell,
     version_changed_apps: &BTreeSet<App>,
@@ -763,7 +798,7 @@ pub fn collect_version_changed_apps_with_plain_cardano(
 /// [`check_prev_versioned_apps_consistency`] would happily compare them and could
 /// reject otherwise-valid spends whose other prev spell legitimately pinned the same
 /// `(vk, version)` to a different `wasm_hash`. The check therefore lives inside
-/// [`is_correct`] (the function whose output is committed to the zkVM proof), not just
+/// [`is_correct_with_pins`] (the check the v16 spell-checker runs), not just
 /// in host-side request validation.
 pub fn ensure_no_orphan_versioned_apps(spell: &NormalizedSpell) -> anyhow::Result<()> {
     let app_vks: BTreeSet<&B32> = spell.app_public_inputs.keys().map(|app| &app.vk).collect();
@@ -882,9 +917,9 @@ pub fn check_prev_versioned_apps_consistency(
 ///    version MUST also be `0`.
 ///
 /// Note: when the version *changes* (rule 2's "higher" or drop-to-`0` case), the spending
-/// spell is required by [`is_correct`] to supply the new Wasm binary and actually run it,
+/// spell is required by [`is_correct_with_pins`] to supply the new Wasm binary and actually run it,
 /// so the new contract authorizes the transition. That requirement is enforced in
-/// [`is_correct`], not here, which is why this function no longer needs to inspect whether
+/// [`is_correct_with_pins`], not here, which is why this function no longer needs to inspect whether
 /// the spell is a "simple transfer" for the app.
 ///
 /// The check is per-input-UTXO, per-app-vk. For beamed inputs, the "previous" spell is the
@@ -896,7 +931,7 @@ pub fn check_prev_versioned_apps_consistency(
 ///   ref-source spells is still enforced by [`check_prev_versioned_apps_consistency`], which sees
 ///   every prev spell.
 /// - This function tolerates the case where a spent charm's `vk` is not referenced by the spending
-///   spell (no successor `(version, wasm_hash)` to constrain). In the full `is_correct` flow that
+///   spell (no successor `(version, wasm_hash)` to constrain). In the full [`is_correct_with_pins`] flow that
 ///   situation is independently rejected earlier by [`check_input_apps_are_referenced`], because
 ///   allowing it would let an app's contract be bypassed entirely. Keeping the local tolerance here
 ///   makes this function a pure per-input rule that can be reasoned about in isolation.
@@ -1127,6 +1162,8 @@ fn spell_input_and_ref_txids(spell: &NormalizedSpell) -> BTreeSet<TxId> {
         .collect()
 }
 
+/// Each Ethereum previous transaction is final, or it created an input or reference of an
+/// Ethereum-hosted spell on the same chain and Charms contract.
 pub fn ensure_ethereum_prev_txs_admissible(
     spell: &NormalizedSpell,
     prev_txs: &[Tx],
@@ -1272,10 +1309,10 @@ fn host_scrolls(
 
 /// Every output that carries a charm whose app has tag [`SCROLL`] MUST have its index
 /// listed in `spell.tx.scrolls`, and every index in `spell.tx.scrolls` MUST point at a
-/// real spell output (`< spell.tx.outs.len()`). The chain-conditional signature check
-/// lives in [`check_scroll_outputs`]; these structural rules apply regardless of chain
-/// (on Cardano the SCROLL app behaves as a regular non-token app, but the index still
-/// has to be declared so the spell shape stays uniform across chains).
+/// real spell output (`< spell.tx.outs.len()`). Binding each listed output to an attested
+/// Scrolls key lives in the private Scrolls host check. These structural rules apply
+/// regardless of chain. On Cardano the SCROLL app behaves as a regular non-token app, but
+/// the index still has to be declared so the spell shape stays uniform across chains.
 fn check_scroll_outputs_are_listed(spell: &NormalizedSpell) -> anyhow::Result<()> {
     let outs_len = spell.tx.outs.len() as u32;
     if let Some(scrolls) = spell.tx.scrolls.as_ref() {
@@ -1309,6 +1346,7 @@ fn check_scroll_outputs_are_listed(spell: &NormalizedSpell) -> anyhow::Result<()
     Ok(())
 }
 
+/// Reject a token charm whose output amount is zero.
 pub fn ensure_no_zero_amounts(norm_spell: &NormalizedSpell) -> anyhow::Result<()> {
     let apps = apps(norm_spell);
     for out in &norm_spell.tx.outs {
@@ -1328,6 +1366,7 @@ pub fn ensure_no_zero_amounts(norm_spell: &NormalizedSpell) -> anyhow::Result<()
     Ok(())
 }
 
+/// Destination UTXO hash of beamed output `i`, if [`NormalizedTransaction::beamed_outs`] lists it.
 pub fn beamed_out_to_hash(spell: &NormalizedSpell, i: u32) -> Option<&B32> {
     (spell.tx.beamed_outs)
         .as_ref()

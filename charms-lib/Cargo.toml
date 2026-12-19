@@ -1,5 +1,6 @@
 [package]
 name = "charms-lib"
+readme = "README.md"
 description = "Charms Wasm Library"
 
 version.workspace = true

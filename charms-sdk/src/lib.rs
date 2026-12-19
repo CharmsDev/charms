@@ -1,5 +1,15 @@
+//! SDK for Charms apps. Re-exports [`charms_data`] as [`data`] and provides [`main!`]
+//! and [`app_version!`].
+
+#![warn(missing_docs)]
+
+/// Charms data types used by app contracts.
 pub use charms_data as data;
 
+/// WASI entry point for a Charms app.
+///
+/// Reads `(app, tx, x, w)` from stdin, calls `$path`, and asserts that the contract
+/// returns true.
 #[macro_export]
 macro_rules! main {
     ($path:path) => {

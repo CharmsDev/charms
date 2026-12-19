@@ -1,5 +1,6 @@
 [package]
 name = "charms-scrolls-litecoin-guest"
+readme = "README.md"
 description = "teeVM guest behind SCROLLS_LITECOIN_VK: signs Litecoin Scrolls inputs spent by proven v16 spells"
 version = "16.0.0"
 edition = "2024"

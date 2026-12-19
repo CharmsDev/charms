@@ -1,3 +1,5 @@
+//! Compiles v16 deployment pins into `charms-lib`.
+
 use charms_teevm::pins::{PINS_FILE_ENV, V16DeploymentPins};
 use std::{env, fs, path::Path};
 

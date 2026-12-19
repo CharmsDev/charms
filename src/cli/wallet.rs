@@ -1,3 +1,5 @@
+//! `charms wallet list`.
+
 use crate::cli::WalletListParams;
 #[cfg(not(target_os = "wasi"))]
 use crate::tx;
@@ -17,10 +19,13 @@ use std::process::Command;
 #[cfg(not(target_os = "wasi"))]
 use std::{collections::BTreeMap, str::FromStr};
 
+/// Runs `wallet list`.
 pub trait List {
+    /// Lists wallet outputs that carry charms.
     fn list(&self, params: WalletListParams) -> Result<()>;
 }
 
+/// Wallet commands that call `bitcoin-cli` on the host.
 pub struct WalletCli {}
 
 #[cfg(not(target_os = "wasi"))]
@@ -150,4 +155,5 @@ fn get_tx(txid: &str) -> Result<Transaction> {
     Ok(tx)
 }
 
+/// Unused lower bound kept for callers that filter dust outputs.
 pub const MIN_SATS: u64 = 1000;

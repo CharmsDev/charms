@@ -1,15 +1,25 @@
 //! Deterministic golden vectors for the CHIP-0020 Solidity `SpellCodec`.
 
+#![warn(missing_docs)]
+
+/// JSON shapes written by this generator. Field names are camelCase except `App`, `Charm`,
+/// `Input`, and `Output`, which keep the Solidity codec names.
 mod json {
     use serde::Serialize;
 
+    /// Root object of the golden vector file.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Vectors {
+        /// Hex SHA-256 of `charms/ethereum/vault/v1`.
         pub vault_vk: String,
+        /// Spell fixtures, including the named cases and the random stream.
         pub spells: Vec<SpellVector>,
+        /// Vault identity and app-key rows.
         pub vaults: Vec<VaultVector>,
+        /// CREATE2 token address rows.
         pub tokens: Vec<TokenVector>,
+        /// v15 Groth16 verifying-key hash and SP1 recursion VK root.
         pub sp1: Sp1,
     }
 
@@ -18,113 +28,177 @@ mod json {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Sp1 {
+        /// Hex SHA-256 of the v15 Groth16 verifying key.
         pub groth16_vk_hash: String,
+        /// Hex SP1 recursion VK root.
         pub vk_root: String,
     }
 
+    /// One v15 proof extracted from a Bitcoin transaction, written by `--proof`.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct ProofVector {
+        /// Spell version. `--proof` requires v15.
         pub version: u32,
+        /// Hex v15 spell verification key.
         pub program_v_key: String,
+        /// Hex public values committed by the proof.
         pub public_values: String,
+        /// Hex proof bytes from the spell `OP_RETURN`.
         pub proof: String,
     }
 
+    /// One named spell fixture and the hashes the Solidity tests recompute.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct SpellVector {
+        /// Fixture name.
         pub name: String,
+        /// Ethereum chain id mixed into `eth_tx_id`.
         pub chain_id: u64,
+        /// Hex Charms contract address mixed into `eth_tx_id`.
         pub charms: String,
+        /// Hex 32-byte anchor mixed into `eth_tx_id`.
         pub anchor: String,
+        /// Hex program verification key mixed into the public values.
         pub program_v_key: String,
+        /// Spell fields in the Solidity codec layout.
         pub spell: Spell,
+        /// Hex CBOR of the normalized spell.
         pub spell_cbor: String,
+        /// Hex public values: CBOR array of `program_v_key` and the spell.
         pub public_values: String,
+        /// Hex keccak of `charms/ethereum/tx/v1`, chain id, Charms address, anchor, and spell CBOR.
         pub eth_tx_id: String,
     }
 
+    /// Spell fields encoded by `SpellCodec`.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Spell {
+        /// Protocol version.
         pub version: u32,
+        /// Apps named by the spell, in index order.
         pub apps: Vec<App>,
+        /// Hex public input bytes, one entry per app.
         pub public_inputs: Vec<String>,
+        /// Versioned-app pins.
         pub versioned_apps: Vec<Pin>,
+        /// Spent inputs. Fixture inputs carry empty `charms` and `pins`.
         pub ins: Vec<Input>,
+        /// Reference UTXOs.
         pub refs: Vec<UtxoRef>,
+        /// Created outputs.
         pub outs: Vec<Output>,
+        /// Outputs beamed to another chain.
         pub beamed_outs: Vec<BeamedOut>,
+        /// Output indexes that are Scrolls outputs.
         pub scrolls: Vec<u32>,
     }
 
+    /// One Charms app.
     #[derive(Serialize)]
     pub struct App {
+        /// App tag as a Unicode code point. Token is `'t'`.
         pub tag: u32,
+        /// Hex 32-byte identity.
         pub identity: String,
+        /// Hex 32-byte verification key.
         pub vk: String,
     }
 
+    /// One versioned-app pin.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Pin {
+        /// Hex verification key of the versioned app.
         pub vk: String,
+        /// App version.
         pub version: u32,
+        /// Hex hash of the WASM binary for that version.
         pub wasm_hash: String,
     }
 
+    /// One charm on an output.
     #[derive(Serialize)]
     pub struct Charm {
+        /// Index into `Spell::apps`.
         pub app: u32,
+        /// Token amount. Zero for non-token charms.
         pub amount: u64,
+        /// Hex CBOR of the charm data.
         pub data: String,
     }
 
+    /// A transaction output reference.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct UtxoRef {
+        /// Hex transaction id.
         pub tx_id: String,
+        /// Output index.
         pub index: u32,
     }
 
+    /// One spell input.
     #[derive(Serialize)]
     pub struct Input {
+        /// Spent outpoint.
         pub utxo: UtxoRef,
+        /// Charms on the spent output. Empty in these fixtures.
         pub charms: Vec<Charm>,
+        /// Versioned-app pins on the spent output. Empty in these fixtures.
         pub pins: Vec<Pin>,
     }
 
+    /// One spell output.
     #[derive(Serialize)]
     pub struct Output {
+        /// Hex 20-byte owner.
         pub owner: String,
+        /// Charms created on this output.
         pub charms: Vec<Charm>,
     }
 
+    /// One beamed output.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct BeamedOut {
+        /// Output index.
         pub index: u32,
+        /// Hex destination hash.
         pub dest_hash: String,
     }
 
+    /// Vault identity and app key for one `(chain_id, charms, token)` triple.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct VaultVector {
+        /// Ethereum chain id.
         pub chain_id: u64,
+        /// Hex Charms contract address.
         pub charms: String,
+        /// Hex token address. The zero address is the native vault.
         pub token: String,
+        /// Hex SHA-256 of the vault domain, chain id, Charms address, and token.
         pub identity: String,
+        /// Hex keccak app key of tag `'t'`, `identity`, and the vault verification key.
         pub app_key: String,
     }
 
+    /// CREATE2 address of a token clone.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct TokenVector {
+        /// Hex Charms contract address, used as the CREATE2 deployer.
         pub charms: String,
+        /// Hex clone implementation address.
         pub implementation: String,
+        /// Token app whose identity and verification key enter the clone init code.
         pub app: App,
+        /// Hex keccak app key of `app`. Also the CREATE2 salt.
         pub app_key: String,
+        /// Hex CREATE2 address of the clone.
         pub token_address: String,
     }
 }

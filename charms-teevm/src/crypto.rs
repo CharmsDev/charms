@@ -13,8 +13,11 @@ use zeroize::Zeroizing;
 
 use crate::{SignatureScheme, TeeVmError};
 
+/// Byte length of a Falcon-1024 (`fn-dsa-1024-v0-4-0`) public key.
 pub const FALCON_1024_PUBKEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
+/// Byte length of a Falcon-1024 signature.
 pub const FALCON_1024_SIG_LEN: usize = signature_size(FN_DSA_LOGN_1024);
+/// Byte length of a Falcon-1024 secret key.
 pub const FALCON_1024_SIGNKEY_LEN: usize = sign_key_size(FN_DSA_LOGN_1024);
 const _: () = assert!(
     FALCON_1024_PUBKEY_LEN == SignatureScheme::Fn_Dsa_1024_V0_4_0.public_key_len()
@@ -25,6 +28,7 @@ const _: () = assert!(
 pub const FROZEN_VERSION: u32 = u32::MAX;
 /// fn-dsa domain of `public_keys` attestations. Run stdout and deploys use `DOMAIN_NONE`.
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
+/// Domain prefix hashed with the attestation public key into the canister's certified data.
 pub const CERTIFIED_ATTESTATION_KEY_DOMAIN: &[u8] = b"teevm/v0/certified-attestation-key";
 const PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
 
@@ -166,14 +170,22 @@ pub fn deploy_signed_message(
 /// The developer-signed half of an updatable deploy (Candid `Signed`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedDeploy {
+    /// At least 1 on a first deploy. On update, not lower than the stored version.
+    /// [`FROZEN_VERSION`] freezes the module.
     pub version: u32,
+    /// Verifying scheme for [`Self::public_key`]. Developer deploys use
+    /// [`SignatureScheme::Fn_Dsa_1024_V0_4_0`].
     pub signature_scheme: SignatureScheme,
+    /// Developer verifying key. Immutable for this VK.
     pub public_key: Vec<u8>,
+    /// `None` on a first deploy. On a replacement, [`wasm_hash`] of the stored Wasm.
     pub previous_hash: Option<[u8; 32]>,
+    /// Developer signature of [`deploy_signed_message`].
     pub signature: Vec<u8>,
 }
 
 impl SignedDeploy {
+    /// [`updatable_vk`] of [`Self::signature_scheme`] and [`Self::public_key`].
     pub fn vk(&self) -> [u8; 32] {
         updatable_vk(self.signature_scheme, &self.public_key)
     }

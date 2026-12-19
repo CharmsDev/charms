@@ -1,3 +1,6 @@
+//! Production teeVM identity, `public_keys` attestations, and, with the `candid` feature, the
+//! canister wire types from the pinned `teevm.did`.
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -5,7 +8,9 @@ use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};
 
 use crate::{SignatureScheme, crypto::verify_public_keys_attestation};
 
+/// Text form of the production teeVM canister principal.
 pub const PRODUCTION_TEEVM_CANISTER_ID: &str = "tacke-5iaaa-aaaay-aae4q-cai";
+/// Text form of the subnet that hosts [`PRODUCTION_TEEVM_CANISTER_ID`].
 pub const PRODUCTION_TEEVM_SUBNET: &str =
     "re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae";
 /// Canonical principal bytes of [`PRODUCTION_TEEVM_CANISTER_ID`].
@@ -16,13 +21,16 @@ pub const PRODUCTION_TEEVM_CANISTER_ID_BYTES: &[u8] =
 #[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicKeyAttestation {
+    /// Public keys keyed by scheme. JSON encodes each key as hex. CBOR encodes it as bytes.
     #[serde_as(as = "BTreeMap<_, IfIsHumanReadable<Hex, Bytes>>")]
     pub keys: BTreeMap<SignatureScheme, Vec<u8>>,
+    /// Falcon-1024 signature over the [`crate::crypto::public_keys_attestation_message`].
     #[serde_as(as = "IfIsHumanReadable<Hex, Bytes>")]
     pub attestation: Vec<u8>,
 }
 
 impl PublicKeyAttestation {
+    /// The attested public key for `scheme`, if [`Self::keys`] contains it.
     pub fn key(&self, scheme: SignatureScheme) -> Option<&[u8]> {
         self.keys.get(&scheme).map(Vec::as_slice)
     }
@@ -60,123 +68,196 @@ mod wire {
     use super::PublicKeyAttestation;
     use crate::{SignatureScheme, crypto::SignedDeploy};
 
+    /// Developer signature block of an updatable [`DeployRequest`].
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct Signed {
+        /// At least 1 on a first deploy. On update, not lower than the stored version.
+        /// [`crate::crypto::FROZEN_VERSION`] freezes the module.
         pub version: u32,
+        /// Verifying scheme for [`Self::public_key`]. Immutable for this VK.
         pub signature_scheme: SignatureScheme,
+        /// Verifying key for [`Self::signature_scheme`]. Immutable for this VK.
         pub public_key: ByteBuf,
+        /// `None` on the first deploy. `Some` is [`crate::crypto::wasm_hash`] of the Wasm stored
+        /// at `vk` on a replacement.
         pub previous_hash: Option<ByteBuf>,
+        /// Developer signature of [`crate::crypto::deploy_signed_message`].
         pub signature: ByteBuf,
     }
 
+    /// Argument of the `deploy` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct DeployRequest {
+        /// WASI preview 1 command module, raw or gzipped.
         pub wasm_module: ByteBuf,
+        /// 32-byte module VK.
         pub vk: ByteBuf,
+        /// `None` deploys an immutable module. `Some` deploys or updates an updatable module.
         pub signed: Option<Signed>,
     }
 
+    /// Success value of the `deploy` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct DeployResponse {
+        /// 32-byte module VK.
         pub vk: ByteBuf,
     }
 
+    /// Candid result of the `deploy` method.
     pub type DeployResult = Result<DeployResponse, CanisterError>;
 
+    /// Argument of the `module_metadata` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct ModuleMetadataRequest {
+        /// 32-byte module VK.
         pub vk: ByteBuf,
     }
 
+    /// Whether the module at a VK is immutable or developer-signed.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub enum ModuleMetadata {
+        /// The module was deployed with `signed: None`. Its VK is [`crate::crypto::immutable_vk`].
         Immutable,
+        /// The module was deployed with a developer signature.
         Updatable {
+            /// Stored deploy version.
             version: u32,
+            /// Scheme of `public_key`.
             signature_scheme: SignatureScheme,
+            /// Developer verifying key.
             public_key: ByteBuf,
+            /// [`crate::crypto::wasm_hash`] of the Wasm this signature replaced. `None` on a
+            /// first deploy.
             previous_hash: Option<ByteBuf>,
+            /// Developer signature of [`crate::crypto::deploy_signed_message`].
             signature: ByteBuf,
         },
     }
 
+    /// Candid result of the `module_metadata` method.
     pub type ModuleMetadataResult = Result<ModuleMetadata, CanisterError>;
 
+    /// Argument of the `public_keys` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct PublicKeyRequest {
+        /// 32-byte module VK.
         pub vk: ByteBuf,
+        /// 32-byte public label mixed into each scheme's signing-key derivation.
         pub signing_nonce: ByteBuf,
+        /// Non-empty set of signature schemes to derive public keys for.
         pub schemes: BTreeSet<SignatureScheme>,
     }
 
+    /// Success value of the `public_keys` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct PublicKeyResponse {
+        /// Requested scheme public keys.
         pub keys: BTreeMap<SignatureScheme, ByteBuf>,
+        /// Falcon-1024 attestation over the canonical `(vk, signing_nonce, canister_id, keys)`
+        /// encoding.
         pub attestation: ByteBuf,
     }
 
+    /// Candid result of the `public_keys` method.
     pub type PublicKeyResult = Result<PublicKeyResponse, CanisterError>;
 
+    /// Success value of the `attestation_key` query.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct AttestationKeyResponse {
+        /// Canister-wide Falcon-1024 attestation verifying key.
         pub public_key: ByteBuf,
         /// CBOR IC certificate over `/canister/<id>/certified_data`.
         pub certificate: ByteBuf,
     }
 
+    /// Candid result of the `attestation_key` query.
     pub type AttestationKeyResult = Result<AttestationKeyResponse, CanisterError>;
 
+    /// Argument of the `prepare` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct PrepareRequest {
+        /// 32-byte module VK.
         pub vk: ByteBuf,
+        /// 32-byte nonce that selects the HPKE input key.
         pub nonce: ByteBuf,
     }
 
+    /// Success value of the `prepare` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct PrepareResponse {
+        /// HPKE public key that private inputs seal to.
         pub encryption_key: ByteBuf,
     }
 
+    /// Error value of the `prepare` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct PrepareError {
+        /// Canister error for this `prepare` call.
         pub error: CanisterError,
+        /// Still set when the only problem is that the module is not deployed yet.
         pub encryption_key: Option<ByteBuf>,
     }
 
+    /// Candid result of the `prepare` method.
     pub type PrepareResult = Result<PrepareResponse, PrepareError>;
 
+    /// Argument of the `run` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct RunRequest {
+        /// 32-byte module VK.
         pub vk: ByteBuf,
+        /// 32-byte `prepare` nonce selecting the HPKE input key.
         pub nonce: ByteBuf,
+        /// Private input sealed to the `prepare` key for `(vk, nonce)`.
         pub encrypted_input: ByteBuf,
+        /// Non-empty set of signature schemes to sign stdout with.
         pub schemes: BTreeSet<SignatureScheme>,
+        /// 32-byte public label mixed into each scheme's signing-key derivation.
         pub signing_nonce: ByteBuf,
+        /// Optional expected stdout. When present, stdout must match these exact bytes to be
+        /// signed.
         pub committed: Option<ByteBuf>,
     }
 
+    /// Success value of the `run` method.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct RunResponse {
+        /// The guest's raw stdout, which is the signed message.
         pub committed: ByteBuf,
+        /// Signature of [`Self::committed`] for each requested scheme.
         pub signatures: BTreeMap<SignatureScheme, ByteBuf>,
     }
 
+    /// Candid result of the `run` method.
     pub type RunResult = Result<RunResponse, CanisterError>;
 
     /// The canister's `Error` variant.
     #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub enum CanisterError {
+        /// An argument was rejected. The string names the reason.
         InvalidArgument(String),
+        /// The Wasm module was rejected. The string names the reason.
         InvalidModule(String),
+        /// No module is stored at the requested VK.
         ModuleNotFound,
+        /// A key this call needs is still being fetched, or the operator has not provisioned the
+        /// hedge secret yet.
         NotReady,
+        /// Key derivation failed. The string names the reason.
         KeyDerivationFailed(String),
+        /// The private input did not decrypt for this caller, VK, and nonce.
         DecryptionFailed,
+        /// The guest trapped or otherwise failed. The string names the reason.
         GuestFailed(String),
+        /// Guest stdout exceeded the canister limit.
         OutputTooLarge,
+        /// Guest stdout does not meet a requested scheme's requirement.
         InvalidOutput(String),
+        /// The caller is not allowed to invoke this method. The string names the reason.
         Unauthorized(String),
+        /// The ledger has no account for the caller.
         NoCreditAccount,
+        /// Ledger charge failed, or the reservation exceeded the available balance.
         BillingFailed(String),
     }
 

@@ -1,5 +1,6 @@
 [package]
 name = "charms-teevm"
+readme = "README.md"
 description = "teeVM v0 protocol, cryptography, and authenticated ICP client for Charms v16"
 version = "16.0.0"
 edition = "2024"

@@ -2,6 +2,8 @@
 //! transactions and outputs the public values `(self_spell_vk, spell)` that teeVM signs with
 //! Falcon-1024.
 
+#![warn(missing_docs)]
+
 use anyhow::{Context, ensure};
 use charms_client::{
     CURRENT_VERSION, SpellProverInput, is_correct_with_pins,
@@ -15,6 +17,7 @@ include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 /// teeVM's stdout cap.
 const MAX_STDOUT: usize = 1 << 20;
 
+/// Verification pins this guest uses. The Falcon key comes from a `public_keys` attestation.
 pub type Pins = VerificationPins;
 
 /// `v16_falcon_pubkey` is always `None` here: only a `public_keys` attestation for

@@ -1,3 +1,5 @@
+//! Compiles the spell-checker deployment pins. `SPELL_VK` and `V16_FALCON_PUBKEY` stay out.
+
 use charms_teevm::pins::{PINS_FILE_ENV, V16DeploymentPins};
 use serde_json::Value;
 use std::{env, fs, path::Path};

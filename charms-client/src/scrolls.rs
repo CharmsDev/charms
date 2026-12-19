@@ -61,6 +61,7 @@ pub fn coinbase_utxo_id(height: u32) -> UtxoId {
     UtxoId(TxId(txid), u32::MAX)
 }
 
+/// True when the spell has a single input whose `vout` is `u32::MAX`, the coinbase sentinel.
 pub fn is_coinbase_hosted_spell(spell: &NormalizedSpell) -> bool {
     matches!(spell.tx.ins.as_deref(), Some([only]) if only.1 == u32::MAX)
 }
@@ -74,6 +75,8 @@ pub fn scrolls_signing_nonce(first_input: &UtxoId, vout: u32) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// [`scrolls_signing_nonce`] of the creating transaction's first input and `vout`. A coinbase
+/// creator uses [`coinbase_utxo_id`].
 pub fn scrolls_signing_nonce_from_creating_tx(
     creating_tx: &Transaction,
     vout: u32,
@@ -106,6 +109,7 @@ pub fn scrolls_tapscript(pubkey: &XOnlyPublicKey) -> ScriptBuf {
         .into_script()
 }
 
+/// Taproot spend info for a NUMS internal key and the single [`scrolls_tapscript`] leaf of `pubkey`.
 pub fn scrolls_taproot_spend_info(pubkey: &XOnlyPublicKey) -> TaprootSpendInfo {
     let internal_key = XOnlyPublicKey::from_slice(&NUMS_H).expect("NUMS_H is a valid x-only key");
     TaprootBuilder::new()
@@ -115,16 +119,19 @@ pub fn scrolls_taproot_spend_info(pubkey: &XOnlyPublicKey) -> TaprootSpendInfo {
         .unwrap_or_else(|_| unreachable!("a single-leaf tree is complete"))
 }
 
+/// P2TR `scriptPubKey` of [`scrolls_taproot_spend_info`].
 pub fn scrolls_p2tr_script_pubkey(pubkey: &XOnlyPublicKey) -> ScriptBuf {
     ScriptBuf::new_p2tr_tweaked(scrolls_taproot_spend_info(pubkey).output_key())
 }
 
+/// Control block for spending the [`scrolls_tapscript`] leaf of `pubkey`.
 pub fn scrolls_control_block(pubkey: &XOnlyPublicKey) -> ControlBlock {
     scrolls_taproot_spend_info(pubkey)
         .control_block(&(scrolls_tapscript(pubkey), LeafVersion::TapScript))
         .expect("the leaf is in the tree")
 }
 
+/// BIP-341 default sighash of `spending_tx` input `input_index` for the Scrolls tapscript of `pubkey`.
 pub fn scrolls_tapscript_sighash(
     spending_tx: &Transaction,
     input_index: usize,
@@ -141,6 +148,7 @@ pub fn scrolls_tapscript_sighash(
     Ok(sighash.to_byte_array())
 }
 
+/// Witness stack `[sig, tapscript, control_block]` that spends a Scrolls output of `pubkey`.
 pub fn scrolls_witness(sig: &[u8; 64], pubkey: &XOnlyPublicKey) -> Witness {
     let mut witness = Witness::new();
     witness.push(sig);
@@ -153,14 +161,18 @@ pub fn scrolls_witness(sig: &[u8; 64], pubkey: &XOnlyPublicKey) -> Witness {
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrollsSpendInput {
+    /// Consensus encoding of the spending transaction.
     #[serde_as(as = "Bytes")]
     pub spending_tx: Vec<u8>,
+    /// Index of the Scrolls input being spent.
     pub input_index: u32,
+    /// Consensus encoding of the transaction that created the Scrolls output.
     #[serde_as(as = "Bytes")]
     pub creating_tx: Vec<u8>,
     /// `(value, script_pubkey)` of every input of `spending_tx`, in order.
     #[serde_as(as = "Vec<(_, Bytes)>")]
     pub prevouts: Vec<(u64, Vec<u8>)>,
+    /// X-only Scrolls public key of the output being spent.
     #[serde_as(as = "Bytes")]
     pub scrolls_pubkey: [u8; 32],
 }

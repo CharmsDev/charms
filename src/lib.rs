@@ -1,11 +1,27 @@
+//! Charms client library. It builds spells, proves them on teeVM, and assembles
+//! the hosting chain's transactions.
+//!
+//! Version 16 certifies a spell with a Falcon-1024 signature from the teeVM
+//! spell-checker module. [`prove`] is the library entry that turns a
+//! [`spell::ProveRequest`] into chain transactions.
+
+#![warn(missing_docs)]
+
 #[cfg(feature = "cli")]
+/// Command-line types and dispatch for the `charms` program.
 pub mod cli;
+/// Raw Ethereum transactions and the inverse of a Charms `transact` call.
 pub mod ethereum_raw;
+/// v16 Scrolls Taproot scripts.
 pub mod script;
+/// Spell proving, validation, and request types.
 pub mod spell;
 #[cfg(any(feature = "component", test))]
+/// teeVM over `wasi:http`, including PEM identities and IC certificates.
 pub mod teevm_wasi;
+/// Chain transaction builders and spell extraction.
 pub mod tx;
+/// Path mapping used by the CLI and the WASI component.
 pub mod utils;
 
 use crate::spell::{ProveRequest, ProveSpellTxImpl, TeeVmTransport};

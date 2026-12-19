@@ -1,3 +1,11 @@
+//! ICP canister that signs legacy CHIP-0020 token metadata.
+//!
+//! `sign_metadata` verifies a final Bitcoin transaction, reads the token's reference
+//! NFT, and signs the metadata digest with threshold ECDSA. Version 16 metadata uses
+//! `METADATA_VK` instead of this canister.
+
+#![warn(missing_docs)]
+
 mod ecdsa;
 mod metadata;
 
@@ -238,7 +246,14 @@ fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
     Err(getrandom::Error::UNSUPPORTED)
 }
 
-ic_cdk::export_candid!();
+::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
+
+/// Pointer to a C string of this canister's Candid interface.
+#[unsafe(no_mangle)]
+pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
+    let c_string = std::ffi::CString::new(__export_service()).unwrap();
+    c_string.into_raw()
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,8 @@
 //! teeVM guest behind `ETH_VERIFIER_VK`. Certifies a Falcon-proven v16 spell for `CharmsApply`
 //! by signing the Ethereum verifier digest of its public values.
 
+#![warn(missing_docs)]
+
 use anyhow::{Context, ensure};
 use charms_client::ethereum_tx::eth_verifier_digest;
 use charms_data::util;
@@ -16,21 +18,30 @@ include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 /// `CharmsApply.MAX_PUBLIC_VALUES`.
 const MAX_PUBLIC_VALUES: usize = 96 * 1024;
 
+/// Guest stdin: the Ethereum spell, its Falcon proof, and the Charms proxy it applies to.
 #[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthVerifierInput {
+    /// Ethereum chain id bound into the verifier digest.
     pub chain_id: u64,
+    /// Charms proxy address bound into the verifier digest.
     pub charms_proxy: [u8; 20],
+    /// Spell-checker verification key. Must equal the pinned [`Pins::spell_vk`].
     pub spell_vk: [u8; 32],
+    /// CBOR encoding of the normalized spell.
     #[serde_as(as = "Bytes")]
     pub spell_cbor: Vec<u8>,
+    /// 1280-byte Falcon-1024 signature over the spell public values.
     #[serde_as(as = "Bytes")]
     pub falcon_proof: Vec<u8>,
 }
 
+/// Deployment pins compiled into this guest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pins {
+    /// Verification key of the v16 spell checker. `[0; 32]` until pinned.
     pub spell_vk: [u8; 32],
+    /// Falcon-1024 key that v16 spell proofs verify under. `None` until pinned.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
 }
 
@@ -44,6 +55,7 @@ impl Pins {
     }
 }
 
+/// Pins from the build environment. Unset pins fail closed.
 pub fn compiled_pins() -> Pins {
     Pins::from_deployment(
         &V16DeploymentPins::from_json(DEPLOYMENT_PINS_JSON).expect("build.rs validated the pins"),

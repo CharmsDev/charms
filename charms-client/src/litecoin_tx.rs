@@ -1,3 +1,5 @@
+//! Litecoin transaction wrappers and Litecoin finality certificates.
+
 use bitcoin::MerkleBlock;
 use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
@@ -8,18 +10,24 @@ use crate::bitcoin_tx::{HeaderHex, LitecoinTx, MerkleBlockHex};
 use crate::finality::{litecoin_finality_message, verify_ed25519_finality};
 use crate::tx::{EnchantedTx, VerificationPins};
 
+/// Compact `nBits` of Litecoin block 3,206,445. Six blocks of that work are the Litecoin
+/// proof-of-work finality threshold.
 pub const LITECOIN_NBITS_3206445: u32 = 0x192b8d45;
 
+/// A Litecoin transaction, optionally carrying a finality proof or certificate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LitecoinCarried {
+    /// Bare Litecoin transaction with no finality attachment.
     Simple(LitecoinTx),
     /// Scrypt proof-of-work finality for the finality canister and legacy metadata. Not
     /// accepted by [`EnchantedTx::proven_final_with_pins`].
     WithBlockProof(LitecoinFinality),
+    /// Ed25519 certificate from the Litecoin finality canister.
     WithFinalityCert(LitecoinFinalityCert),
 }
 
+/// Merkle inclusion and following headers for a Litecoin proof-of-work finality check.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,8 +44,11 @@ pub struct LitecoinFinality {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LitecoinFinalityCert {
+    /// The Litecoin transaction.
     pub tx: LitecoinTx,
+    /// Height of the block that includes `tx`.
     pub block_height: u64,
+    /// Ed25519 signature of [`litecoin_finality_message`] for `tx` at `block_height`.
     #[serde_as(as = "Hex")]
     pub signature: [u8; 64],
 }
@@ -49,6 +60,7 @@ impl From<LitecoinTx> for LitecoinCarried {
 }
 
 impl LitecoinCarried {
+    /// The Litecoin transaction, ignoring any finality attachment.
     pub fn inner(&self) -> &bitcoin::Transaction {
         self.litecoin_tx().inner()
     }

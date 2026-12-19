@@ -24,45 +24,64 @@ pub struct V16DeploymentPins {
     /// Canonical principal bytes. `None` means [`PRODUCTION_TEEVM_CANISTER_ID_BYTES`].
     #[serde_as(as = "Option<Hex>")]
     pub teevm_canister_id: Option<Vec<u8>>,
+    /// Falcon-1024 canister attestation key. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub attestation_key: Option<Vec<u8>>,
+    /// Verification key of the immutable v16 spell checker. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub spell_vk: Option<[u8; 32]>,
+    /// Falcon-1024 key that v16 spell proofs verify under. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub v16_falcon_pubkey: Option<Vec<u8>>,
+    /// Verification key of the Bitcoin Scrolls guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub scrolls_bitcoin_vk: Option<[u8; 32]>,
+    /// Verification key of the Litecoin Scrolls guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub scrolls_litecoin_vk: Option<[u8; 32]>,
+    /// Verification key of the Cardano guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub cardano_vk: Option<[u8; 32]>,
+    /// Ed25519 key that [`Self::cardano_vk`] derives. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub cardano_vkey: Option<[u8; 32]>,
+    /// 28-byte hash of [`Self::cardano_vkey`]. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub cardano_vkey_hash: Option<[u8; 28]>,
+    /// Unparameterized `V16_CARDANO_SCRIPT`. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub v16_cardano_script: Option<Vec<u8>>,
+    /// Hash of the always-fail `pre_v16_burn` script. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub pre_v16_burn_script_hash: Option<[u8; 28]>,
+    /// Verification key of the Ethereum verifier guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub eth_verifier_vk: Option<[u8; 32]>,
+    /// BIP-340 key that [`Self::eth_verifier_vk`] derives. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub eth_verifier_pubkey: Option<[u8; 32]>,
+    /// Verification key of the metadata guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub metadata_vk: Option<[u8; 32]>,
+    /// BIP-340 key that [`Self::metadata_vk`] derives. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub metadata_signer_v16_pubkey: Option<[u8; 32]>,
+    /// Ed25519 key of the Bitcoin finality canister. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub bitcoin_finality_vkey: Option<[u8; 32]>,
+    /// Ed25519 key of the Litecoin finality canister. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub litecoin_finality_vkey: Option<[u8; 32]>,
+    /// Ed25519 key of the Cardano finality canister. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub cardano_finality_vkey: Option<[u8; 32]>,
+    /// Ed25519 key of the Ethereum finality canister. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub ethereum_finality_vkey: Option<[u8; 32]>,
 }
 
 impl V16DeploymentPins {
+    /// Parses a JSON object of hex-encoded pins. Unknown fields are rejected.
     pub fn from_json(json: &str) -> Result<Self, TeeVmError> {
         Self::from_fields(parse_object(json)?)
     }
@@ -84,6 +103,8 @@ impl V16DeploymentPins {
         Self::from_fields(fields)
     }
 
+    /// Canonical principal bytes of the teeVM canister. Unset pins use
+    /// [`PRODUCTION_TEEVM_CANISTER_ID_BYTES`].
     pub fn teevm_canister_id(&self) -> &[u8] {
         self.teevm_canister_id
             .as_deref()

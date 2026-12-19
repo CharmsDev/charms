@@ -1,3 +1,5 @@
+//! Bitcoin and Litecoin spell transactions: coin outputs, the spell `OP_RETURN`, and change.
+
 use crate::spell::prove::clear_inputs_and_coins;
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::consensus::encode::serialize;
@@ -317,6 +319,7 @@ pub fn compute_change_amount(
         })
 }
 
+/// Sum of the previous outputs `tx` spends, looked up in `prev_txs`.
 pub fn tx_total_amount_in(
     prev_txs: &BTreeMap<TxId, Tx>,
     tx: &Transaction,
@@ -333,6 +336,7 @@ pub fn tx_total_amount_in(
     })
 }
 
+/// Sum of `tx` output values.
 pub fn tx_total_amount_out(tx: &Transaction) -> anyhow::Result<Amount> {
     tx.output.iter().try_fold(Amount::ZERO, |total, tx_out| {
         total
@@ -341,6 +345,7 @@ pub fn tx_total_amount_out(tx: &Transaction) -> anyhow::Result<Amount> {
     })
 }
 
+/// Bitcoin outputs for `tx.coins`.
 pub fn tx_output(tx: &NormalizedTransaction) -> anyhow::Result<Vec<TxOut>> {
     let coins = tx.coins.as_ref().context("coins should be provided")?;
     Ok(coins
@@ -352,6 +357,7 @@ pub fn tx_output(tx: &NormalizedTransaction) -> anyhow::Result<Vec<TxOut>> {
         .collect())
 }
 
+/// Unsigned Bitcoin inputs spending `ins`.
 pub fn tx_input(ins: &[UtxoId]) -> Vec<TxIn> {
     ins.iter()
         .map(|utxo_id| TxIn {

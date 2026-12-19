@@ -1,8 +1,7 @@
 [package]
 name = "charms-client"
+readme = "README.md"
 description = "Charms client library"
-
-readme = "../README.md"
 
 version.workspace = true
 edition.workspace = true

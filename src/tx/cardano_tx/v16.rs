@@ -56,12 +56,16 @@ struct CardanoSignInput {
 
 /// The v16 pins a Cardano transaction needs.
 pub struct V16Cardano<'a> {
+    /// Unparameterized `V16_CARDANO_SCRIPT` bytes. `plan_v16` applies `app.vk`.
     pub v16_cardano_script: &'a [u8],
+    /// Hash of `CARDANO_VKEY`, required as an extra signer when scripts run.
     pub cardano_vkey_hash: [u8; 28],
+    /// Script hash that locks pre-v16 Cardano tokens for migration.
     pub pre_v16_burn_script_hash: [u8; 28],
 }
 
 impl<'a> V16Cardano<'a> {
+    /// Reads the Cardano pins. `V16_CARDANO_SCRIPT` and `CARDANO_VKEY_HASH` must be set.
     pub fn from_pins(pins: &'a V16DeploymentPins) -> anyhow::Result<Self> {
         Ok(Self {
             v16_cardano_script: (pins.v16_cardano_script.as_deref())
@@ -190,6 +194,7 @@ pub struct V16Plan {
 }
 
 impl V16Plan {
+    /// True when the transaction mints, burns, or spends a v16 script.
     pub fn runs_scripts(&self) -> bool {
         !self.mint.is_empty() || !self.spend_inputs.is_empty()
     }

@@ -1,3 +1,11 @@
+//! Extract a spell from a chain transaction and verify it.
+//!
+//! [`extract_and_verify_spell`] uses the [`SPELL_VK`] and pins compiled into this build.
+//! The `wasm` feature exports the same check to JavaScript as `extractAndVerifySpell`.
+//! This crate does not prove spells.
+
+#![warn(missing_docs)]
+
 use charms_client::tx::Tx;
 pub use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction, VerificationPins,
@@ -21,6 +29,7 @@ pub fn compiled_pins() -> VerificationPins {
     VerificationPins::from_deployment_pins(&compiled_deployment_pins())
 }
 
+/// JavaScript entry point for [`extract_and_verify_spell`].
 #[cfg(feature = "wasm")]
 #[wasm_bindgen(js_name = "extractAndVerifySpell")]
 pub fn extract_and_verify_spell_js(tx: JsValue) -> Result<JsValue, JsValue> {

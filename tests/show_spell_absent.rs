@@ -1,3 +1,5 @@
+//! CLI check that a transaction without a spell reports that no spell was found.
+
 use std::{
     io::{Read, Write},
     net::TcpListener,

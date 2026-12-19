@@ -1,5 +1,6 @@
 [package]
 name = "charms-scrolls-guest-common"
+readme = "README.md"
 description = "Spend verification shared by the Bitcoin and Litecoin Scrolls teeVM guests"
 
 version = "16.0.0"

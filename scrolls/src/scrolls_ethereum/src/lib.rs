@@ -1,3 +1,10 @@
+//! ICP canister that certifies Ethereum beam finality with a beacon light client.
+//!
+//! `certify_final` signs the Ethereum finality message after a light-client check
+//! and a proof of `beamSourceAt`.
+
+#![warn(missing_docs)]
+
 mod light;
 mod stable;
 mod trie;
@@ -726,7 +733,14 @@ fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
     Err(getrandom::Error::UNSUPPORTED)
 }
 
-ic_cdk::export_candid!();
+::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
+
+/// Pointer to a C string of this canister's Candid interface.
+#[unsafe(no_mangle)]
+pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
+    let c_string = std::ffi::CString::new(__export_service()).unwrap();
+    c_string.into_raw()
+}
 
 #[cfg(test)]
 mod candid_export {

@@ -1,3 +1,5 @@
+//! Sorted-map deserialization for [`crate::NormalizedSpell::app_public_inputs`].
+
 use charms_data::{App, Data};
 use serde::{Deserializer, de::MapAccess};
 use std::collections::BTreeMap;
@@ -21,6 +23,7 @@ fn visit_sorted<'de, A: MapAccess<'de>>(mut map: A) -> Result<BTreeMap<App, Data
     Ok(result)
 }
 
+/// Deserialize a `BTreeMap<App, Data>` and reject keys that are not in strictly sorted order.
 pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<App, Data>, D::Error>
 where
     D: Deserializer<'de>,

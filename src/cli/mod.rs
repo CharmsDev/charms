@@ -1,8 +1,16 @@
+//! Command-line types and dispatch for the `charms` program.
+
+/// `charms app` commands.
 pub mod app;
+/// `charms spell` commands.
 pub mod spell;
+/// `charms teevm` commands.
 pub mod teevm;
+/// `charms tx` commands.
 pub mod tx;
+/// `charms util` commands.
 pub mod util;
+/// `charms wallet` commands.
 pub mod wallet;
 
 #[cfg(feature = "component")]
@@ -32,9 +40,11 @@ const NEEDS_ICP: &str = "spell prove calls teeVM from the wasip3 charms componen
     author,
     version,
     about,
-    long_about = "Charms CLI: create, prove, and manage programmable assets (charms) on Bitcoin and Cardano using zero-knowledge proofs."
+    long_about = "Charms CLI: create, prove, and manage programmable assets (charms) on Bitcoin, Litecoin, Cardano, and Ethereum. A v16 spell proof is a Falcon-1024 signature from teeVM."
 )]
+/// Parsed `charms` command line.
 pub struct Cli {
+    /// Subcommand to run.
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -53,34 +63,40 @@ pub struct TeeVmParams {
     teevm_canister: Option<String>,
 }
 
+/// Top-level `charms` subcommands.
 #[derive(Subcommand)]
 pub enum Commands {
     /// Create, verify, and prove spells (transaction metadata that defines charm operations).
     Spell {
+        /// `spell` subcommand.
         #[command(subcommand)]
         command: SpellCommands,
     },
 
     /// Inspect blockchain transactions for embedded spells.
     Tx {
+        /// `tx` subcommand.
         #[command(subcommand)]
         command: TxCommands,
     },
 
     /// Create, build, and inspect Charms apps (WebAssembly programs).
     App {
+        /// `app` subcommand.
         #[command(subcommand)]
         command: AppCommands,
     },
 
     /// List UTXOs with charms in the connected wallet.
     Wallet {
+        /// `wallet` subcommand.
         #[command(subcommand)]
         command: WalletCommands,
     },
 
     /// Create teeVM developer keys and sign teeVM module deploys.
     Teevm {
+        /// `teevm` subcommand.
         #[command(subcommand)]
         command: TeevmCommands,
     },
@@ -135,15 +151,19 @@ Then type `charms <TAB>` to see available commands and options.")]
 
     /// Utility commands
     Util {
+        /// `util` subcommand.
         #[command(subcommand)]
         command: UtilCommands,
     },
 }
 
+/// Encoding of a `--payload` prove request.
 #[derive(Clone, Debug, ValueEnum)]
 pub enum Output {
+    /// CBOR bytes.
     #[value(name = "cbor")]
     Cbor,
+    /// JSON text.
     #[value(name = "json")]
     Json,
 }
@@ -162,6 +182,7 @@ enum EthereumTxFormat {
     UnsignedTx,
 }
 
+/// Flags of `charms spell prove`.
 #[derive(Args)]
 pub struct SpellProveParams {
     /// Path to the spell file (YAML or JSON).
@@ -206,12 +227,12 @@ pub struct SpellProveParams {
     #[arg(long)]
     app_signatures: Option<PathBuf>,
 
-    /// Bitcoin or Cardano address to send the change to.
-    /// Required for Bitcoin and Cardano. Not used for an Ethereum placeholder.
+    /// Address to send the change to.
+    /// Required for Bitcoin, Litecoin, and Cardano. Not used for an Ethereum placeholder.
     #[arg(long)]
     change_address: Option<String>,
 
-    /// Fee rate in sats/vB (Bitcoin only).
+    /// Fee rate in sats/vB. Used for Bitcoin and Litecoin.
     #[arg(long, default_value = "2.0")]
     fee_rate: f64,
 
@@ -281,10 +302,12 @@ pub struct SpellProveParams {
     #[arg(long, alias = "collateral")]
     collateral_utxo: Option<String>,
 
+    /// teeVM identity and canister.
     #[command(flatten)]
     teevm: TeeVmParams,
 }
 
+/// Flags of `charms spell check`.
 #[derive(Args)]
 pub struct SpellCheckParams {
     /// Path to the spell file (YAML or JSON).
@@ -324,7 +347,7 @@ const SPELL_DATA_HELP: &str = "\
 DATA STRUCTURES:
 
   Spell file (--spell):
-    version: 11                     # protocol version
+    version: 16                     # protocol version
     tx:
       ins:                          # input UTXOs (txid:vout)
         - deadbeef...:0
@@ -355,10 +378,13 @@ DATA STRUCTURES:
         transactions use that same encoding, so raw hex stays Bitcoin.
         Select Litecoin with a tag.
       - YAML-tagged: '!bitcoin <hex>', '!litecoin <hex>', or '!cardano <hex>'
-      - YAML-tagged with finality proof:
+      - YAML-tagged with a v16 finality certificate:
+          '!bitcoin {tx: <hex>, block_height: <n>, signature: <hex>}'
+          '!litecoin {tx: <hex>, block_height: <n>, signature: <hex>}'
+          '!cardano {tx: <hex>, signature: <hex>}'
+      - YAML-tagged with a proof-of-work header chain (legacy metadata):
           '!bitcoin {tx: <hex>, proof: <hex>, headers: [<hex>, ...]}'
           '!litecoin {tx: <hex>, proof: <hex>, headers: [<hex>, ...]}'
-          '!cardano {tx: <hex>, signature: <hex>}'
       - JSON: '{\"bitcoin\": \"<hex>\"}', '{\"litecoin\": \"<hex>\"}', or '{\"cardano\": \"<hex>\"}'
         An Ethereum record may include \"signature\", the 64-byte
         scrolls_ethereum signature as hex. Without it the record is not final.
@@ -368,6 +394,7 @@ DATA STRUCTURES:
     Example: '{0: [712fcb00...f66c:1, 4538918914141394474]}'
 ";
 
+/// `charms spell` subcommands.
 #[derive(Subcommand)]
 pub enum SpellCommands {
     /// Check spell correctness by running app contracts locally (no proof generation).
@@ -390,6 +417,7 @@ pub enum SpellCommands {
     Vk,
 }
 
+/// Flags of `charms tx show-spell`.
 #[derive(Args)]
 pub struct ShowSpellParams {
     /// Target chain.
@@ -410,6 +438,7 @@ pub struct ShowSpellParams {
     json: bool,
 }
 
+/// Flags of `charms tx build`.
 #[derive(Args)]
 pub struct TxBuildParams {
     /// Target chain.
@@ -422,6 +451,7 @@ pub struct TxBuildParams {
     tx: String,
 }
 
+/// `charms tx` subcommands.
 #[derive(Subcommand)]
 pub enum TxCommands {
     /// Extract and display the spell from a transaction.
@@ -444,6 +474,7 @@ pub enum TxCommands {
     Build(#[command(flatten)] TxBuildParams),
 }
 
+/// `charms app` subcommands.
 #[derive(Subcommand)]
 pub enum AppCommands {
     /// Create a new app from template.
@@ -525,6 +556,7 @@ pub enum AppCommands {
     },
 }
 
+/// `charms wallet` subcommands.
 #[derive(Subcommand)]
 pub enum WalletCommands {
     /// List outputs with charms in the user's wallet.
@@ -533,6 +565,7 @@ pub enum WalletCommands {
     List(#[command(flatten)] WalletListParams),
 }
 
+/// Flags of `charms wallet list`.
 #[derive(Args)]
 pub struct WalletListParams {
     /// Output in JSON format (default is YAML).
@@ -540,6 +573,7 @@ pub struct WalletListParams {
     json: bool,
 }
 
+/// Flags of `charms util dest`.
 #[derive(Args)]
 pub struct DestParams {
     /// Bitcoin or Cardano address to convert.
@@ -556,6 +590,7 @@ pub struct DestParams {
     chain: Option<Chain>,
 }
 
+/// `charms teevm` subcommands.
 #[derive(Subcommand)]
 pub enum TeevmCommands {
     /// Generate a Falcon-1024 developer key for an updatable teeVM module.
@@ -626,6 +661,7 @@ pub enum TeevmCommands {
     },
 }
 
+/// `charms util` subcommands.
 #[derive(Subcommand)]
 pub enum UtilCommands {
     /// Print hex-encoded `dest` value for use in spell YAML.
@@ -650,6 +686,7 @@ fn parse() -> Cli {
     Cli::parse()
 }
 
+/// Parses argv and runs the selected command. `spell prove` calls teeVM.
 #[cfg(feature = "component")]
 pub async fn run() -> anyhow::Result<()> {
     match parse().command {
@@ -675,6 +712,7 @@ async fn probe_http(_url: &str) -> anyhow::Result<()> {
     bail!("the HTTP probe runs in the wasip3 component")
 }
 
+/// Parses argv and runs the selected command. `spell prove` needs the wasip3 component.
 #[cfg(not(feature = "component"))]
 pub fn run() -> anyhow::Result<()> {
     match parse().command {

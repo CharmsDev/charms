@@ -127,8 +127,10 @@ static TX_CLIENT: LazyLock<CardanoTransactionClient> = LazyLock::new(|| {
     )
 });
 
-/// Verify that a transaction has been finalized on the Cardano blockchain using Mithril
-/// certificate chain and transaction proof verification.
+/// Checks that the Mithril aggregator certifies `tx_hash_hex`.
+///
+/// Fetches the transaction proof, verifies its Merkle proofs, and requires that
+/// `tx_hash_hex` appears in the certified set.
 pub async fn verify_transaction_finality(tx_hash_hex: &str) -> anyhow::Result<()> {
     // Get proof for the transaction
     let cardano_transaction_proof = TX_CLIENT.get_proofs(&[tx_hash_hex]).await?;

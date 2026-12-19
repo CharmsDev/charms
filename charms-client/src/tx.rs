@@ -1,3 +1,5 @@
+//! Chain-agnostic transaction types, verification pins, and spell-proof checks.
+
 use crate::{
     CURRENT_VERSION, NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V2, V2_SPELL_VK, V3,
     V3_SPELL_VK, V4, V4_SPELL_VK, V5, V5_SPELL_VK, V6, V6_SPELL_VK, V7, V7_SPELL_VK, V8,
@@ -30,21 +32,33 @@ use thiserror::Error;
 /// rather than substring-matching the `Display` output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("unsupported spell version: {0}")]
-pub struct UnsupportedSpellVersion(pub u32);
+pub struct UnsupportedSpellVersion(
+    /// Spell version this build does not support.
+    pub u32,
+);
 
 /// Keys and scripts a v16 verifier trusts. The default holds the production teeVM canister,
 /// the pre-v16 burn script hash and the Ethereum finality pin; every other pin is an
 /// unfinalized sentinel (empty, zero or `None`) under which the dependent check fails closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationPins {
+    /// teeVM canister id that attestations must name.
     pub teevm_canister_id: Vec<u8>,
+    /// teeVM attestation public key. Empty means attestations fail closed.
     pub attestation_key: Vec<u8>,
+    /// v16 Falcon-1024 public key. `None` means v16 proofs fail closed unless attested.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
+    /// Bitcoin Scrolls module VK. All zeros means Scrolls checks fail closed.
     pub scrolls_bitcoin_vk: [u8; 32],
+    /// Litecoin Scrolls module VK. All zeros means Scrolls checks fail closed.
     pub scrolls_litecoin_vk: [u8; 32],
+    /// Hash of the Cardano verification key that v16 Cardano transactions must list.
     pub cardano_vkey_hash: [u8; 28],
+    /// Unparameterized `V16_CARDANO_SCRIPT` bytes. Empty means v16 Cardano checks fail closed.
     pub v16_cardano_script: Vec<u8>,
+    /// Script hash that locks retired pre-v16 Cardano native tokens.
     pub pre_v16_burn_script_hash: [u8; 28],
+    /// Ed25519 keys of the Bitcoin, Litecoin, Cardano, and Ethereum finality canisters.
     pub finality_vkeys: FinalityVkeys,
 }
 
@@ -65,6 +79,8 @@ impl Default for VerificationPins {
 }
 
 impl VerificationPins {
+    /// Map deployment pins onto verification pins. An unset deployment field keeps the
+    /// corresponding [`Default`] sentinel.
     pub fn from_deployment_pins(pins: &V16DeploymentPins) -> Self {
         let defaults = Self::default();
         Self {
@@ -94,6 +110,7 @@ impl VerificationPins {
     }
 }
 
+/// A chain transaction that can carry a Charms spell.
 #[enum_dispatch]
 pub trait EnchantedTx {
     /// The spell this transaction commits to, with its proof verified under `pins`.
@@ -110,11 +127,17 @@ pub trait EnchantedTx {
         next_spell: &NormalizedSpell,
         pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell>;
+    /// Number of outputs in the hosting transaction.
     fn tx_outs_len(&self) -> usize;
+    /// Transaction id in Charms byte order.
     fn tx_id(&self) -> TxId;
+    /// Hex encoding of the hosting transaction, or of the Ethereum `CHET` envelope.
     fn hex(&self) -> String;
+    /// Inputs of the hosting transaction as Charms UTXO ids.
     fn spell_ins(&self) -> Vec<UtxoId>;
+    /// Native coin outputs of the hosting transaction, interpreted with `spell`.
     fn all_coin_outs(&self, spell: &NormalizedSpell) -> anyhow::Result<Vec<NativeOutput>>;
+    /// True when this transaction carries a finality certificate valid under `pins`.
     fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool;
 
     /// [`Self::extract_and_verify_spell_with_pins`] under [`VerificationPins::default`], which
@@ -122,6 +145,7 @@ pub trait EnchantedTx {
     fn extract_and_verify_spell(&self, spell_vk: &[u8; 32]) -> anyhow::Result<NormalizedSpell> {
         self.extract_and_verify_spell_with_pins(spell_vk, &VerificationPins::default())
     }
+    /// [`Self::virtual_spell_with_pins`] under [`VerificationPins::default`].
     fn virtual_spell(
         &self,
         spell_vk: &[u8; 32],
@@ -129,11 +153,13 @@ pub trait EnchantedTx {
     ) -> anyhow::Result<NormalizedSpell> {
         self.virtual_spell_with_pins(spell_vk, next_spell, &VerificationPins::default())
     }
+    /// [`Self::proven_final_with_pins`] under [`VerificationPins::default`].
     fn proven_final(&self) -> bool {
         self.proven_final_with_pins(&VerificationPins::default())
     }
 }
 
+/// A Charms-hosting transaction on Bitcoin, Cardano, Ethereum, or Litecoin.
 #[enum_dispatch(EnchantedTx)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, EnumDiscriminants)]
 #[serde(rename_all = "snake_case")]
@@ -144,9 +170,13 @@ pub trait EnchantedTx {
     strum(serialize_all = "snake_case")
 )]
 pub enum Tx {
+    /// Bitcoin transaction, optionally with a finality certificate.
     Bitcoin(BitcoinTx),
+    /// Cardano transaction, optionally with a finality certificate.
     Cardano(CardanoTx),
+    /// Ethereum Charms record.
     Ethereum(EthereumTx),
+    /// Litecoin transaction, optionally with a finality certificate.
     Litecoin(LitecoinCarried),
 }
 
@@ -174,10 +204,12 @@ impl TryFrom<&str> for Tx {
 }
 
 impl Tx {
+    /// Wrap a chain-specific transaction as [`Tx`].
     pub fn new(tx: impl Into<Tx>) -> Self {
         tx.into()
     }
 
+    /// Hex encoding of the hosting transaction, or of the Ethereum `CHET` envelope.
     pub fn hex(&self) -> String {
         match self {
             Tx::Bitcoin(tx) => tx.hex(),
@@ -221,6 +253,8 @@ pub fn extract_spell_for_display(tx: &Tx) -> anyhow::Result<NormalizedSpell> {
     }
 }
 
+/// Spell verification key for `spell_version`. Version 16 returns `spell_vk`. Versions 0
+/// through 15 return the frozen [`crate::V0_SPELL_VK`] through [`crate::V15_SPELL_VK`].
 pub fn spell_vk(spell_version: u32, spell_vk: &[u8; 32]) -> anyhow::Result<&[u8; 32]> {
     match spell_version {
         CURRENT_VERSION => Ok(spell_vk),
@@ -244,10 +278,8 @@ pub fn spell_vk(spell_version: u32, spell_vk: &[u8; 32]) -> anyhow::Result<&[u8;
     }
 }
 
-/// Render a 32-byte verification key as a `"0x"`-prefixed hex string, matching the
-/// format produced by SP1's `vk.bytes32()`. Use this at serialization boundaries
-/// (CBOR public values, prover-input JSON, CLI output, etc.) where a string form
-/// is expected.
+/// Render a 32-byte verification key as a `"0x"`-prefixed hex string. Versions 0 through 14
+/// commit this string form in their public values.
 pub fn vk_hex(vk: &[u8; 32]) -> String {
     let mut hex_buf = [0u8; 64];
     hex::encode_to_slice(vk, &mut hex_buf).expect("encoding 32-byte vk into 64-byte buffer");
@@ -280,23 +312,42 @@ pub fn groth16_vk(spell_version: u32) -> anyhow::Result<&'static [u8]> {
     }
 }
 
+/// Groth16 verifying key bytes for released spell version 0.
 pub const V0_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v0/groth16_vk.bin");
+/// Groth16 verifying key bytes for released spell version 1.
 pub const V1_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v1/groth16_vk.bin");
+/// Groth16 verifying key bytes for released spell version 2. Same key as version 1.
 pub const V2_GROTH16_VK_BYTES: &'static [u8] = V1_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 3. Same key as version 1.
 pub const V3_GROTH16_VK_BYTES: &'static [u8] = V1_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 4.
 pub const V4_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v4/groth16_vk.bin");
+/// Groth16 verifying key bytes for released spell version 5. Same key as version 4.
 pub const V5_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 6. Same key as version 4.
 pub const V6_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 7. Same key as version 4.
 pub const V7_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 8. Same key as version 4.
 pub const V8_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 9. Same key as version 4.
 pub const V9_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 10. Same key as version 4.
 pub const V10_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 11. Same key as version 4.
 pub const V11_GROTH16_VK_BYTES: &'static [u8] = V4_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 12.
 pub const V12_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v12/groth16_vk.bin");
+/// Groth16 verifying key bytes for released spell version 13. Same key as version 12.
 pub const V13_GROTH16_VK_BYTES: &'static [u8] = V12_GROTH16_VK_BYTES;
+/// Groth16 verifying key bytes for released spell version 14.
 pub const V14_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v14/groth16_vk.bin");
+/// Groth16 verifying key bytes for released spell version 15. Same key as version 14.
 pub const V15_GROTH16_VK_BYTES: &'static [u8] = V14_GROTH16_VK_BYTES;
 
+/// Public values a spell proof commits to. Version 0 uses bincode of `(`[`vk_hex`]`, spell)`.
+/// Versions 1 through 14 use CBOR of that pair. Version 15 and 16 use CBOR of
+/// `(spell_vk, spell)` with the raw 32-byte key.
 pub fn to_serialized_pv(
     spell_version: u32,
     spell_vk: &[u8; 32],
@@ -372,6 +423,7 @@ fn verify_pre_v16_proof(
     )
 }
 
+/// Index `prev_txs` by transaction id. Later duplicates overwrite earlier ones.
 pub fn by_txid(prev_txs: &[Tx]) -> BTreeMap<TxId, Tx> {
     prev_txs
         .iter()

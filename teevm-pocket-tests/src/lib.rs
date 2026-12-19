@@ -4,6 +4,11 @@
 //! environment variables at test time, so this crate builds without a teeVM checkout. The guests
 //! are compiled from this repository with deployment pins taken from the running canister.
 
+#![warn(missing_docs)]
+
+/// Building the teeVM guests and the Cardano validators from this repository.
 pub mod guests;
+/// Sealing the teeVM hedge secret to the canister's provisioning key.
 pub mod hedge;
+/// The teeVM canister and its credit ledger in PocketIC.
 pub mod teevm;

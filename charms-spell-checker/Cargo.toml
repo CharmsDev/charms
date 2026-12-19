@@ -1,5 +1,6 @@
 [package]
 name = "charms-spell-checker"
+readme = "README.md"
 description = "Recursive validation of spells creating Charms"
 
 version = "16.0.0"
