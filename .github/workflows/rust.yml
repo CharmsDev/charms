@@ -48,14 +48,14 @@ jobs:
       - name: Test the workspace
         run: cargo test --locked --workspace
 
-      - name: Test charms-client with pre-v16 Groth16 and SPV
-        run: cargo test --locked -p charms-client --features pre-v16-groth16,spv
+      - name: Test charms-client
+        run: cargo test --locked -p charms-client
 
       - name: Test charms-teevm with all features
         run: cargo test --locked -p charms-teevm --all-features
 
       - name: Check charms-lib for wasm32-unknown-unknown
-        run: cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
+        run: cargo check --locked --target wasm32-unknown-unknown -p charms-lib --features wasm
 
       - name: Build the charms CLI component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms

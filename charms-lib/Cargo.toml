@@ -14,13 +14,13 @@ homepage.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["pre-v16-groth16", "spv"]
 wasm = ["wasm-bindgen", "serde-wasm-bindgen", "getrandom"]
 pre-v16-groth16 = ["charms-client/pre-v16-groth16"]
 spv = ["charms-client/spv"]
 
 [dependencies]
-charms-client = { path = "../charms-client", version = "16.0.0" }
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate"] }
 charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
 getrandom = { version = "0.4.4", optional = true, features = ["wasm_js"] }
 serde-wasm-bindgen = { version = "0.6.5", optional = true }

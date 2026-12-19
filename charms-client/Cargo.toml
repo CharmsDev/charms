@@ -11,7 +11,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["validate"]
+default = ["validate", "pre-v16-groth16", "spv"]
 validate = ["charms-app-runner/validate"]
 # Pure-Rust verification of released v0..=v15 SP1 gnark Groth16 proofs. Linked in guest builds.
 pre-v16-groth16 = ["dep:ark-bn254", "dep:ark-ff", "dep:ark-groth16"]
