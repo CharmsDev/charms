@@ -175,6 +175,7 @@ ic-agent = { version = "0.49" }
 rand_chacha = { version = "0.10.0" }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
+tempfile = "3"
 
 [profile.test]
 lto = "off"

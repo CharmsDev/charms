@@ -1622,6 +1622,7 @@ dependencies = [
  "serde_with",
  "serde_yaml",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",

@@ -5,19 +5,17 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use tempfile::TempDir;
 
 fn host_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_charms"))
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!(
-        "charms-host-lookup-{name}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_root() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("charms-host-lookup-")
+        .tempdir()
+        .unwrap()
 }
 
 fn write_fake_wasmtime(dir: &Path) -> PathBuf {
@@ -71,29 +69,28 @@ fn selected_component(host: &Path, wasmtime: &Path, log: &Path, extra_env: &[(&s
 
 #[test]
 fn sibling_component_is_used_when_override_is_unset() {
-    let root = temp_root("sibling");
-    let host = root.join("charms");
-    let sibling = root.join("charms.wasm");
+    let root = temp_root();
+    let host = root.path().join("charms");
+    let sibling = root.path().join("charms.wasm");
     copy_host(&host);
     fs::write(&sibling, b"sibling").unwrap();
-    let wasmtime = write_fake_wasmtime(&root);
-    let log = root.join("wasmtime.log");
+    let wasmtime = write_fake_wasmtime(root.path());
+    let log = root.path().join("wasmtime.log");
     let selected = selected_component(&host, &wasmtime, &log, &[]);
     assert_eq!(selected, sibling);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn explicit_override_wins_over_the_sibling_component() {
-    let root = temp_root("override");
-    let host = root.join("charms");
-    let sibling = root.join("charms.wasm");
-    let override_path = root.join("override.wasm");
+    let root = temp_root();
+    let host = root.path().join("charms");
+    let sibling = root.path().join("charms.wasm");
+    let override_path = root.path().join("override.wasm");
     copy_host(&host);
     fs::write(&sibling, b"sibling").unwrap();
     fs::write(&override_path, b"override").unwrap();
-    let wasmtime = write_fake_wasmtime(&root);
-    let log = root.join("wasmtime.log");
+    let wasmtime = write_fake_wasmtime(root.path());
+    let log = root.path().join("wasmtime.log");
     let selected = selected_component(
         &host,
         &wasmtime,
@@ -101,20 +98,18 @@ fn explicit_override_wins_over_the_sibling_component() {
         &[("CHARMS_COMPONENT", override_path.as_path())],
     );
     assert_eq!(selected, override_path);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn cargo_layout_is_used_when_no_sibling_component_exists() {
-    let root = temp_root("cargo");
-    let host = root.join("debug/charms");
-    let cargo_component = root.join("wasm32-wasip3/debug/examples/charms.wasm");
+    let root = temp_root();
+    let host = root.path().join("debug/charms");
+    let cargo_component = root.path().join("wasm32-wasip3/debug/examples/charms.wasm");
     copy_host(&host);
     fs::create_dir_all(cargo_component.parent().unwrap()).unwrap();
     fs::write(&cargo_component, b"cargo").unwrap();
-    let wasmtime = write_fake_wasmtime(&root);
-    let log = root.join("wasmtime.log");
+    let wasmtime = write_fake_wasmtime(root.path());
+    let log = root.path().join("wasmtime.log");
     let selected = selected_component(&host, &wasmtime, &log, &[]);
     assert_eq!(selected, cargo_component);
-    let _ = fs::remove_dir_all(&root);
 }
