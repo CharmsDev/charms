@@ -121,7 +121,8 @@ install: build-component
     #!/bin/sh
     set -eu
     cargo install --locked --path . --profile test --bin charms --root "$HOME/.cargo" --force
-    component="${CARGO_TARGET_DIR:-target}/wasm32-wasip3/debug/examples/charms.wasm"
+    target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+    component="$target_dir/wasm32-wasip3/debug/examples/charms.wasm"
     mkdir -p "$HOME/.cargo/bin"
     install -m 644 "$component" "$HOME/.cargo/bin/charms.wasm"
 
