@@ -75,7 +75,7 @@ jobs:
 
       - name: The charms wrapper runs the component
         run: |
-          chmod 755 bin/charms bin/charms-app-new bin/charms-app-build
+          chmod 755 bin/charms bin/charms-app-new bin/charms-app-build bin/charms-package-name
           CHARMS_COMPONENT=target/wasm32-wasip3/debug/examples/charms.wasm bin/charms --version
 
   scrolls:

@@ -22,28 +22,8 @@ if [ ! -f Cargo.lock ]; then
 fi
 cargo build --locked --release --target=wasm32-wasip1 1>&2
 
-manifest=$(pwd -P)/Cargo.toml
-name=$(cargo metadata --offline --no-deps --format-version 1 --manifest-path Cargo.toml |
-    awk -v manifest="$manifest" '
-        {
-            key = "\"manifest_path\":\"" manifest "\""
-            pos = index($0, key)
-            if (pos == 0) exit 1
-            prefix = substr($0, 1, pos - 1)
-            start = 1
-            rest = prefix
-            while (match(rest, /"manifest_path":"[^"]*"/)) {
-                start += RSTART + RLENGTH - 1
-                rest = substr(rest, RSTART + RLENGTH)
-            }
-            region = substr($0, start, pos - start)
-            if (!match(region, /"name":"[^"]*"/)) exit 1
-            name = substr(region, RSTART, RLENGTH)
-            sub(/^"name":"/, "", name)
-            sub(/"$/, "", name)
-            print name
-        }
-    ')
+helper_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+name=$("$helper_dir/charms-package-name") || die "Cargo.toml should set a package name"
 [ -n "$name" ] || die "Cargo.toml should set a package name"
 
 workspace_root() {

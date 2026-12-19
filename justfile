@@ -126,6 +126,7 @@ stage-cli: build-component
     install -m 755 bin/charms "$dest/charms"
     install -m 755 bin/charms-app-new "$dest/charms-app-new"
     install -m 755 bin/charms-app-build "$dest/charms-app-build"
+    install -m 755 bin/charms-package-name "$dest/charms-package-name"
     rm -rf "$dest/charms-app-template"
     cp -R app-template "$dest/charms-app-template"
     install -m 644 "$target_dir/wasm32-wasip3/debug/examples/charms.wasm" "$dest/charms.wasm"
@@ -140,6 +141,7 @@ install: stage-cli
     install -m 755 bin/charms "$HOME/.cargo/bin/charms"
     install -m 755 bin/charms-app-new "$HOME/.cargo/bin/charms-app-new"
     install -m 755 bin/charms-app-build "$HOME/.cargo/bin/charms-app-build"
+    install -m 755 bin/charms-package-name "$HOME/.cargo/bin/charms-package-name"
     rm -rf "$HOME/.cargo/bin/charms-app-template"
     cp -R app-template "$HOME/.cargo/bin/charms-app-template"
     install -m 644 "$target_dir/wasm32-wasip3/debug/examples/charms.wasm" "$HOME/.cargo/bin/charms.wasm"
@@ -154,7 +156,7 @@ build-guests:
 build-all:
     cargo build --locked --release --workspace
     cargo build --locked --release --target wasm32-wasip3 --no-default-features --features component --example charms
-    sh -eu -c 'target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)[\"target_directory\"])"); mkdir -p "$target_dir/release"; install -m 755 bin/charms "$target_dir/release/charms"; install -m 755 bin/charms-app-new "$target_dir/release/charms-app-new"; install -m 755 bin/charms-app-build "$target_dir/release/charms-app-build"; rm -rf "$target_dir/release/charms-app-template"; cp -R app-template "$target_dir/release/charms-app-template"; install -m 644 "$target_dir/wasm32-wasip3/release/examples/charms.wasm" "$target_dir/release/charms.wasm"'
+    sh -eu -c 'target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)[\"target_directory\"])"); mkdir -p "$target_dir/release"; install -m 755 bin/charms "$target_dir/release/charms"; install -m 755 bin/charms-app-new "$target_dir/release/charms-app-new"; install -m 755 bin/charms-app-build "$target_dir/release/charms-app-build"; install -m 755 bin/charms-package-name "$target_dir/release/charms-package-name"; rm -rf "$target_dir/release/charms-app-template"; cp -R app-template "$target_dir/release/charms-app-template"; install -m 644 "$target_dir/wasm32-wasip3/release/examples/charms.wasm" "$target_dir/release/charms.wasm"'
     cargo build --locked --release --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
     charms-spell-checker/build-guests.sh
     env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID -u NEXT_SCROLLS_LITECOIN_CANISTER_ID cargo build --locked --release --target wasm32-unknown-unknown --manifest-path scrolls/Cargo.toml -p scrolls_bitcoin -p scrolls_litecoin -p scrolls_cardano -p scrolls_ethereum -p charms_metadata -p finality_bitcoin -p finality_litecoin -p finality_cardano
