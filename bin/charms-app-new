@@ -1,0 +1,53 @@
+#!/bin/sh
+# Create a Charms app crate from the vendored template.
+
+set -eu
+
+die() {
+    echo "charms app new: $*" >&2
+    exit 1
+}
+
+[ $# -eq 1 ] || die "usage: charms app new <name>"
+name=$1
+case $name in
+    "" | .* | */* | *[!A-Za-z0-9_-]*)
+        die "app name must be a crate name: letters, digits, hyphen, underscore"
+        ;;
+esac
+[ ! -e "$name" ] || die "path already exists: $name"
+
+template=${CHARMS_APP_TEMPLATE:-}
+[ -n "$template" ] && [ -d "$template" ] || die "CHARMS_APP_TEMPLATE is not a directory"
+
+crate_name=$(printf '%s' "$name" | tr '-' '_')
+upcase=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
+
+mkdir -- "$name"
+# Copy the template, then substitute names. Directories stay directories.
+(
+    CDPATH= cd -- "$template"
+    find . -print
+) | while IFS= read -r rel; do
+    [ "$rel" = "." ] && continue
+    src="$template/$rel"
+    dest_rel=$rel
+    case $rel in
+        *.liquid)
+            dest_rel=${rel%.liquid}
+            ;;
+    esac
+    dest="$name/$dest_rel"
+    if [ -d "$src" ]; then
+        mkdir -p -- "$dest"
+        continue
+    fi
+    mkdir -p -- "$(dirname -- "$dest")"
+    sed \
+        -e "s/{{project-name | upcase}}/${upcase}/g" \
+        -e "s/{{project-name}}/${name}/g" \
+        -e "s/{{crate_name}}/${crate_name}/g" \
+        "$src" >"$dest"
+done
+
+echo "created app $name"

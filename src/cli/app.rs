@@ -11,11 +11,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-#[cfg(not(target_os = "wasi"))]
-use std::{
-    io,
-    process::{Command, Stdio},
-};
 
 const APP_KEY_FILE: &str = ".charms/app-key.json";
 
@@ -29,61 +24,15 @@ fn signatures_path_for_wasm(wasm_path: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Creates a new app directory named `name` from the `charms-app` template.
+/// `app new` runs in the `charms` shell wrapper, which copies the vendored template.
 pub fn new(name: &str) -> Result<()> {
-    #[cfg(target_os = "wasi")]
-    {
-        let _ = name;
-        anyhow::bail!(
-            "`app new` starts cargo on the host. Run the host `charms` program, not the component"
-        );
-    }
-    #[cfg(not(target_os = "wasi"))]
-    {
-        if !Command::new("which")
-            .args(&["cargo-generate"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success()
-        {
-            Command::new("cargo")
-                .args(&["install", "cargo-generate"])
-                .stdout(Stdio::null())
-                .status()?;
-        }
-        let status = Command::new("cargo")
-            .args(&[
-                "generate",
-                "--git=https://github.com/CharmsDev/charms-app",
-                "--name",
-                name,
-            ])
-            .status()?;
-        ensure!(status.success());
-        Ok(())
-    }
+    let _ = name;
+    anyhow::bail!("`app new` runs in the charms shell wrapper, not the component")
 }
 
-fn do_build() -> Result<String> {
-    #[cfg(target_os = "wasi")]
-    {
-        anyhow::bail!(
-            "`app build` starts cargo on the host. Run the host `charms` program, not the component"
-        );
-    }
-    #[cfg(not(target_os = "wasi"))]
-    {
-        let mut child = Command::new("cargo")
-            .args(&["build", "--locked", "--release", "--target=wasm32-wasip1"])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().expect("Failed to open stdout");
-        io::copy(&mut io::BufReader::new(stdout), &mut io::stderr())?;
-        let status = child.wait()?;
-        ensure!(status.success());
-        Ok(wasm_path()?)
-    }
+/// `app build` runs in the `charms` shell wrapper, which starts cargo.
+pub fn build() -> Result<()> {
+    anyhow::bail!("`app build` runs in the charms shell wrapper, not the component")
 }
 
 fn wasm_path() -> Result<String> {
@@ -115,7 +64,7 @@ fn package_name(cargo_toml: &[u8]) -> Result<String> {
 }
 
 /// Wasm path `app sign` and `app verify` open when `--bin` is omitted.
-/// The host reads the manifests. The component receives only this path.
+/// The wrapper reads the manifests. The component receives only this path.
 /// `CARGO_TARGET_DIR` replaces the workspace `target` directory.
 pub fn component_wasm_path(start: &Path) -> Option<PathBuf> {
     component_wasm_path_with(start, std::env::var_os("CARGO_TARGET_DIR").as_deref())
@@ -236,18 +185,7 @@ fn relative_path(from: &Path, to: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
-/// Builds the app to `wasm32-wasip1` and prints the Wasm path.
-pub fn build() -> Result<()> {
-    let bin_path = do_build()?;
-    maybe_auto_sign(&bin_path)?;
-    println!("{}", bin_path);
-    Ok(())
-}
-
-fn maybe_auto_sign(wasm_path: &str) -> Result<()> {
-    maybe_auto_sign_with_key(&default_app_key_path(), wasm_path)
-}
-
+#[cfg(test)]
 fn maybe_auto_sign_with_key(key_path: &Path, wasm_path: &str) -> Result<()> {
     if !key_path.exists() {
         return Ok(());
@@ -293,8 +231,12 @@ fn app_vk_from_key_or_wasm(key_path: &Path) -> Result<B32> {
         let (_, vk) = load_keypair(&secp, key_path)?;
         return Ok(vk);
     }
-    let bin_path = do_build()?;
-    let binary = fs::read(bin_path)?;
+    let bin_path = wasm_path()?;
+    ensure!(
+        Path::new(&bin_path).exists(),
+        "wasm binary not found at {bin_path}; run `charms app build` first or pass a path"
+    );
+    let binary = fs::read(crate::utils::open_path(Path::new(&bin_path)))?;
     Ok(B32(Sha256::digest(&binary).into()))
 }
 
@@ -339,8 +281,15 @@ pub struct AppKeypair {
     pub vk: String,
 }
 
-/// Writes a BIP-340 app keypair. Default path is `.charms/app-key.json`.
-pub fn keygen(out: Option<PathBuf>) -> Result<()> {
+/// Prints a BIP-340 app keypair as JSON on stdout.
+/// The `charms` shell wrapper writes that JSON to a file with mode `0600`.
+pub fn keygen() -> Result<()> {
+    let keypair = generate_app_keypair()?;
+    println!("{}", serde_json::to_string_pretty(&keypair)?);
+    Ok(())
+}
+
+fn generate_app_keypair() -> Result<AppKeypair> {
     let secp = Secp256k1::new();
     let (secret_key, public_key_bytes) = loop {
         let seed: [u8; 32] = crate::utils::random_bytes()?;
@@ -352,60 +301,21 @@ pub fn keygen(out: Option<PathBuf>) -> Result<()> {
         break (sk, xonly.serialize());
     };
     let vk = Sha256::digest(&public_key_bytes);
-
-    let keypair = AppKeypair {
+    Ok(AppKeypair {
         public_key: hex::encode(public_key_bytes),
         secret_key: hex::encode(secret_key.secret_bytes()),
         vk: hex::encode(vk),
-    };
-
-    let out = out.unwrap_or_else(default_app_key_path);
-    if out.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(out.parent().expect("parent path"))
-            .with_context(|| format!("failed to create {}", out.parent().unwrap().display()))?;
-    }
-    let s = serde_json::to_string_pretty(&keypair)?;
-    write_secret_file(&out, s.as_bytes())?;
-    eprintln!(
-        "wrote app signing keypair to {} (keep this file secret; do not commit it to source \
-         control)",
-        out.display()
-    );
-    Ok(())
+    })
 }
 
-pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
-    #[cfg(not(unix))]
-    {
-        let _ = (path, contents);
-        anyhow::bail!(
-            "a private key is written by the host `charms` program, which keeps the file mode 0600"
-        );
+#[cfg(test)]
+fn write_test_keypair(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-
-        let mut file = opts.open(path).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            anyhow!(
-                "refusing to overwrite existing keypair at {}; delete it first or pass --out <path>",
-                path.display()
-            )
-        } else {
-            e.into()
-        }
-    })?;
-        file.write_all(contents)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(())
-    }
+    let keypair = generate_app_keypair()?;
+    fs::write(path, serde_json::to_string_pretty(&keypair)?)?;
+    Ok(())
 }
 
 fn resolve_wasm_path(bin: Option<PathBuf>) -> Result<PathBuf> {
@@ -683,7 +593,7 @@ mod tests {
         let key_path = dir.join("app-key.json");
         let wasm_path = dir.join("app.wasm");
         fs::write(&wasm_path, b"test wasm binary")?;
-        keygen(Some(key_path.clone()))?;
+        write_test_keypair(&key_path)?;
 
         maybe_auto_sign_with_key(&key_path, wasm_path.to_str().unwrap())?;
 
@@ -717,7 +627,7 @@ mod tests {
         let dir = unique_test_dir("charms-vk-app-key");
         fs::create_dir_all(dir.join(".charms"))?;
         let key_path = dir.join(".charms/app-key.json");
-        keygen(Some(key_path.clone()))?;
+        write_test_keypair(&key_path)?;
         let expected_vk = B32::from_str(&read_app_keypair(&key_path)?.vk)?;
 
         let vk = app_vk_from_key_or_wasm(&key_path)?;
@@ -733,7 +643,7 @@ mod tests {
         let key_path = dir.join("app-key.json");
         let wasm_path = dir.join("app.wasm");
         fs::write(&wasm_path, b"test wasm binary")?;
-        keygen(Some(key_path.clone()))?;
+        write_test_keypair(&key_path)?;
         sign(key_path, Some(wasm_path.clone()), None)?;
 
         verify(Some(wasm_path.clone()), None)?;
@@ -749,7 +659,7 @@ mod tests {
         let wasm_path = dir.join("app.wasm");
         let sig_path = dir.join("sig.json");
         fs::write(&wasm_path, b"test wasm binary")?;
-        keygen(Some(key_path.clone()))?;
+        write_test_keypair(&key_path)?;
         sign(key_path, Some(wasm_path.clone()), Some(sig_path.clone()))?;
 
         verify(Some(wasm_path), Some(sig_path))?;
@@ -764,7 +674,7 @@ mod tests {
         let key_path = dir.join("app-key.json");
         let wasm_path = dir.join("app.wasm");
         fs::write(&wasm_path, b"test wasm binary")?;
-        keygen(Some(key_path.clone()))?;
+        write_test_keypair(&key_path)?;
         sign(key_path, Some(wasm_path.clone()), None)?;
 
         fs::write(&wasm_path, b"tampered wasm binary")?;
@@ -778,17 +688,11 @@ mod tests {
     }
 
     #[test]
-    fn keygen_refuses_to_overwrite_existing_key() -> Result<()> {
-        let dir = unique_test_dir("charms-keygen-overwrite");
-        fs::create_dir_all(&dir)?;
-        let key_path = dir.join("app-key.json");
-        keygen(Some(key_path.clone()))?;
-        let err = keygen(Some(key_path)).unwrap_err();
-        assert!(
-            err.to_string().contains("refusing to overwrite"),
-            "unexpected error: {err}"
-        );
-        remove_test_dir(&dir);
+    fn keygen_prints_a_keypair_json() -> Result<()> {
+        let keypair = generate_app_keypair()?;
+        assert_eq!(keypair.public_key.len(), 64);
+        assert_eq!(keypair.secret_key.len(), 64);
+        assert_eq!(keypair.vk.len(), 64);
         Ok(())
     }
 }

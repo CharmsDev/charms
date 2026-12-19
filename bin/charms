@@ -1,0 +1,589 @@
+#!/bin/sh
+# Portable charms launcher. Runs the wasm32-wasip3 component under Wasmtime.
+# app new and app build run as host shell scripts. Key files are written here
+# with mode 0600 after the component prints the key on stdout.
+
+set -eu
+
+die() {
+    echo "charms: $*" >&2
+    exit 1
+}
+
+resolve_self() {
+    self=$1
+    case $self in
+        /*) ;;
+        */*) self=$(pwd)/$self ;;
+        *)
+            old_ifs=$IFS
+            IFS=:
+            for dir in $PATH; do
+                [ -n "$dir" ] || dir=.
+                if [ -x "$dir/$self" ]; then
+                    self=$dir/$self
+                    break
+                fi
+            done
+            IFS=$old_ifs
+            ;;
+    esac
+    while [ -L "$self" ]; do
+        link=$(readlink "$self")
+        case $link in
+            /*) self=$link ;;
+            *) self=$(dirname -- "$self")/$link ;;
+        esac
+    done
+    CDPATH= cd -- "$(dirname -- "$self")" && pwd
+}
+
+here=$(resolve_self "$0")
+wasmtime_bin=${WASMTIME:-wasmtime}
+
+find_helper() {
+    name=$1
+    if [ -x "$here/$name" ]; then
+        printf '%s\n' "$here/$name"
+        return 0
+    fi
+    if [ -x "$here/../bin/$name" ]; then
+        printf '%s\n' "$(CDPATH= cd -- "$here/../bin" && pwd)/$name"
+        return 0
+    fi
+    return 1
+}
+
+find_template() {
+    if [ -n "${CHARMS_APP_TEMPLATE:-}" ] && [ -d "$CHARMS_APP_TEMPLATE" ]; then
+        printf '%s\n' "$CHARMS_APP_TEMPLATE"
+        return 0
+    fi
+    if [ -d "$here/charms-app-template" ]; then
+        printf '%s\n' "$here/charms-app-template"
+        return 0
+    fi
+    if [ -d "$here/../app-template" ]; then
+        CDPATH= cd -- "$here/../app-template" && pwd
+        return 0
+    fi
+    return 1
+}
+
+find_component() {
+    if [ -n "${CHARMS_COMPONENT:-}" ]; then
+        if [ -f "$CHARMS_COMPONENT" ]; then
+            printf '%s\n' "$CHARMS_COMPONENT"
+            return 0
+        fi
+        die "CHARMS_COMPONENT=$CHARMS_COMPONENT is not a file"
+    fi
+    if [ -f "$here/charms.wasm" ]; then
+        printf '%s\n' "$here/charms.wasm"
+        return 0
+    fi
+    profile=$(basename -- "$here")
+    target=$(dirname -- "$here")
+    cargo_component="$target/wasm32-wasip3/$profile/examples/charms.wasm"
+    if [ -f "$cargo_component" ]; then
+        printf '%s\n' "$cargo_component"
+        return 0
+    fi
+    repo=$(CDPATH= cd -- "$here/.." && pwd)
+    for profile in debug release; do
+        cargo_component="$repo/target/wasm32-wasip3/$profile/examples/charms.wasm"
+        if [ -f "$cargo_component" ]; then
+            printf '%s\n' "$cargo_component"
+            return 0
+        fi
+    done
+    die "the charms component was not found next to $here/charms.
+Build it with:
+  cargo build --target wasm32-wasip3 --no-default-features --features component --example charms
+or set CHARMS_COMPONENT to that file"
+}
+
+abs_path() {
+    path=$1
+    case $path in
+        /*) printf '%s\n' "$path" ;;
+        *) printf '%s/%s\n' "$(pwd)" "$path" ;;
+    esac
+}
+
+resolve_path() {
+    path=$1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path"
+    else
+        abs_path "$path"
+    fi
+}
+
+dir_of() {
+    path=$1
+    if [ -d "$path" ]; then
+        printf '%s\n' "$path"
+    else
+        dirname -- "$path"
+    fi
+}
+
+dirs_file=$(mktemp)
+env_file=$(mktemp)
+map_file=$(mktemp)
+out_tmp=$(mktemp)
+trap 'rm -f "$dirs_file" "$env_file" "$map_file" "$out_tmp"' EXIT
+printf '.\n' >"$dirs_file"
+: >"$map_file"
+
+add_dir() {
+    dir=$1
+    [ -n "$dir" ] || return 0
+    [ "$dir" = "." ] && return 0
+    [ "$dir" = "/" ] && return 0
+    [ -d "$dir" ] || return 0
+    if ! grep -F -x -- "$dir" "$dirs_file" >/dev/null 2>&1; then
+        printf '%s\n' "$dir" >>"$dirs_file"
+    fi
+}
+
+expose_path() {
+    path=$1
+    output=$2
+    [ -n "$path" ] || return 0
+    [ "$path" = "-" ] && return 0
+    [ "$path" = "/dev/stdin" ] && return 0
+    resolved=$(resolve_path "$path")
+    parent=$(dir_of "$resolved")
+    if [ "$output" = 1 ] && [ ! -d "$parent" ]; then
+        mkdir -p -- "$parent"
+    fi
+    case $path in
+        /* | */* | ../*)
+            add_dir "$parent"
+            ;;
+        *)
+            typed_abs=$(abs_path "$path")
+            if [ "$resolved" != "$typed_abs" ]; then
+                add_dir "$parent"
+            fi
+            ;;
+    esac
+    typed_abs=$(abs_path "$path")
+    if [ -L "$path" ] || [ "$resolved" != "$typed_abs" ]; then
+        printf '%s\t%s\n' "$path" "$resolved" >>"$map_file"
+        add_dir "$(dir_of "$resolved")"
+        add_dir "$(dir_of "$typed_abs")"
+    fi
+}
+
+is_path_flag() {
+    case $1 in
+        spell | private-inputs | app-bins | app-signatures | identity | out | key | bin | sig | pubkey | wasm | previous-wasm)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+scan_args() {
+    output_next=0
+    path_next=0
+    while [ $# -gt 0 ]; do
+        arg=$1
+        shift
+        if [ "$path_next" = 1 ]; then
+            expose_path "$arg" "$output_next"
+            path_next=0
+            output_next=0
+            continue
+        fi
+        case $arg in
+            --)
+                break
+                ;;
+            --*=*)
+                name=${arg#--}
+                name=${name%%=*}
+                value=${arg#*=}
+                if is_path_flag "$name"; then
+                    if [ "$name" = out ]; then
+                        expose_path "$value" 1
+                    else
+                        expose_path "$value" 0
+                    fi
+                fi
+                ;;
+            --*)
+                name=${arg#--}
+                if is_path_flag "$name"; then
+                    path_next=1
+                    if [ "$name" = out ]; then
+                        output_next=1
+                    else
+                        output_next=0
+                    fi
+                fi
+                ;;
+            *)
+                case $arg in
+                    /* | */*)
+                        expose_path "$arg" 0
+                        ;;
+                esac
+                ;;
+        esac
+    done
+}
+
+add_env() {
+    key=$1
+    eval "isset=\${$key+x}"
+    if [ "$isset" = x ]; then
+        eval "value=\${$key}"
+        printf '%s=%s\n' "$key" "$value" >>"$env_file"
+    fi
+}
+
+forward_env() {
+    : >"$env_file"
+    add_env CHARMS_ICP_IDENTITY
+    add_env RUST_LOG
+    add_env RUST_LOGGER
+    add_env CHARMS_WASM_PATH
+    env | while IFS= read -r line; do
+        key=${line%%=*}
+        case $key in
+            CHARMS_V16_*)
+                printf '%s\n' "$line"
+                ;;
+        esac
+    done >>"$env_file"
+}
+
+replace_env() {
+    key=$1
+    value=$2
+    if grep -F -- "$key=" "$env_file" >/dev/null 2>&1; then
+        grep -F -v -- "$key=" "$env_file" >"$env_file.new" || true
+        mv -- "$env_file.new" "$env_file"
+    fi
+    printf '%s=%s\n' "$key" "$value" >>"$env_file"
+}
+
+maybe_expose_env_file() {
+    key=$1
+    eval "isset=\${$key+x}"
+    [ "$isset" = x ] || return 0
+    eval "value=\${$key}"
+    [ -n "$value" ] || return 0
+    expose_path "$value" 0
+    resolved=$(resolve_path "$value")
+    replace_env "$key" "$resolved"
+    add_dir "$(dir_of "$resolved")"
+}
+
+package_name() {
+    awk '
+        $0 ~ /^\[package\]/ { in_pkg=1; next }
+        in_pkg && $0 ~ /^\[/ { in_pkg=0 }
+        in_pkg && $0 ~ /^name[[:space:]]*=/ {
+            gsub(/"/, "", $3)
+            print $3
+            exit
+        }
+    ' Cargo.toml
+}
+
+workspace_root() {
+    dir=$(pwd)
+    while :; do
+        if [ -f "$dir/Cargo.toml" ] && grep -q '^\[workspace\]' "$dir/Cargo.toml"; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        parent=$(dirname -- "$dir")
+        [ "$parent" = "$dir" ] && break
+        dir=$parent
+    done
+    pwd
+}
+
+app_wasm_path() {
+    [ -f Cargo.toml ] || return 1
+    name=$(package_name)
+    [ -n "$name" ] || return 1
+    if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+        target=$CARGO_TARGET_DIR
+        case $target in
+            /*) ;;
+            *) target=$(pwd)/$target ;;
+        esac
+    else
+        target=$(workspace_root)/target
+    fi
+    printf '%s\n' "$target/wasm32-wasip1/release/${name}.wasm"
+}
+
+needs_app_wasm() {
+    [ "${1:-}" = app ] || return 1
+    case ${2:-} in
+        sign | verify)
+            shift 2 || true
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    --bin | --bin=*) return 1 ;;
+                esac
+                shift
+            done
+            return 0
+            ;;
+        vk)
+            shift 2 || true
+            has_path=0
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    --pubkey | --pubkey=*) return 1 ;;
+                    --*) ;;
+                    *) has_path=1 ;;
+                esac
+                shift
+            done
+            [ "$has_path" = 0 ]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+prepare_guest() {
+    scan_args "$@"
+    forward_env
+    cmd=${1:-}
+    sub=${2:-}
+    if [ "$cmd" = spell ] && [ "$sub" = prove ]; then
+        payload=0
+        has_identity=0
+        for arg in "$@"; do
+            [ "$arg" = --payload ] && payload=1
+            case $arg in
+                --identity | --identity=*) has_identity=1 ;;
+            esac
+        done
+        if [ "$payload" = 0 ]; then
+            [ "$has_identity" = 1 ] || maybe_expose_env_file CHARMS_ICP_IDENTITY
+            maybe_expose_env_file CHARMS_V16_PINS_FILE
+        fi
+    elif [ "$cmd" = spell ] && [ "$sub" = check ]; then
+        maybe_expose_env_file CHARMS_V16_PINS_FILE
+    elif [ "$cmd" = util ] && [ "$sub" = dest ]; then
+        for arg in "$@"; do
+            case $arg in
+                --apps | --apps=*)
+                    maybe_expose_env_file CHARMS_V16_PINS_FILE
+                    break
+                    ;;
+            esac
+        done
+    fi
+    if needs_app_wasm "$@"; then
+        if wasm=$(app_wasm_path); then
+            replace_env CHARMS_WASM_PATH "$wasm"
+            add_dir "$(dirname -- "$wasm")"
+            target_dir=$(dirname -- "$(dirname -- "$(dirname -- "$wasm")")")
+            if [ -d "$target_dir" ]; then
+                add_dir "$target_dir"
+            fi
+        fi
+    fi
+    if [ -s "$map_file" ]; then
+        encoded=$(python3 -c '
+import json, sys
+mapping = {}
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    if not line:
+        continue
+    typed, resolved = line.split("\t", 1)
+    mapping[typed] = resolved
+print(json.dumps(mapping, separators=(",", ":")))
+' <"$map_file")
+        replace_env CHARMS_OPEN_MAP "$encoded"
+    fi
+}
+
+write_secret() {
+    dest=$1
+    src=$2
+    if [ -e "$dest" ]; then
+        die "refusing to overwrite existing keypair at $dest; delete it first or pass --out <path>"
+    fi
+    parent=$(dirname -- "$dest")
+    if [ -n "$parent" ] && [ "$parent" != "." ]; then
+        mkdir -p -- "$parent"
+    fi
+    umask 077
+    cat -- "$src" >"$dest"
+    chmod 0600 "$dest"
+}
+
+if [ "${1:-}" = app ] && [ "${2:-}" = new ]; then
+    helper=$(find_helper charms-app-new) || die "charms-app-new is missing next to $here/charms"
+    template=$(find_template) || die "the charms app template is missing next to $here/charms"
+    CHARMS_APP_TEMPLATE=$template
+    export CHARMS_APP_TEMPLATE
+    shift 2
+    exec "$helper" "$@"
+fi
+
+if [ "${1:-}" = app ] && [ "${2:-}" = build ]; then
+    helper=$(find_helper charms-app-build) || die "charms-app-build is missing next to $here/charms"
+    CHARMS_WRAPPER=$here/charms
+    if [ ! -x "$CHARMS_WRAPPER" ]; then
+        CHARMS_WRAPPER=$0
+    fi
+    export CHARMS_WRAPPER
+    shift 2
+    exec "$helper" "$@"
+fi
+
+if [ "${1:-}" = app ] && [ "${2:-}" = keygen ]; then
+    keygen_out=.charms/app-key.json
+    help=0
+    shift 2
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --out)
+                [ $# -ge 2 ] || die "--out needs a path"
+                keygen_out=$2
+                shift 2
+                ;;
+            --out=*)
+                keygen_out=${1#--out=}
+                shift
+                ;;
+            --help | -h)
+                help=1
+                shift
+                ;;
+            *)
+                die "unexpected argument: $1"
+                ;;
+        esac
+    done
+    component=$(find_component)
+    command -v "$wasmtime_bin" >/dev/null 2>&1 || die "wasmtime is required to run the charms component"
+    if [ "$help" = 1 ]; then
+        prepare_guest app keygen --help
+        set -- run -S cli,http,p3 --dir .
+        while IFS= read -r pair; do
+            [ -n "$pair" ] || continue
+            set -- "$@" --env "$pair"
+        done <"$env_file"
+        exec "$wasmtime_bin" "$@" "$component" app keygen --help
+    fi
+    if [ -e "$keygen_out" ]; then
+        die "refusing to overwrite existing keypair at $keygen_out; delete it first or pass --out <path>"
+    fi
+    prepare_guest app keygen
+    set -- run -S cli,http,p3 --dir .
+    while IFS= read -r pair; do
+        [ -n "$pair" ] || continue
+        set -- "$@" --env "$pair"
+    done <"$env_file"
+    "$wasmtime_bin" "$@" "$component" app keygen >"$out_tmp"
+    write_secret "$keygen_out" "$out_tmp"
+    echo "wrote app signing keypair to $keygen_out (keep this file secret; do not commit it to source control)" >&2
+    exit 0
+fi
+
+if [ "${1:-}" = teevm ] && [ "${2:-}" = keygen ]; then
+    keygen_out=
+    help=0
+    shift 2
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --out)
+                [ $# -ge 2 ] || die "--out needs a path"
+                keygen_out=$2
+                shift 2
+                ;;
+            --out=*)
+                keygen_out=${1#--out=}
+                shift
+                ;;
+            --help | -h)
+                help=1
+                shift
+                ;;
+            *)
+                die "unexpected argument: $1"
+                ;;
+        esac
+    done
+    component=$(find_component)
+    command -v "$wasmtime_bin" >/dev/null 2>&1 || die "wasmtime is required to run the charms component"
+    if [ "$help" = 1 ]; then
+        prepare_guest teevm keygen --help
+        set -- run -S cli,http,p3 --dir .
+        while IFS= read -r pair; do
+            [ -n "$pair" ] || continue
+            set -- "$@" --env "$pair"
+        done <"$env_file"
+        exec "$wasmtime_bin" "$@" "$component" teevm keygen --help
+    fi
+    [ -n "$keygen_out" ] || die "teevm keygen requires --out <path>"
+    if [ -e "$keygen_out" ]; then
+        die "refusing to overwrite existing keypair at $keygen_out; delete it first or pass --out <path>"
+    fi
+    prepare_guest teevm keygen --out "$keygen_out"
+    expose_path "$keygen_out" 1
+    set -- run -S cli,http,p3 --dir .
+    while IFS= read -r pair; do
+        [ -n "$pair" ] || continue
+        set -- "$@" --env "$pair"
+    done <"$env_file"
+    "$wasmtime_bin" "$@" "$component" teevm keygen --out "$keygen_out" >"$out_tmp"
+    write_secret "$keygen_out" "$out_tmp"
+    vk=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["vk"])' "$keygen_out")
+    echo "wrote teeVM developer key $vk to $keygen_out (keep it offline; it can replace the module)" >&2
+    exit 0
+fi
+
+guest_argc=$#
+guest_args_file=$(mktemp)
+trap 'rm -f "$dirs_file" "$env_file" "$map_file" "$out_tmp" "$guest_args_file"' EXIT
+i=0
+while [ "$i" -lt "$guest_argc" ]; do
+    printf '%s\n' "$1" >>"$guest_args_file"
+    shift
+    i=$((i + 1))
+done
+set --
+while IFS= read -r arg; do
+    set -- "$@" "$arg"
+done <"$guest_args_file"
+
+component=$(find_component)
+command -v "$wasmtime_bin" >/dev/null 2>&1 || die "wasmtime is required to run the charms component"
+prepare_guest "$@"
+guest_saved=$guest_args_file
+set -- run -S cli,http,p3
+while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    set -- "$@" --dir "$dir"
+done <"$dirs_file"
+while IFS= read -r pair; do
+    [ -n "$pair" ] || continue
+    set -- "$@" --env "$pair"
+done <"$env_file"
+set -- "$@" "$component"
+while IFS= read -r arg; do
+    set -- "$@" "$arg"
+done <"$guest_saved"
+exec "$wasmtime_bin" "$@"
+

@@ -219,13 +219,18 @@ cmd_launch() {
   target_dir=$(fixed_target_dir)
   wasmtime_bin=$(command -v wasmtime) || die "wasmtime 51 is required to run the charms component"
   command -v clang-23 >/dev/null || die "clang-23 is required to compile secp256k1 for wasm32-wasip3"
-  CC_wasm32_wasip3=clang-23 CARGO_TARGET_DIR="$target_dir" cargo build --profile=test \
+  CC_wasm32_wasip3=clang-23   CARGO_TARGET_DIR="$target_dir" cargo build --profile=test \
     --target wasm32-wasip3 --example charms --no-default-features --features component \
-    --manifest-path "$REPO/Cargo.toml"
-  CARGO_TARGET_DIR="$target_dir" cargo build --profile=test --bin charms \
     --manifest-path "$REPO/Cargo.toml"
   component="$target_dir/wasm32-wasip3/debug/examples/charms.wasm"
   [[ -f "$component" && ! -L "$component" ]] || die "build finished but $component is missing"
+  mkdir -p "$target_dir/debug"
+  install -m 755 "$REPO/bin/charms" "$target_dir/debug/charms"
+  install -m 755 "$REPO/bin/charms-app-new" "$target_dir/debug/charms-app-new"
+  install -m 755 "$REPO/bin/charms-app-build" "$target_dir/debug/charms-app-build"
+  rm -rf "$target_dir/debug/charms-app-template"
+  cp -R "$REPO/app-template" "$target_dir/debug/charms-app-template"
+  install -m 644 "$component" "$target_dir/debug/charms.wasm"
   bin="$target_dir/debug/charms"
   [[ -x "$bin" && ! -L "$bin" ]] || die "build finished but $bin is not an executable file"
   [[ -n "$wasmtime_bin" ]] || die "wasmtime 51 is required to run the charms component"

@@ -1,4 +1,4 @@
-//! Host lookup of the wasip3 component: override, sibling file, then Cargo layout.
+//! Wrapper lookup of the wasip3 component: override, sibling file, then Cargo layout.
 
 use std::{
     env, fs,
@@ -7,8 +7,8 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn host_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_charms"))
+fn wrapper() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin/charms")
 }
 
 fn temp_root() -> TempDir {
@@ -35,14 +35,26 @@ fn write_fake_wasmtime(dir: &Path) -> PathBuf {
     path
 }
 
-fn copy_host(dest: &Path) {
+fn copy_wrapper(dest: &Path) {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::copy(host_bin(), dest).unwrap();
+    fs::copy(wrapper(), dest).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(dest).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(dest, perms).unwrap();
+    }
 }
 
-fn selected_component(host: &Path, wasmtime: &Path, log: &Path, extra_env: &[(&str, &Path)]) -> PathBuf {
+fn selected_component(
+    host: &Path,
+    wasmtime: &Path,
+    log: &Path,
+    extra_env: &[(&str, &Path)],
+) -> PathBuf {
     let output = {
         let mut cmd = Command::new(host);
         cmd.arg("--help")
@@ -52,11 +64,11 @@ fn selected_component(host: &Path, wasmtime: &Path, log: &Path, extra_env: &[(&s
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
-        cmd.output().expect("run host charms")
+        cmd.output().expect("run charms wrapper")
     };
     assert!(
         output.status.success(),
-        "host failed: {}",
+        "wrapper failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let recorded = fs::read_to_string(log).expect("fake wasmtime log");
@@ -72,7 +84,7 @@ fn sibling_component_is_used_when_override_is_unset() {
     let root = temp_root();
     let host = root.path().join("charms");
     let sibling = root.path().join("charms.wasm");
-    copy_host(&host);
+    copy_wrapper(&host);
     fs::write(&sibling, b"sibling").unwrap();
     let wasmtime = write_fake_wasmtime(root.path());
     let log = root.path().join("wasmtime.log");
@@ -86,7 +98,7 @@ fn explicit_override_wins_over_the_sibling_component() {
     let host = root.path().join("charms");
     let sibling = root.path().join("charms.wasm");
     let override_path = root.path().join("override.wasm");
-    copy_host(&host);
+    copy_wrapper(&host);
     fs::write(&sibling, b"sibling").unwrap();
     fs::write(&override_path, b"override").unwrap();
     let wasmtime = write_fake_wasmtime(root.path());
@@ -105,7 +117,7 @@ fn cargo_layout_is_used_when_no_sibling_component_exists() {
     let root = temp_root();
     let host = root.path().join("debug/charms");
     let cargo_component = root.path().join("wasm32-wasip3/debug/examples/charms.wasm");
-    copy_host(&host);
+    copy_wrapper(&host);
     fs::create_dir_all(cargo_component.parent().unwrap()).unwrap();
     fs::write(&cargo_component, b"cargo").unwrap();
     let wasmtime = write_fake_wasmtime(root.path());

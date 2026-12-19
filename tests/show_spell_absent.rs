@@ -30,10 +30,7 @@ fn wasmtime(args: &[&str]) -> Command {
     );
     let wasmtime = std::env::var("WASMTIME").unwrap_or_else(|_| "wasmtime".to_string());
     let mut cmd = Command::new(wasmtime);
-    cmd.arg("run")
-        .arg("-S")
-        .arg("cli,http,p3")
-        .arg(&component);
+    cmd.arg("run").arg("-S").arg("cli,http,p3").arg(&component);
     cmd.args(args);
     // A runner proxy would send the loopback probe somewhere else.
     for name in [
@@ -58,17 +55,68 @@ fn show_spell(chain: &str, tx: &str, json: bool) -> Output {
     wasmtime(&args).output().expect("run charms")
 }
 
+fn wrapper() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin/charms")
+}
+
+fn charms(args: &[&str]) -> Command {
+    let component = component();
+    assert!(
+        component.is_file(),
+        "missing {}: cargo build --target wasm32-wasip3 --no-default-features --features component --example charms",
+        component.display()
+    );
+    let mut cmd = Command::new(wrapper());
+    cmd.env("CHARMS_COMPONENT", &component);
+    cmd.args(args);
+    cmd
+}
+
 #[cfg(unix)]
 #[test]
-fn the_host_program_writes_a_private_app_key() {
+#[ignore = "needs the wasip3 component and wasmtime"]
+fn the_wrapper_writes_a_private_app_key() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!("charms-key-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("key.json");
-    let out = Command::new(env!("CARGO_BIN_EXE_charms"))
-        .args(["app", "keygen", "--out"])
+    let out = charms(&["app", "keygen", "--out"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "mode {mode:o}");
+    let again = charms(&["app", "keygen", "--out"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("refusing to overwrite"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs the wasip3 component and wasmtime"]
+fn the_wrapper_writes_a_private_teevm_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("charms-teevm-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("teevm-key.json");
+    let out = charms(&["teevm", "keygen", "--out"])
         .arg(&path)
         .output()
         .unwrap();
@@ -83,13 +131,16 @@ fn the_host_program_writes_a_private_app_key() {
 }
 
 #[test]
-fn the_host_program_starts_bitcoin_cli() {
-    let out = Command::new(env!("CARGO_BIN_EXE_charms"))
-        .args(["wallet", "list"])
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("operation not supported"), "{err}");
+#[ignore = "needs the wasip3 component and wasmtime"]
+fn static_completions_print_from_the_component() {
+    let out = charms(&["completions", "bash"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("charms"), "{stdout}");
 }
 
 fn charm_token_transfer() -> String {
