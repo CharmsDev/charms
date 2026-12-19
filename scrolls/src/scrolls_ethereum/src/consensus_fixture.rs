@@ -391,7 +391,7 @@ fn fold(leaf: B256, index: usize, branch: &[B256]) -> B256 {
             hasher.update(node);
             hasher.update(derived);
         }
-        derived = B256::from_slice(hasher.finalize_reset().as_slice());
+        derived = B256::from_slice(&hasher.finalize_reset());
     }
     derived
 }

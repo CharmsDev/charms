@@ -1,6 +1,6 @@
 //! `charms app` commands: scaffold, build, keygen, sign, and verify.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use charms_app_runner::AppRunner;
 use charms_data::{AppSignature, B32};
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr};
@@ -92,7 +92,7 @@ fn wasm_path() -> Result<String> {
         let path = std::env::var("CHARMS_WASM_PATH")
             .context("the host did not supply the app wasm path")?;
         if path.is_empty() {
-            bail!("the host did not supply the app wasm path");
+            anyhow::bail!("the host did not supply the app wasm path");
         }
         return Ok(path);
     }
@@ -175,6 +175,7 @@ fn target_dir_path(start: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> 
 
 /// Relative path prefix from the current crate directory to the workspace root,
 /// including a trailing slash. Standalone crates and workspace roots use `./`.
+#[cfg(not(target_os = "wasi"))]
 fn workspace_target_prefix() -> Result<String> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     let workspace_root = find_workspace_root(&cwd)?;
@@ -202,6 +203,7 @@ fn find_workspace_root(start: &Path) -> Result<PathBuf> {
     }
 }
 
+#[cfg(any(test, not(target_os = "wasi")))]
 fn relative_path(from: &Path, to: &Path) -> Result<PathBuf> {
     let from = from
         .canonicalize()

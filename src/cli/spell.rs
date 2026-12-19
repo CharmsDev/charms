@@ -297,6 +297,7 @@ fn format_transactions(
     }
 }
 
+#[cfg(any(test, feature = "component"))]
 impl TeeVmParams {
     /// `--identity`. teeVM refuses the anonymous principal, so proving needs one.
     pub(crate) fn identity_path(&self) -> Result<&std::path::Path> {
