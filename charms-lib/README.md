@@ -17,10 +17,14 @@ Call `extract_and_verify_spell` with a `Tx`. Use `extract_and_verify_spell_with_
 
 ## Wasm
 
-From the repository root:
+From `charms-lib`, build the module and write the Node bindings the test loads:
 
 ```sh
-cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli
+cargo build --release --locked --features wasm --target wasm32-unknown-unknown
+wasm-bindgen --out-dir target/wasm-bindgen-nodejs --target nodejs ../target/wasm32-unknown-unknown/release/charms_lib.wasm
+node test/extractAndVerifySpell.node.test.js
 ```
 
-The Node test in `test/extractAndVerifySpell.node.test.js` loads the wasm-bindgen output at `charms-lib/target/wasm-bindgen-nodejs/charms_lib.js`.
+`test/extractAndVerifySpell.node.test.js` loads `charms-lib/target/wasm-bindgen-nodejs/charms_lib.js`.

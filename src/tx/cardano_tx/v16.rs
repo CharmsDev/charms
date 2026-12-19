@@ -56,7 +56,7 @@ struct CardanoSignInput {
 
 /// The v16 pins a Cardano transaction needs.
 pub struct V16Cardano<'a> {
-    /// Parameterized `V16_CARDANO_SCRIPT` bytes.
+    /// Unparameterized `V16_CARDANO_SCRIPT` bytes. `plan_v16` applies `app.vk`.
     pub v16_cardano_script: &'a [u8],
     /// Hash of `CARDANO_VKEY`, required as an extra signer when scripts run.
     pub cardano_vkey_hash: [u8; 28],
