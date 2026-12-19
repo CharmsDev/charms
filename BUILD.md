@@ -4,6 +4,8 @@ Build, test, and repository layout for Charms. People and coding agents use this
 
 ## Build Commands
 
+`just` with no recipe prints the list. `just test` runs the root workspace, pre-v16 charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
+
 ```bash
 # Run the workspace tests. `cargo test` builds the host library and the `charms` binary.
 cargo test --locked --workspace
