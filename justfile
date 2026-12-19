@@ -108,7 +108,7 @@ test-pocket:
     fi
     export TEEVM_WASM="$wasm"
     export TEEVM_LEDGER_WASM="$ledger"
-    "{{just_executable()}}" _rust --locked --manifest-path teevm-pocket-tests/Cargo.toml -- --nocapture
+    "{{just_executable()}}" test-runner='{{test-runner}}' _rust --locked --manifest-path teevm-pocket-tests/Cargo.toml -- --nocapture
 
 # wasm32-wasip3 CLI component.
 [group: 'build']
