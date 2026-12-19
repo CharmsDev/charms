@@ -88,16 +88,27 @@ test-cardano:
     aiken check
     aiken build
 
-# PocketIC guest runs. Set TEEVM_WASM and TEEVM_LEDGER_WASM.
+# PocketIC guest runs against the pinned teeVM wasm.
 [group: 'test']
-test-pocket: (
-    _rust
-    "--locked"
-    "--manifest-path"
-    "teevm-pocket-tests/Cargo.toml"
-    "--"
-    "--nocapture"
-)
+test-pocket:
+    #!/bin/sh
+    set -eu
+    teevm_dir=${TEEVM_DIR:-"$HOME/teevm"}
+    wasm=${TEEVM_WASM:-"$teevm_dir/target/wasm32-unknown-unknown/release/teevm.wasm"}
+    ledger=${TEEVM_LEDGER_WASM:-"$teevm_dir/target/wasm32-unknown-unknown/release/teevm_ledger.wasm"}
+    if [ ! -f "$wasm" ]; then
+        echo "Missing teeVM wasm: $wasm" >&2
+        echo "Set TEEVM_WASM, or build teevm.wasm in the checkout named by TEEVM_DIR." >&2
+        exit 1
+    fi
+    if [ ! -f "$ledger" ]; then
+        echo "Missing teeVM ledger wasm: $ledger" >&2
+        echo "Set TEEVM_LEDGER_WASM, or build teevm_ledger.wasm in the checkout named by TEEVM_DIR." >&2
+        exit 1
+    fi
+    export TEEVM_WASM="$wasm"
+    export TEEVM_LEDGER_WASM="$ledger"
+    "{{just_executable()}}" _rust --locked --manifest-path teevm-pocket-tests/Cargo.toml -- --nocapture
 
 # wasm32-wasip3 CLI component.
 [group: 'build']
