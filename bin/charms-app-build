@@ -22,35 +22,28 @@ if [ ! -f Cargo.lock ]; then
 fi
 cargo build --locked --release --target=wasm32-wasip1 1>&2
 
-name=$(awk '
-    function trim(s) {
-        sub(/^[ \t]+/, "", s)
-        sub(/[ \t]+$/, "", s)
-        return s
-    }
-    /^\[package\]/ { in_pkg=1; next }
-    in_pkg && /^\[/ { exit }
-    in_pkg {
-        line=$0
-        sub(/[ \t]*#.*$/, "", line)
-        if (line ~ /^[ \t]*name[ \t]*=/) {
-            sub(/^[^=]*=[ \t]*/, "", line)
-            line=trim(line)
-            if (line ~ /^".*"$/) {
-                sub(/^"/, "", line)
-                sub(/"$/, "", line)
-                print line
-                exit
+manifest=$(pwd -P)/Cargo.toml
+name=$(cargo metadata --offline --no-deps --format-version 1 --manifest-path Cargo.toml |
+    awk -v manifest="$manifest" '
+        {
+            key = "\"manifest_path\":\"" manifest "\""
+            pos = index($0, key)
+            if (pos == 0) exit 1
+            prefix = substr($0, 1, pos - 1)
+            start = 1
+            rest = prefix
+            while (match(rest, /"manifest_path":"[^"]*"/)) {
+                start += RSTART + RLENGTH - 1
+                rest = substr(rest, RSTART + RLENGTH)
             }
-            if (line ~ /^'\''.*'\''$/) {
-                sub(/^'\''/, "", line)
-                sub(/'\''$/, "", line)
-                print line
-                exit
-            }
+            region = substr($0, start, pos - start)
+            if (!match(region, /"name":"[^"]*"/)) exit 1
+            name = substr(region, RSTART, RLENGTH)
+            sub(/^"name":"/, "", name)
+            sub(/"$/, "", name)
+            print name
         }
-    }
-' Cargo.toml)
+    ')
 [ -n "$name" ] || die "Cargo.toml should set a package name"
 
 workspace_root() {

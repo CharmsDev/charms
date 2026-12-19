@@ -313,35 +313,29 @@ maybe_expose_env_file() {
 }
 
 package_name() {
-    awk '
-        function trim(s) {
-            sub(/^[ \t]+/, "", s)
-            sub(/[ \t]+$/, "", s)
-            return s
-        }
-        /^\[package\]/ { in_pkg=1; next }
-        in_pkg && /^\[/ { exit }
-        in_pkg {
-            line=$0
-            sub(/[ \t]*#.*$/, "", line)
-            if (line ~ /^[ \t]*name[ \t]*=/) {
-                sub(/^[^=]*=[ \t]*/, "", line)
-                line=trim(line)
-                if (line ~ /^".*"$/) {
-                    sub(/^"/, "", line)
-                    sub(/"$/, "", line)
-                    print line
-                    exit
+    [ -f Cargo.toml ] || return 1
+    manifest=$(pwd -P)/Cargo.toml
+    cargo metadata --offline --no-deps --format-version 1 --manifest-path Cargo.toml |
+        awk -v manifest="$manifest" '
+            {
+                key = "\"manifest_path\":\"" manifest "\""
+                pos = index($0, key)
+                if (pos == 0) exit 1
+                prefix = substr($0, 1, pos - 1)
+                start = 1
+                rest = prefix
+                while (match(rest, /"manifest_path":"[^"]*"/)) {
+                    start += RSTART + RLENGTH - 1
+                    rest = substr(rest, RSTART + RLENGTH)
                 }
-                if (line ~ /^'\''.*'\''$/) {
-                    sub(/^'\''/, "", line)
-                    sub(/'\''$/, "", line)
-                    print line
-                    exit
-                }
+                region = substr($0, start, pos - start)
+                if (!match(region, /"name":"[^"]*"/)) exit 1
+                name = substr(region, RSTART, RLENGTH)
+                sub(/^"name":"/, "", name)
+                sub(/"$/, "", name)
+                print name
             }
-        }
-    ' Cargo.toml
+        '
 }
 
 workspace_root() {
@@ -448,10 +442,18 @@ prepare_guest() {
     fi
     if [ -s "$map_file" ]; then
         encoded=$(awk -F '\t' '
-            function esc(s) {
-                gsub(/\\/, "\\\\", s)
-                gsub(/"/, "\\\"", s)
-                return s
+            function esc(s,    i, c, out) {
+                out = ""
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\")
+                        out = out "\\\\"
+                    else if (c == "\"")
+                        out = out "\\\""
+                    else
+                        out = out c
+                }
+                return out
             }
             BEGIN { printf "{" ; first=1 }
             NF >= 2 {
