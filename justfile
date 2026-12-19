@@ -1,0 +1,121 @@
+set positional-arguments
+
+# `cargo nextest run` when `cargo-nextest` is on PATH, otherwise `cargo test`.
+# Override with `just test-runner='cargo test' <recipe>` or `CARGO_TEST_RUNNER`.
+test-runner := `if [ -n "${CARGO_TEST_RUNNER:-}" ]; then printf '%s' "$CARGO_TEST_RUNNER"; elif command -v cargo-nextest >/dev/null 2>&1; then printf '%s' 'cargo nextest run'; else printf '%s' 'cargo test'; fi`
+
+[private]
+default:
+    @{{just_executable()}} --list
+
+[private]
+_rust *args:
+    #!/bin/sh
+    set -eu
+    set -f
+    runner='{{test-runner}}'
+    set -- $runner "$@"
+    exec "$@"
+
+# `cargo test` already ran doctests. nextest does not.
+[private]
+_doctests:
+    #!/bin/sh
+    set -eu
+    if [ '{{test-runner}}' = 'cargo test' ]; then
+        exit 0
+    fi
+    exec cargo test --locked --workspace --doc
+
+# Workspace, pre-v16 charms-client, charms-teevm, and doctests.
+[group: 'test']
+test: \
+    (_rust "--locked" "--workspace") \
+    (_rust "--locked" "-p" "charms-client" "--features" "pre-v16-groth16,spv") \
+    (_rust "--locked" "-p" "charms-teevm" "--all-features") \
+    _doctests
+
+# Every CI test suite.
+[group: 'test']
+test-all: test test-component test-guests test-scrolls test-ethereum test-cardano
+
+# Build the wasm32-wasip3 CLI, then run the ignored show_spell_absent tests.
+[group: 'test']
+test-component: build-component (_rust "--locked" "--test" "show_spell_absent" "--" "--ignored")
+
+# Seven guest workspaces.
+[group: 'test']
+test-guests: \
+    (_rust "--locked" "--manifest-path" "charms-spell-checker/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-scrolls-guest-common/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-scrolls-bitcoin-guest/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-scrolls-litecoin-guest/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-cardano-guest/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-eth-verifier-guest/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-metadata-guest/Cargo.toml")
+
+# charms_metadata, scrolls_ethereum, and the finality canisters.
+[group: 'test']
+test-scrolls: (
+    _rust
+    "--locked"
+    "--manifest-path"
+    "scrolls/Cargo.toml"
+    "-p"
+    "charms_metadata"
+    "-p"
+    "scrolls_ethereum"
+    "-p"
+    "finality_bitcoin"
+    "-p"
+    "finality_litecoin"
+    "-p"
+    "finality_cardano"
+)
+
+# Golden spell vectors and Foundry tests.
+[group: 'test']
+test-ethereum:
+    cargo run --locked --manifest-path ethereum/vectors/Cargo.toml -- --check ethereum/test/vectors/spells.json
+    cd ethereum && forge soldeer install
+    cd ethereum && forge test
+
+# Format, check, and build the Aiken validators.
+[group: 'test']
+[working-directory: 'cardano']
+test-cardano:
+    aiken fmt --check
+    aiken check
+    aiken build
+
+# PocketIC guest runs against the pinned teeVM wasm.
+[group: 'test']
+test-pocket:
+    #!/bin/sh
+    set -eu
+    teevm_dir=${TEEVM_DIR:-"$HOME/teevm"}
+    wasm=${TEEVM_WASM:-"$teevm_dir/target/wasm32-unknown-unknown/release/teevm.wasm"}
+    ledger=${TEEVM_LEDGER_WASM:-"$teevm_dir/target/wasm32-unknown-unknown/release/teevm_ledger.wasm"}
+    if [ ! -f "$wasm" ]; then
+        echo "Missing teeVM wasm: $wasm" >&2
+        echo "Set TEEVM_WASM, or build teevm.wasm in the checkout named by TEEVM_DIR." >&2
+        exit 1
+    fi
+    if [ ! -f "$ledger" ]; then
+        echo "Missing teeVM ledger wasm: $ledger" >&2
+        echo "Set TEEVM_LEDGER_WASM, or build teevm_ledger.wasm in the checkout named by TEEVM_DIR." >&2
+        exit 1
+    fi
+    export TEEVM_WASM="$wasm"
+    export TEEVM_LEDGER_WASM="$ledger"
+    "{{just_executable()}}" test-runner='{{test-runner}}' _rust --locked --manifest-path teevm-pocket-tests/Cargo.toml -- --nocapture
+
+# wasm32-wasip3 CLI component.
+[group: 'build']
+build-component:
+    cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+
+# Seven teeVM guest modules. Fails when a module is over 10 MiB.
+[group: 'build']
+build-guests:
+    charms-spell-checker/build-guests.sh
