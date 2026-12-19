@@ -27,11 +27,11 @@ _doctests:
     fi
     exec cargo test --locked --workspace --doc
 
-# Workspace, pre-v16 charms-client, charms-teevm, and doctests.
+# Workspace, charms-client, charms-teevm, and doctests.
 [group: 'test']
 test: \
     (_rust "--locked" "--workspace") \
-    (_rust "--locked" "-p" "charms-client" "--features" "pre-v16-groth16,spv") \
+    (_rust "--locked" "-p" "charms-client") \
     (_rust "--locked" "-p" "charms-teevm" "--all-features") \
     _doctests
 

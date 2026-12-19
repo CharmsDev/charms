@@ -48,8 +48,8 @@ jobs:
       - name: Test the workspace
         run: cargo test --locked --workspace
 
-      - name: Test charms-client with pre-v16 Groth16 and SPV
-        run: cargo test --locked -p charms-client --features pre-v16-groth16,spv
+      - name: Test charms-client
+        run: cargo test --locked -p charms-client
 
       - name: Test charms-teevm with all features
         run: cargo test --locked -p charms-teevm --all-features

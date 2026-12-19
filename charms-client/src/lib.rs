@@ -5,9 +5,9 @@
 //! [`is_correct_with_pins`] checks a [`SpellProverInput`]. [`tx::committed_normalized_spell`]
 //! extracts and verifies the spell a [`tx::Tx`] carries.
 //!
-//! Released v0 to v15 proofs are SP1 gnark Groth16 proofs. Verification of those proofs
-//! needs the `pre-v16-groth16` feature. The `spv` feature checks proof-of-work header
-//! chains used by the finality canisters and by legacy metadata.
+//! Released v0 to v15 proofs are SP1 gnark Groth16 proofs. Default features verify
+//! those proofs and check proof-of-work header chains. Build with
+//! `--no-default-features` to leave those checks out.
 
 #![warn(missing_docs)]
 

@@ -4,7 +4,7 @@ Build, test, and repository layout for Charms. People and coding agents use this
 
 ## Build Commands
 
-`just` with no recipe prints the list. `just test` runs the root workspace, pre-v16 charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the `wasm32-wasip3` component with the test profile, then installs the `charms` shell wrapper, helper scripts, app template, and `charms.wasm` to `~/.cargo/bin`. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
+`just` with no recipe prints the list. `just test` runs the root workspace, charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the `wasm32-wasip3` component with the test profile, then installs the `charms` shell wrapper, helper scripts, app template, and `charms.wasm` to `~/.cargo/bin`. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
 
 ```bash
 # Run the workspace tests. `cargo test` builds the host library and the `charms` binary.
@@ -13,8 +13,8 @@ cargo test --locked --workspace
 # Run a single test
 cargo test <test_name>
 
-# Test the pre-v16 Groth16 and proof-of-work finality paths in charms-client
-cargo test --locked -p charms-client --features pre-v16-groth16,spv
+# Test charms-client. Default features verify pre-v16 Groth16 proofs and proof-of-work header chains.
+cargo test --locked -p charms-client
 
 # Check charms-lib for browsers, Node, and Bun (extractAndVerifySpell)
 cargo check --locked --target wasm32-unknown-unknown -p charms-lib --features wasm
@@ -93,8 +93,8 @@ The root Cargo workspace has these crates:
 - **charms** (root): client library, the `wasm32-wasip3` CLI component, and the `charms` shell wrapper. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
 - **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
 - **charms-client**: Multi-chain transaction handling and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check, and the frozen verification keys for v0 through v15. Optional features:
-  - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. Guest and canister builds enable it. `charms-lib` enables it by default. Pass `--no-default-features` to leave it out.
-  - `spv` adds proof-of-work header chain checks for the finality canisters and legacy metadata. `charms-lib` enables it by default so Litecoin scrypt header chains can be checked. Pass `--no-default-features` to leave it out.
+  - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. `charms-client` and `charms-lib` enable it by default. Pass `--no-default-features` to leave it out.
+  - `spv` adds proof-of-work header chain checks for the finality canisters and legacy metadata. `charms-client` and `charms-lib` enable it by default. Pass `--no-default-features` to leave it out.
 - **charms-teevm**: teeVM v0 protocol types and cryptography. It covers Falcon-1024 and `public_keys` attestation verification, module VK derivation, developer deploy signing, MLKEM1024-P384 HPKE input sealing (`hpke` feature), and the authenticated `TeeVmClient` (`client` feature). `pins.rs` loads `V16DeploymentPins`.
 - **charms-lib**: Library (`cdylib` + `rlib`) with optional WASM bindings for JavaScript via `wasm-bindgen`. The JavaScript export is `extractAndVerifySpell`. Default features verify released v0 to v15 Groth16 proofs and compile the Litecoin scrypt header-chain checker. `build.rs` compiles `SPELL_VK`, `V16_FALCON_PUBKEY`, and the deployment pins in.
 - **charms-sdk**: Minimal SDK for app developers. Provides the `main!` and `app_version!` macros and re-exports `charms_data` as `charms_sdk::data`.
