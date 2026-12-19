@@ -175,6 +175,7 @@ tempfile = "3"
 [profile.test]
 lto = "off"
 opt-level = 3
+debug = false
 
 [profile.release]
 codegen-units = 1
