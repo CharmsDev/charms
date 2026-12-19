@@ -1,11 +1,11 @@
-# CLAUDE.md
+# BUILD.md
 
-This file guides coding agents that work in this repository.
+Build, test, and repository layout for Charms. People and coding agents use this file when they compile, test, or change the workspace.
 
 ## Build Commands
 
 ```bash
-# Run the workspace tests. The host build is a library; the CLI is the component below.
+# Run the workspace tests. `cargo test` builds the host library and the `charms` binary.
 cargo test --locked --workspace
 
 # Run a single test
@@ -17,7 +17,8 @@ cargo test --locked -p charms-client --features pre-v16-groth16,spv
 # Check charms-lib for browsers, Node, and Bun (extractAndVerifySpell)
 cargo check --locked --target wasm32-unknown-unknown -p charms-lib --no-default-features --features wasm
 
-# Build the charms CLI. The host program runs app new, app build, wallet, and keygen.
+# Build the charms CLI. `cargo build --locked` builds the host `charms` binary from `src/main.rs`.
+# That program runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet`.
 # Every other command runs the wasm32-wasip3 component. WASI stays at 0.3.0.
 # .cargo/config.toml points secp256k1-sys at clang-23.
 cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
@@ -35,8 +36,13 @@ charms-spell-checker/build-guests.sh
 # Test one guest crate (each guest crate is its own Cargo workspace)
 cargo test --locked --manifest-path charms-cardano-guest/Cargo.toml
 
-# Test the finality canisters
-cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_bitcoin -p finality_litecoin -p finality_cardano
+# Test charms_metadata, scrolls_ethereum, and the finality canisters
+cargo test --locked --manifest-path scrolls/Cargo.toml -p charms_metadata -p scrolls_ethereum -p finality_bitcoin -p finality_litecoin -p finality_cardano
+
+# Run the PocketIC guest tests. Needs the teeVM and ledger wasm files.
+TEEVM_WASM=<teevm>/target/wasm32-unknown-unknown/release/teevm.wasm \
+TEEVM_LEDGER_WASM=<teevm>/target/wasm32-unknown-unknown/release/teevm_ledger.wasm \
+    cargo test --locked --manifest-path teevm-pocket-tests/Cargo.toml
 
 # Check and build the Cardano validators
 (cd cardano && aiken fmt --check && aiken check && aiken build)
@@ -48,13 +54,13 @@ cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_bitcoin -p fi
 charms app build
 ```
 
-`secp256k1-sys` compiles C against a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/<target>` and `/usr/lib/<target>` to the `wasm32-wasi` directories. Guest builds use `wasm32-wasip1` and Ubuntu's clang. The charms component uses `wasm32-wasip3` and needs clang 23: that target's thread-context ABI uses `__wasm_get_stack_pointer`, and Ubuntu's clang still emits the old `__stack_pointer` global. `apt.llvm.org` packages `clang-23`.
+`secp256k1-sys` compiles C against a WASI sysroot. On Ubuntu, install `wasi-libc` and link `/usr/include/<target>` and `/usr/lib/<target>` to the `wasm32-wasi` directories. Guest builds use `wasm32-wasip1` and Ubuntu's clang. The charms component uses `wasm32-wasip3` and needs clang 23. That target's thread-context ABI uses `__wasm_get_stack_pointer`, and Ubuntu's clang still emits the old `__stack_pointer` global. `apt.llvm.org` packages `clang-23`.
 
 ## Project Overview
 
 Charms is a Rust framework for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. Users create "spells" (transaction metadata) that define creation and transformation of "charms" (bundles of tokens, NFTs, and app state) attached to UTXOs. The current protocol version is **V16**.
 
-Version 16 certifies spells with teeVM, a canister on the Internet Computer (ICP) that runs WASI (`wasm32-wasip1`) guest modules and signs their stdout with keys derived from each module's verification key (VK). The production teeVM canister is `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. A v16 spell proof is a 1280-byte Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) signature by the immutable spell-checker module. There is no SP1 prover, no Groth16 wrapper, no mock proving, and no Charms fee output in version 16.
+Version 16 certifies spells with teeVM, a canister on the Internet Computer (ICP) that runs WASI (`wasm32-wasip1`) guest modules and signs their stdout with keys derived from each module's verification key (VK). The production teeVM canister is `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. A v16 spell proof is a 1280-byte Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) signature by the immutable spell-checker module. Version 16 has no SP1 prover, no Groth16 wrapper, no mock proving, and no Charms fee output.
 
 The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md`. The deploy runbook is `scrolls/BITCOIN-V16.md`.
 
@@ -62,9 +68,9 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 The `charms` crate builds for these targets:
 
-- **Host library.** `cargo test` runs the CLI checks on the host. There is no native `charms` binary.
-- **CLI component** (`wasm32-wasip3`, `--no-default-features --features component`, example `charms`). One component for Wasmtime 51 and for JavaScript. `wasi:cli/run@0.3.0` is the command. `spell prove` calls teeVM through `wasip3` 0.9 (`wasi:http/client@0.3.0`) in `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key. jco 1.44 maps the HTTP import through `@bytecodealliance/preview3-shim` 0.15.1. WASI stays at 0.3.0: Wasmtime 51 and jco 1.44 speak that WIT, not 0.3.2.
-- **`charms-lib` Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. It exposes `extractAndVerifySpell`, `SPELL_VK`, and `V16_FALCON_PUBKEY`. It does not prove.
+- **Host `charms` binary.** `Cargo.toml` builds `[[bin]] charms` from `src/main.rs` when the `cli` feature is on. `cargo build --locked` writes `target/debug/charms`. That program runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet` on the host. Every other command runs the `wasm32-wasip3` component under Wasmtime. `WASMTIME` selects the Wasmtime binary. `CHARMS_COMPONENT` overrides the component path. `cargo test` runs the CLI checks on the host.
+- **CLI component** (`wasm32-wasip3`, `--no-default-features --features component`, example `charms`). One component for Wasmtime 51 and for JavaScript. `wasi:cli/run@0.3.0` is the command. `spell prove` calls teeVM through `wasip3` 0.9 (`wasi:http/client@0.3.0`) in `src/teevm_wasi.rs`. That module signs IC envelopes itself and verifies every reply certificate under the IC root key. jco 1.44 maps the HTTP import through `@bytecodealliance/preview3-shim` 0.15.1. WASI stays at 0.3.0. Wasmtime 51 and jco 1.44 speak that WIT, not 0.3.2.
+- **`charms-lib` Wasm module** (`wasm32-unknown-unknown`, `--no-default-features --features wasm`) for browsers, Node, and Bun. The JavaScript binding is `extractAndVerifySpell`. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove.
 
 Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal. Apps and teeVM guests stay `wasm32-wasip1`.
 
@@ -72,13 +78,13 @@ Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as a
 
 The root Cargo workspace has these crates:
 
-- **charms** (root): client library and the `wasm32-wasip3` CLI component. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
+- **charms** (root): host `charms` binary, client library, and the `wasm32-wasip3` CLI component. Builds spells, calls teeVM, collects finality certificates, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions.
 - **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
 - **charms-client**: Multi-chain transaction handling and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check, and the frozen verification keys for v0 through v15. Optional features:
   - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. Guest and canister builds enable it. Wasm client builds leave it out.
   - `spv` adds proof-of-work header chain checks for the finality canisters and legacy metadata.
 - **charms-teevm**: teeVM v0 protocol types and cryptography. It covers Falcon-1024 and `public_keys` attestation verification, module VK derivation, developer deploy signing, MLKEM1024-P384 HPKE input sealing (`hpke` feature), and the authenticated `TeeVmClient` (`client` feature). `pins.rs` loads `V16DeploymentPins`.
-- **charms-lib**: Library (`cdylib` + `rlib`) with optional WASM bindings for JavaScript via `wasm-bindgen`. Exposes `extractAndVerifySpell`, `SPELL_VK`, and `V16_FALCON_PUBKEY`. `build.rs` compiles the deployment pins in.
+- **charms-lib**: Library (`cdylib` + `rlib`) with optional WASM bindings for JavaScript via `wasm-bindgen`. The JavaScript export is `extractAndVerifySpell`. `build.rs` compiles `SPELL_VK`, `V16_FALCON_PUBKEY`, and the deployment pins in.
 - **charms-sdk**: Minimal SDK for app developers. Provides the `main!` and `app_version!` macros and re-exports `charms_data` as `charms_sdk::data`.
 - **charms-app-runner**: WASM execution environment using wasmi. Runs apps compiled to `wasm32-wasip1` with a minimal WASI shim, meters cycles via fuel, and verifies versioned-app signatures.
 
@@ -102,18 +108,24 @@ Other directories:
 - **scrolls/**: A separate workspace of ICP canisters.
   - `finality_bitcoin` and `finality_litecoin` verify Merkle inclusion and accumulated header work (SHA256d on Bitcoin, scrypt on Litecoin). They sign `SHA-256("charms/<chain>/finality/v1" || txid || u64_be(block_height))` with Ed25519.
   - `finality_cardano` verifies a Mithril certificate chain back to the pinned `MITHRIL_GENESIS_VK` and `MITHRIL_NETWORK = "mainnet"`, Merkle inclusion of the transaction, and a depth of at least 180 blocks. It signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)`.
+  - `finality_pow` is a library. It holds the Merkle inclusion and header-chain work checks that `finality_bitcoin` and `finality_litecoin` share.
+  - `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) signs legacy token metadata with threshold ECDSA, key `key_1`, derivation path `["scrolls", "metadata"]`. `sign_metadata` signs `CharmsMetadata(appKey, version, metadataHash)`, and `version` is the Bitcoin block time.
   - `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) certifies Ethereum beam finality with a beacon light client.
-  - The pre-v16 canisters `scrolls_bitcoin` (`rpgc6-oqaaa-aaaak-qy3uq-cai`), `scrolls_bitcoin_v14` (`lmbwh-3qaaa-aaaak-qunha-cai`), `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`), and `scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) hold keys for pre-v16 outputs. Do not delete or upgrade them.
+  - The pre-v16 canisters `scrolls_bitcoin_v15` (`rpgc6-oqaaa-aaaak-qy3uq-cai`, crate `scrolls_bitcoin`), `scrolls_bitcoin_v14` (`lmbwh-3qaaa-aaaak-qunha-cai`), `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`), and `scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) hold keys for pre-v16 outputs. Do not delete or upgrade them.
 - **test-vectors/**: Deterministic CBOR and public-values vectors shared by Rust, Wasm, the guests, and Solidity.
+- **teevm-pocket-tests/**: Standalone crate that runs the v16 guests and the Cardano stub on teeVM in PocketIC. The tests need `TEEVM_WASM` and `TEEVM_LEDGER_WASM`.
+- **scripts/**: Helper scripts. `mint-cardano-token.sh` mints a Cardano token.
+- **CHIPs/**: Charms Improvement Proposals. CHIP-0020 is Charms on Ethereum. CHIP-0420 is token metadata.
+- **docs/**: Design notes, the recorded Bitcoin-to-Ethereum eBTC beam, and solution notes.
 
 ## Key Concepts
 
-**Spell**: YAML/JSON structure (deserialized directly into `NormalizedSpell`) defining inputs, outputs, apps, and charm transformations. CLI handling in `src/cli/spell.rs` and `src/spell/`; types in `charms-client/src/lib.rs`.
+**Spell**: YAML/JSON structure (deserialized directly into `NormalizedSpell`) defining inputs, outputs, apps, and charm transformations. CLI handling in `src/cli/` and `src/spell/`. Types in `charms-client/src/lib.rs`.
 
 **App**: WebAssembly program implementing `app_contract(app: &App, tx: &Transaction, x: &Data, w: &Data) -> bool`. An `App` is `tag` (char: `'t'` token, `'n'` NFT, `'s'` Scroll, or custom), `identity` (32-byte hash), and `vk` (32-byte verification key). String format: `tag/identity_hex/vk_hex`.
 
 - **Immutable app**: `vk = SHA256(wasm binary)`.
-- **Versioned app**: `vk = SHA256(signing public key)`; each spell carries a BIP-340 `AppSignature` authorizing the binary/version. Managed with `app keygen`/`app sign`/`app verify`; `app build` auto-signs when `.charms/app-key.json` exists.
+- **Versioned app**: `vk = SHA256(signing public key)`. Each spell carries a BIP-340 `AppSignature` authorizing the binary and version. Managed with `app keygen`, `app sign`, and `app verify`. `app build` auto-signs when `.charms/app-key.json` exists.
 
 **Charms**: `BTreeMap<App, Data>`, a bundle of app states attached to a UTXO.
 
@@ -147,11 +159,11 @@ Other directories:
 
 `charms-spell-checker` checks each listed Scrolls output against a `public_keys` attestation. To spend, `charms` seals a `ScrollsSpendInput`, calls `run` on the Scrolls VK, attaches the witness `[sig, tapscript, control_block]`, and broadcasts. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently.
 
-**Beaming**: Cross-chain charm movement. The source spell marks an output in `beamed_outs` (hash of the destination UTXO id [+ nonce]); the destination spell claims it via `tx_ins_beamed_source_utxos` (`--beamed-from`). The source transaction must carry an Ed25519 finality certificate from its chain's finality canister, passed through `--prev-txs`. `charms-spell-checker` and `METADATA_VK` verify only that signature. They do not check Mithril chains, header chains, or Ethereum light-client proofs.
+**Beaming**: Cross-chain charm movement. The source spell marks an output in `beamed_outs` (hash of the destination UTXO id [+ nonce]). The destination spell claims it via `tx_ins_beamed_source_utxos` (`--beamed-from`). The source transaction must carry an Ed25519 finality certificate from its chain's finality canister, passed through `--prev-txs`. `charms-spell-checker` and `METADATA_VK` verify only that signature. They do not check Mithril chains, header chains, or Ethereum light-client proofs.
 
 ## CLI Structure
 
-Main commands in `src/cli/`:
+Main commands in `src/cli/`. The host `charms` binary runs `app new`, `app build`, `app keygen`, `teevm keygen`, and `wallet`. Every other command runs in the component.
 
 - `spell check` - Run app contracts locally in WASM (`--spell`, `--app-bins`, `--private-inputs`, `--app-signatures`, `--prev-txs`, `--beamed-from`, `--chain`)
 - `spell prove` - Prove a spell through teeVM and print the chain transactions (adds `--identity` or `CHARMS_ICP_IDENTITY`, `--teevm-canister`, `--change-address`, `--fee-rate`, and `--collateral-utxo` for Cardano)
@@ -166,16 +178,20 @@ Main commands in `src/cli/`:
 - `app verify [--bin] [--sig]` - Verify an app binary's signature(s)
 - `teevm keygen --out <FILE>` - Generate a Falcon-1024 teeVM developer key
 - `teevm vk (--pubkey <FILE> | --wasm <FILE>)` - Print a developer-signed module VK, or an immutable module VK
-- `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE>]] --out <FILE> [--allow-oversized]` - Write a Candid `DeployRequest` for teeVM `deploy`, with the module gzipped when that is smaller. Without `--key` it is an immutable deploy. Refuses a module over 10 MiB, and a request over the 2 MiB ICP ingress limit unless `--allow-oversized`
+- `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] --out <FILE> [--allow-oversized]` - Write a Candid `DeployRequest` for teeVM `deploy`, with the module gzipped when that is smaller. Without `--key` it is an immutable deploy. Refuses a module over 10 MiB, and a request over the 2 MiB ICP ingress limit unless `--allow-oversized`
 - `wallet list` - List UTXOs with charms (calls `bitcoin-cli listunspent`)
-- `util dest` - Derive a hex `dest` from an address (`--addr`) or Cardano proxy address (`--apps`)
+- `util dest` - Derive a hex `dest` from a Bitcoin, Litecoin, Cardano, or Ethereum address (`--addr`) or a Cardano proxy address (`--apps`)
 - `completions <SHELL>` - Generate shell completion scripts
 
 ## Configuration
 
 - `CHARMS_V16_PINS_FILE` - Path to a JSON `V16DeploymentPins` file (hex values) that `build.rs` in `charms-lib` and in every guest compiles in.
 - `CHARMS_V16_<FIELD>` - Overrides one pin, for example `CHARMS_V16_SPELL_VK`.
+- The host binary and the component also read those two variables at run time and override the pins compiled into `charms-lib`.
 - An unset pin compiles to a fail-closed sentinel. An unset `teevm_canister_id` means the production canister.
+- `CHARMS_ICP_IDENTITY` - ICP identity PEM for `spell prove`. teeVM refuses the anonymous principal.
+- `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the host binary runs.
+- `WASMTIME` - Wasmtime binary that the host `charms` program starts. The default is `wasmtime` on `PATH`.
 
 ## Testing
 

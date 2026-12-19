@@ -214,7 +214,7 @@ One crate, `charms`, targets Rust, a Wasm module or component (browser, Node, Bu
 - **Goal.** Update docs and deploy runbook to match this plan.
 - **Requirements.** R5, R6, R7
 - **Dependencies.** U1, U2, U3
-- **Files.** `CLAUDE.md`, `README.md`, `scrolls/BITCOIN-V16.md`.
+- **Files.** `BUILD.md`, `README.md`, `scrolls/BITCOIN-V16.md`.
 - **Approach.** Document the six guests, per-chain verification, Scrolls `signing_nonce` and accepted risk, Cardano CNT model and Mithril finality, `charms` targets, and this deploy sequence:
   1. Fresh install or reinstall teeVM on subnet `re2t4-...` and provision hedge secret `S` per Appendix A1.
   2. Call `attestation_key()`, verify its IC `Certificate` per Appendix A1, and record `attestation_key`.
