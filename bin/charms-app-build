@@ -7,6 +7,14 @@ die() {
     exit 1
 }
 
+case ${1:-} in
+    -h | --help)
+        echo "usage: charms app build"
+        echo "Build the app to wasm32-wasip1 and print the Wasm path."
+        exit 0
+        ;;
+esac
+
 [ -f Cargo.toml ] || die "Cargo.toml is missing; run this command in an app crate"
 
 if [ ! -f Cargo.lock ]; then
@@ -15,12 +23,32 @@ fi
 cargo build --locked --release --target=wasm32-wasip1 1>&2
 
 name=$(awk '
-    $0 ~ /^\[package\]/ { in_pkg=1; next }
-    in_pkg && $0 ~ /^\[/ { in_pkg=0 }
-    in_pkg && $0 ~ /^name[[:space:]]*=/ {
-        gsub(/"/, "", $3)
-        print $3
-        exit
+    function trim(s) {
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        return s
+    }
+    /^\[package\]/ { in_pkg=1; next }
+    in_pkg && /^\[/ { exit }
+    in_pkg {
+        line=$0
+        sub(/[ \t]*#.*$/, "", line)
+        if (line ~ /^[ \t]*name[ \t]*=/) {
+            sub(/^[^=]*=[ \t]*/, "", line)
+            line=trim(line)
+            if (line ~ /^".*"$/) {
+                sub(/^"/, "", line)
+                sub(/"$/, "", line)
+                print line
+                exit
+            }
+            if (line ~ /^'\''.*'\''$/) {
+                sub(/^'\''/, "", line)
+                sub(/'\''$/, "", line)
+                print line
+                exit
+            }
+        }
     }
 ' Cargo.toml)
 [ -n "$name" ] || die "Cargo.toml should set a package name"

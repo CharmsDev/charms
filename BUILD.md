@@ -212,6 +212,6 @@ Tests use property-based testing with proptest. Shared vectors in `test-vectors/
 ## Toolchains
 
 - Rust 1.100.1 (Edition 2024). See `rust-toolchain.toml`. It is the first stable release whose prebuilt `wasm32-wasip3` standard library exists. Apps and teeVM guests target `wasm32-wasip1` with that same compiler.
-- Clang 23, Wasmtime 51.0.2, jco 1.44.0, and `@bytecodealliance/preview3-shim` 0.15.1 for the CLI component. `wasip3` stays `=0.9.0` (WASI 0.3.0).
+- Clang 23, Wasmtime 51.0.2, jco 1.44.0, and `@bytecodealliance/preview3-shim` 0.15.1 for the CLI component. `wasip3` stays `=0.9.0` (WASI 0.3.0). The `charms` wrapper is POSIX shell and does not need Python.
 - Foundry v1.8.5 for `ethereum/`.
 - Aiken v1.1.24 for `cardano/`.

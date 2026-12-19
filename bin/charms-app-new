@@ -7,6 +7,14 @@ die() {
     exit 1
 }
 
+case ${1:-} in
+    -h | --help)
+        echo "usage: charms app new <name>"
+        echo "Create a new app directory from the vendored template."
+        exit 0
+        ;;
+esac
+
 [ $# -eq 1 ] || die "usage: charms app new <name>"
 name=$1
 case $name in
@@ -14,12 +22,17 @@ case $name in
         die "app name must be a crate name: letters, digits, hyphen, underscore"
         ;;
 esac
+crate_name=$(printf '%s' "$name" | tr '-' '_')
+case $crate_name in
+    [0-9]* | as | break | const | continue | crate | else | enum | extern | false | fn | for | if | impl | in | let | loop | match | mod | move | mut | pub | ref | return | self | Self | static | struct | super | trait | true | type | unsafe | use | where | while | async | await | dyn | abstract | become | box | do | final | macro | override | priv | typeof | unsized | virtual | yield | try | gen)
+        die "app name $name is not a valid Rust crate identifier"
+        ;;
+esac
 [ ! -e "$name" ] || die "path already exists: $name"
 
 template=${CHARMS_APP_TEMPLATE:-}
 [ -n "$template" ] && [ -d "$template" ] || die "CHARMS_APP_TEMPLATE is not a directory"
 
-crate_name=$(printf '%s' "$name" | tr '-' '_')
 upcase=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
 
 mkdir -- "$name"

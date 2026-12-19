@@ -110,11 +110,36 @@ abs_path() {
 
 resolve_path() {
     path=$1
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path"
-    else
-        abs_path "$path"
-    fi
+    case $path in
+        /*) current=$path ;;
+        *) current=$(pwd)/$path ;;
+    esac
+    resolved=
+    old_ifs=$IFS
+    IFS=/
+    set -f
+    # Walk each component and follow a symlink before continuing.
+    for part in $current; do
+        [ -n "$part" ] || continue
+        if [ -z "$resolved" ]; then
+            resolved=/$part
+        else
+            resolved=$resolved/$part
+        fi
+        hops=0
+        while [ -L "$resolved" ] && [ "$hops" -lt 40 ]; do
+            link=$(readlink "$resolved")
+            case $link in
+                /*) resolved=$link ;;
+                *) resolved=$(dirname -- "$resolved")/$link ;;
+            esac
+            hops=$((hops + 1))
+        done
+    done
+    set +f
+    IFS=$old_ifs
+    [ -n "$resolved" ] || resolved=/
+    printf '%s\n' "$resolved"
 }
 
 dir_of() {
@@ -177,7 +202,7 @@ expose_path() {
 
 is_path_flag() {
     case $1 in
-        spell | private-inputs | app-bins | app-signatures | identity | out | key | bin | sig | pubkey | wasm | previous-wasm)
+        spell | private-inputs | app-bins | app-signatures | identity | out | key | bin | sig | pubkey | wasm | previous-wasm | immutable | updatable)
             return 0
             ;;
         *)
@@ -200,6 +225,10 @@ scan_args() {
         fi
         case $arg in
             --)
+                while [ $# -gt 0 ]; do
+                    expose_path "$1" 0
+                    shift
+                done
                 break
                 ;;
             --*=*)
@@ -285,12 +314,32 @@ maybe_expose_env_file() {
 
 package_name() {
     awk '
-        $0 ~ /^\[package\]/ { in_pkg=1; next }
-        in_pkg && $0 ~ /^\[/ { in_pkg=0 }
-        in_pkg && $0 ~ /^name[[:space:]]*=/ {
-            gsub(/"/, "", $3)
-            print $3
-            exit
+        function trim(s) {
+            sub(/^[ \t]+/, "", s)
+            sub(/[ \t]+$/, "", s)
+            return s
+        }
+        /^\[package\]/ { in_pkg=1; next }
+        in_pkg && /^\[/ { exit }
+        in_pkg {
+            line=$0
+            sub(/[ \t]*#.*$/, "", line)
+            if (line ~ /^[ \t]*name[ \t]*=/) {
+                sub(/^[^=]*=[ \t]*/, "", line)
+                line=trim(line)
+                if (line ~ /^".*"$/) {
+                    sub(/^"/, "", line)
+                    sub(/"$/, "", line)
+                    print line
+                    exit
+                }
+                if (line ~ /^'\''.*'\''$/) {
+                    sub(/^'\''/, "", line)
+                    sub(/'\''$/, "", line)
+                    print line
+                    exit
+                }
+            }
         }
     ' Cargo.toml
 }
@@ -398,17 +447,20 @@ prepare_guest() {
         fi
     fi
     if [ -s "$map_file" ]; then
-        encoded=$(python3 -c '
-import json, sys
-mapping = {}
-for line in sys.stdin:
-    line = line.rstrip("\n")
-    if not line:
-        continue
-    typed, resolved = line.split("\t", 1)
-    mapping[typed] = resolved
-print(json.dumps(mapping, separators=(",", ":")))
-' <"$map_file")
+        encoded=$(awk -F '\t' '
+            function esc(s) {
+                gsub(/\\/, "\\\\", s)
+                gsub(/"/, "\\\"", s)
+                return s
+            }
+            BEGIN { printf "{" ; first=1 }
+            NF >= 2 {
+                if (!first) printf ","
+                first=0
+                printf "\"%s\":\"%s\"", esc($1), esc($2)
+            }
+            END { print "}" }
+        ' "$map_file")
         replace_env CHARMS_OPEN_MAP "$encoded"
     fi
 }
@@ -423,42 +475,36 @@ write_secret() {
     if [ -n "$parent" ] && [ "$parent" != "." ]; then
         mkdir -p -- "$parent"
     fi
-    python3 - "$dest" "$src" <<'PY'
-import os, sys
-dest, src = sys.argv[1], sys.argv[2]
-with open(src, "rb") as handle:
-    data = handle.read()
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-if hasattr(os, "O_NOFOLLOW"):
-    flags |= os.O_NOFOLLOW
-old_umask = os.umask(0o077)
-try:
-    fd = os.open(dest, flags, 0o600)
-except OSError as exc:
-    sys.stderr.write("charms: refusing to write %s: %s\n" % (dest, exc.strerror))
-    raise SystemExit(1)
-finally:
-    os.umask(old_umask)
-try:
-    written = 0
-    while written < len(data):
-        written += os.write(fd, data[written:])
-    os.fchmod(fd, 0o600)
-finally:
-    os.close(fd)
-PY
+    umask 077
+    set -C
+    if ! cat -- "$src" >"$dest"; then
+        set +C
+        die "refusing to overwrite existing keypair at $dest; delete it first or pass --out <path>"
+    fi
+    set +C
+    chmod 0600 "$dest"
 }
 
-if [ "${1:-}" = app ] && [ "${2:-}" = new ]; then
+wants_help() {
+    for arg in "$@"; do
+        case $arg in
+            -h | --help) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+if [ "${1:-}" = app ] && [ "${2:-}" = new ] && ! wants_help "$@"; then
     helper=$(find_helper charms-app-new) || die "charms-app-new is missing next to $here/charms"
     template=$(find_template) || die "the charms app template is missing next to $here/charms"
     CHARMS_APP_TEMPLATE=$template
     export CHARMS_APP_TEMPLATE
     shift 2
+    rm -f "$dirs_file" "$env_file" "$map_file" "$out_tmp"
     exec "$helper" "$@"
 fi
 
-if [ "${1:-}" = app ] && [ "${2:-}" = build ]; then
+if [ "${1:-}" = app ] && [ "${2:-}" = build ] && ! wants_help "$@"; then
     helper=$(find_helper charms-app-build) || die "charms-app-build is missing next to $here/charms"
     CHARMS_WRAPPER=$here/charms
     if [ ! -x "$CHARMS_WRAPPER" ]; then
@@ -466,6 +512,7 @@ if [ "${1:-}" = app ] && [ "${2:-}" = build ]; then
     fi
     export CHARMS_WRAPPER
     shift 2
+    rm -f "$dirs_file" "$env_file" "$map_file" "$out_tmp"
     exec "$helper" "$@"
 fi
 
@@ -502,7 +549,8 @@ if [ "${1:-}" = app ] && [ "${2:-}" = keygen ]; then
             [ -n "$pair" ] || continue
             set -- "$@" --env "$pair"
         done <"$env_file"
-        exec "$wasmtime_bin" "$@" "$component" app keygen --help
+        "$wasmtime_bin" "$@" "$component" app keygen --help
+        exit $?
     fi
     if [ -e "$keygen_out" ] || [ -L "$keygen_out" ]; then
         die "refusing to overwrite existing keypair at $keygen_out; delete it first or pass --out <path>"
@@ -552,7 +600,8 @@ if [ "${1:-}" = teevm ] && [ "${2:-}" = keygen ]; then
             [ -n "$pair" ] || continue
             set -- "$@" --env "$pair"
         done <"$env_file"
-        exec "$wasmtime_bin" "$@" "$component" teevm keygen --help
+        "$wasmtime_bin" "$@" "$component" teevm keygen --help
+        exit $?
     fi
     [ -n "$keygen_out" ] || die "teevm keygen requires --out <path>"
     if [ -e "$keygen_out" ] || [ -L "$keygen_out" ]; then
@@ -567,7 +616,7 @@ if [ "${1:-}" = teevm ] && [ "${2:-}" = keygen ]; then
     done <"$env_file"
     "$wasmtime_bin" "$@" "$component" teevm keygen --out "$keygen_out" >"$out_tmp"
     write_secret "$keygen_out" "$out_tmp"
-    vk=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["vk"])' "$keygen_out")
+    vk=$(sed -n 's/.*"vk"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$keygen_out" | head -n 1)
     echo "wrote teeVM developer key $vk to $keygen_out (keep it offline; it can replace the module)" >&2
     exit 0
 fi
@@ -603,5 +652,6 @@ set -- "$@" "$component"
 while IFS= read -r arg; do
     set -- "$@" "$arg"
 done <"$guest_saved"
-exec "$wasmtime_bin" "$@"
+"$wasmtime_bin" "$@"
+exit $?
 
