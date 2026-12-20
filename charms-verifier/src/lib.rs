@@ -38,11 +38,13 @@ pub fn extract_and_verify_spell(tx: &Tx) -> Result<NormalizedSpell, String> {
     extract_and_verify_spell_with_pins(tx, &SPELL_VK, &compiled_pins())
 }
 
-/// JSON of the spell [`extract_and_verify_spell`] returns for JSON `tx_json`.
-pub fn extract_and_verify_spell_json(tx_json: &str) -> Result<String, String> {
+/// CBOR of the spell [`extract_and_verify_spell`] returns for JSON `tx_json`.
+///
+/// CBOR is the protocol encoding. JSON cannot represent every [`charms_data::Data`] map key.
+pub fn extract_and_verify_spell_cbor(tx_json: &str) -> Result<Vec<u8>, String> {
     let tx: Tx = serde_json::from_str(tx_json).map_err(|e| e.to_string())?;
     let spell = extract_and_verify_spell(&tx)?;
-    serde_json::to_string(&spell).map_err(|e| e.to_string())
+    charms_data::util::write(&spell).map_err(|e| e.to_string())
 }
 
 /// The spell `tx` carries, verified under `spell_vk` and `pins`.
@@ -120,13 +122,25 @@ mod tests {
 
     #[cfg(feature = "pre-v16-groth16")]
     #[test]
-    fn json_extract_and_verify_matches_the_typed_check() {
+    fn cbor_extract_and_verify_matches_the_typed_check() {
         let tx_json = include_str!("../test/bitcoin-tx.json");
-        let spell_json = extract_and_verify_spell_json(tx_json).unwrap();
-        let spell: NormalizedSpell = serde_json::from_str(&spell_json).unwrap();
+        let spell_cbor = extract_and_verify_spell_cbor(tx_json).unwrap();
+        let spell: NormalizedSpell = charms_data::util::read(spell_cbor.as_slice()).unwrap();
         let tx: Tx = serde_json::from_str(tx_json).unwrap();
         assert_eq!(spell, extract_and_verify_spell(&tx).unwrap());
         assert_eq!(spell.version, 12);
+    }
+
+    #[test]
+    fn cbor_keeps_data_maps_with_non_string_keys() {
+        let data = charms_data::Data::from(&ciborium::Value::Map(vec![(
+            ciborium::Value::Bytes(vec![1, 2, 3]),
+            ciborium::Value::Integer(7.into()),
+        )]));
+        let bytes = charms_data::util::write(&data).unwrap();
+        let decoded: charms_data::Data = charms_data::util::read(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, data);
+        serde_json::to_string(&data).expect_err("JSON rejects byte-string map keys");
     }
 
     #[cfg(feature = "spv")]

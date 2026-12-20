@@ -15,7 +15,7 @@ This crate does not prove spells. Proving is the `charms` component calling teeV
 charms-verifier = "16.0.0"
 ```
 
-Call `extract_and_verify_spell` with a `Tx`. Use `extract_and_verify_spell_with_pins` when you supply the spell VK and verification pins yourself. `extract_and_verify_spell_json` takes JSON of a `Tx` and returns JSON of the spell.
+Call `extract_and_verify_spell` with a `Tx`. Use `extract_and_verify_spell_with_pins` when you supply the spell VK and verification pins yourself. `extract_and_verify_spell_cbor` takes JSON of a `Tx` and returns CBOR of the spell. CBOR keeps every `Data` map key. JSON cannot.
 
 Scrolls canisters and the other workspace crates depend on the `rlib`.
 
@@ -26,7 +26,7 @@ rustup target add wasm32-wasip3
 cargo build --release --locked --target wasm32-wasip3 -p charms-verifier
 ```
 
-The component is `target/wasm32-wasip3/release/charms_verifier.wasm`. The WIT export is `extract-and-verify-spell`. `tx-json` is JSON of a Charms `Tx`. The result is JSON of the verified `NormalizedSpell`.
+The component is `target/wasm32-wasip3/release/charms_verifier.wasm`. The WIT export is `extract-and-verify-spell`. `tx-json` is JSON of a Charms `Tx`. The result is CBOR of the verified `NormalizedSpell`.
 
 This component is much smaller than the `charms` proving component. Use it when you only need to read a spell.
 
@@ -45,8 +45,7 @@ import { verify } from "./dist/charms-verifier/charms-verifier.js";
 import { readFileSync } from "node:fs";
 
 const txJson = readFileSync("charms-verifier/test/bitcoin-tx.json", "utf8");
-const spellJson = verify.extractAndVerifySpell(txJson);
-const spell = JSON.parse(spellJson);
+const spellCbor = await verify.extractAndVerifySpell(txJson);
 ```
 
 jco maps the WIT name `extract-and-verify-spell` to `extractAndVerifySpell`.
@@ -59,4 +58,4 @@ Transpile as above, then bundle for the browser:
 npx esbuild dist/charms-verifier/charms-verifier.js --bundle --format=esm --platform=browser --outfile=dist/charms-verifier.browser.js
 ```
 
-The page needs JSPI. Call the same `extractAndVerifySpell` export after the bundle loads.
+The page needs JSPI. Await the same `extractAndVerifySpell` export after the bundle loads. jco returns a Promise for that call.

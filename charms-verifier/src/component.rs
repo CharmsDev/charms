@@ -1,5 +1,3 @@
-//! WIT export of [`crate::extract_and_verify_spell_json`].
-
 wit_bindgen::generate!({
     path: "wit",
     world: "verifier",
@@ -13,7 +11,7 @@ export!(Component);
 pub struct Component;
 
 impl Guest for Component {
-    fn extract_and_verify_spell(tx_json: String) -> Result<String, String> {
-        crate::extract_and_verify_spell_json(&tx_json)
+    fn extract_and_verify_spell(tx_json: String) -> Result<Vec<u8>, String> {
+        crate::extract_and_verify_spell_cbor(&tx_json)
     }
 }

@@ -20,6 +20,7 @@ spv = ["charms-client/spv"]
 
 [dependencies]
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate"] }
+charms-data = { path = "../charms-data", version = "16.0.0" }
 charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
 serde_json = { workspace = true }
 
@@ -31,6 +32,6 @@ charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-charms-data = { path = "../charms-data", version = "16.0.0" }
+ciborium = { workspace = true }
 rand_chacha = "0.3.1"
 serde_json = { workspace = true }

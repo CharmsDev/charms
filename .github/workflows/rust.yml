@@ -57,8 +57,17 @@ jobs:
       - name: Build the charms-verifier component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 -p charms-verifier
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
       - name: Transpile the charms-verifier component with jco
         run: npx --yes @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms_verifier.wasm -o /tmp/charms-verifier --name charms-verifier
+
+      - name: Smoke-check the verifier JavaScript export
+        run: |
+          npm install --prefix /tmp/charms-verifier @bytecodealliance/preview3-shim@0.15.1
+          node charms-verifier/test/extractAndVerifySpell.node.mjs /tmp/charms-verifier
 
       - name: Build the charms CLI component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms

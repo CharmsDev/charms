@@ -1739,6 +1739,7 @@ dependencies = [
  "charms-client",
  "charms-data",
  "charms-teevm",
+ "ciborium",
  "rand_chacha 0.3.1",
  "serde_json",
  "wit-bindgen 0.64.1",
