@@ -7,7 +7,14 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{hex::Hex, serde_as};
-use teevm_core::{ATTESTATION_KEY_LEN, MAINNET_TEEVM_PRINCIPAL};
+
+/// Canonical principal bytes of the mainnet teeVM canister (`tacke-5iaaa-aaaay-aae4q-cai`).
+pub const MAINNET_TEEVM_CANISTER_ID: [u8; 10] = [
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x39, 0x01, 0x01,
+];
+
+/// Byte length of a Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key.
+pub const FALCON_1024_PUBKEY_LEN: usize = 1793;
 
 /// Path of a JSON file holding [`V16DeploymentPins`].
 pub const PINS_FILE_ENV: &str = "CHARMS_V16_PINS_FILE";
@@ -103,11 +110,11 @@ impl V16DeploymentPins {
     }
 
     /// Canonical principal bytes of the teeVM canister. Unset pins use
-    /// `teevm_core::MAINNET_TEEVM_PRINCIPAL`.
+    /// [`MAINNET_TEEVM_CANISTER_ID`].
     pub fn teevm_canister_id(&self) -> &[u8] {
         self.teevm_canister_id
             .as_deref()
-            .unwrap_or(MAINNET_TEEVM_PRINCIPAL.as_slice())
+            .unwrap_or(&MAINNET_TEEVM_CANISTER_ID)
     }
 
     fn from_fields(fields: Map<String, Value>) -> Result<Self> {
@@ -122,10 +129,10 @@ impl V16DeploymentPins {
         if pins
             .v16_falcon_pubkey
             .as_ref()
-            .is_some_and(|key| key.len() != ATTESTATION_KEY_LEN)
+            .is_some_and(|key| key.len() != FALCON_1024_PUBKEY_LEN)
         {
             return Err(invalid(format!(
-                "v16_falcon_pubkey must be {ATTESTATION_KEY_LEN} bytes"
+                "v16_falcon_pubkey must be {FALCON_1024_PUBKEY_LEN} bytes"
             )));
         }
         let vks: Vec<_> = [
@@ -177,7 +184,7 @@ mod tests {
         V16DeploymentPins {
             teevm_canister_id: Some(vec![0, 0, 0, 0, 2, 0, 0, 7, 1, 1]),
             spell_vk: Some([1; 32]),
-            v16_falcon_pubkey: Some(vec![0x0b; ATTESTATION_KEY_LEN]),
+            v16_falcon_pubkey: Some(vec![0x0b; FALCON_1024_PUBKEY_LEN]),
             scrolls_bitcoin_vk: Some([2; 32]),
             scrolls_litecoin_vk: Some([3; 32]),
             cardano_vk: Some([4; 32]),
@@ -211,7 +218,7 @@ mod tests {
     fn unset_pins_use_the_production_canister() {
         let pins = V16DeploymentPins::from_json("{}").unwrap();
         assert_eq!(pins, V16DeploymentPins::default());
-        assert_eq!(pins.teevm_canister_id(), MAINNET_TEEVM_PRINCIPAL.as_slice());
+        assert_eq!(pins.teevm_canister_id(), MAINNET_TEEVM_CANISTER_ID);
     }
 
     #[test]
@@ -230,7 +237,7 @@ mod tests {
         for json in [
             json!([]),
             json!({ "spell_vkey": "01".repeat(32) }),
-            json!({ "attestation_key": "01".repeat(ATTESTATION_KEY_LEN) }),
+            json!({ "attestation_key": "01".repeat(FALCON_1024_PUBKEY_LEN) }),
             json!({ "spell_vk": "01".repeat(31) }),
             json!({ "spell_vk": "zz".repeat(32) }),
             json!({ "cardano_vkey_hash": "01".repeat(32) }),

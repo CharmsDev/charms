@@ -19,6 +19,7 @@ use teevm_core::{
     ATTESTATION_KEY_LEN, DeployRequest, MAX_WASM_BYTES, SignatureScheme, Signed, module_hash,
     signed_message, updatable_vk, verify_deploy,
 };
+use zeroize::Zeroizing;
 
 const WASM_MAGIC: &[u8] = b"\0asm";
 
@@ -49,8 +50,8 @@ pub fn keygen() -> Result<()> {
     Ok(())
 }
 
-fn keygen_falcon_1024<R: CryptoRng + RngCore>(rng: &mut R) -> (Vec<u8>, Vec<u8>) {
-    let mut secret_key = vec![0u8; sign_key_size(FN_DSA_LOGN_1024)];
+fn keygen_falcon_1024<R: CryptoRng + RngCore>(rng: &mut R) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
+    let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
     let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
     KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, rng, &mut secret_key, &mut public_key);
     (secret_key, public_key)
@@ -172,8 +173,10 @@ pub fn sign_deploy(
                 (None, Some(hash)) => Some(parse_hash(hash)?),
                 (None, None) => None,
             };
+            let secret_key =
+                Zeroizing::new(hex::decode(&key.secret_key).context("secret_key is not hex")?);
             let (vk, signed) = sign_updatable_deploy(
-                &hex::decode(&key.secret_key).context("secret_key is not hex")?,
+                &secret_key,
                 &hex::decode(&key.public_key).context("public_key is not hex")?,
                 version,
                 &wasm_module,

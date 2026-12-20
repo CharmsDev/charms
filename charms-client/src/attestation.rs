@@ -248,9 +248,47 @@ mod tests {
 
         let mut cbor = Vec::new();
         ciborium::into_writer(&attestation, &mut cbor).unwrap();
+        let value: ciborium::Value = ciborium::from_reader(cbor.as_slice()).unwrap();
+        let entries = value.as_map().expect("CBOR map");
+        let field = |name: &str| {
+            entries
+                .iter()
+                .find(|(k, _)| k.as_text() == Some(name))
+                .map(|(_, v)| v)
+                .unwrap_or_else(|| panic!("missing CBOR field {name}"))
+        };
+        assert_eq!(
+            field("attestation"),
+            &ciborium::Value::Bytes(vec![0xcd, 0xef])
+        );
+        assert_eq!(
+            field("keys").as_map().expect("keys CBOR map"),
+            &vec![
+                (
+                    ciborium::Value::Text("Ecdsa_Secp256k1".into()),
+                    ciborium::Value::Bytes(vec![0x02; 33]),
+                ),
+                (
+                    ciborium::Value::Text("Ed25519".into()),
+                    ciborium::Value::Bytes(vec![0xab; 32]),
+                ),
+            ]
+        );
         assert_eq!(
             ciborium::from_reader::<PublicKeyAttestation, _>(cbor.as_slice()).unwrap(),
             attestation
+        );
+    }
+
+    #[test]
+    fn pins_constants_match_teevm_core() {
+        assert_eq!(
+            charms_data::pins::MAINNET_TEEVM_CANISTER_ID.as_slice(),
+            teevm_core::MAINNET_TEEVM_PRINCIPAL.as_slice()
+        );
+        assert_eq!(
+            charms_data::pins::FALCON_1024_PUBKEY_LEN,
+            teevm_core::ATTESTATION_KEY_LEN
         );
     }
 

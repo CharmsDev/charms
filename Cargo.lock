@@ -1494,6 +1494,7 @@ dependencies = [
  "tracing-forest",
  "tracing-subscriber",
  "wasip3",
+ "zeroize",
 ]
 
 [[package]]
@@ -1553,7 +1554,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "serde_yaml",
- "teevm-core",
  "test-strategy",
 ]
 

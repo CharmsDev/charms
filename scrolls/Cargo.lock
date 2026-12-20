@@ -1505,7 +1505,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with 3.25.0",
- "teevm-core",
 ]
 
 [[package]]
