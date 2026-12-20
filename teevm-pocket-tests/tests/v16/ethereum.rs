@@ -8,7 +8,7 @@ use charms_client::{
 };
 use charms_data::util;
 use charms_eth_verifier_guest::{Pins, process};
-use charms_teevm::crypto::verify_falcon_1024;
+use teevm_core::verify_stdout;
 
 use crate::{
     fixtures::*,
@@ -64,7 +64,7 @@ fn foreign_proof(w: &World, input: &SpellProverInput) -> Vec<u8> {
     let public_values = to_serialized_pv(16, &[0x17; 32], &input.spell);
     assert_eq!(response.committed.as_slice(), public_values);
     let proof = response.signatures[&FALCON].to_vec();
-    assert!(verify_falcon_1024(w.falcon_pubkey(), &public_values, &proof));
+    assert!(verify_stdout(FALCON, w.falcon_pubkey(), &public_values, &proof));
     proof
 }
 

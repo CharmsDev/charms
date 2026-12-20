@@ -282,6 +282,6 @@ pub const LITECOIN_FINALITY: u8 = 0x42;
 pub const CARDANO_FINALITY: u8 = 0x43;
 pub const ETHEREUM_FINALITY: u8 = 0x44;
 
-pub fn schnorr() -> BTreeSet<charms_teevm::SignatureScheme> {
-    BTreeSet::from([charms_teevm::SignatureScheme::Schnorr_Secp256k1])
+pub fn schnorr() -> BTreeSet<teevm_core::SignatureScheme> {
+    BTreeSet::from([teevm_core::SignatureScheme::Schnorr_Secp256k1])
 }

@@ -12,9 +12,9 @@ use charms_client::{
 };
 use charms_cardano_guest::{Pins, process};
 use charms_data::{NativeOutput, UtxoId};
-use charms_teevm::{SignatureScheme, types::CanisterError};
 use cml_chain::{Serialize as _, Value};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use teevm_core::{Error as CanisterError, SignatureScheme};
 
 use crate::{
     fixtures::*,

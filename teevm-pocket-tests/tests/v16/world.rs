@@ -9,18 +9,22 @@ use std::{
 
 use candid::Principal;
 use charms_client::{
-    SpellProverInput, is_correct_with_pins,
+    SpellProverInput,
+    attestation::{
+        PublicKeyAttestation,
+        test_support::{keygen_falcon_1024, sign_falcon_1024},
+    },
+    is_correct_with_pins,
     tx::{VerificationPins, to_serialized_pv},
 };
-use charms_data::util;
-use charms_teevm::{
-    SignatureScheme,
-    crypto::{immutable_vk, keygen_falcon_1024, sign_updatable_deploy, updatable_vk, verify_falcon_1024, wasm_hash},
-    pins::V16DeploymentPins,
-    types::{AttestationKeyResponse, CanisterError, PublicKeyAttestation, Signed},
-};
+use charms_data::{pins::V16DeploymentPins, util};
 use pallas_crypto::hash::Hasher;
 use rand_chacha_03::{ChaCha20Rng, rand_core::SeedableRng};
+use serde_bytes::ByteBuf;
+use teevm_core::{
+    AttestationKeyResponse, Error as CanisterError, SignatureScheme, Signed, module_hash,
+    signed_message, updatable_vk, verify_stdout,
+};
 use teevm_pocket_tests::{
     guests::{CardanoScripts, GuestBuilder, compile_cardano_validators, guests_target_dir},
     teevm::{HedgeStatus, Run, TeeVm, principal, wasm_from_env},
@@ -42,10 +46,7 @@ pub struct DevKey {
 impl DevKey {
     pub fn generate(seed: u64) -> Self {
         let (secret, public) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(seed));
-        Self {
-            secret: secret.to_vec(),
-            public,
-        }
+        Self { secret, public }
     }
 
     pub fn vk(&self) -> [u8; 32] {
@@ -54,9 +55,15 @@ impl DevKey {
 
     pub fn sign(&self, version: u32, wasm: &[u8], previous_hash: Option<[u8; 32]>) -> Signed {
         let mut rng = ChaCha20Rng::seed_from_u64(u64::from(version));
-        sign_updatable_deploy(&self.secret, &self.public, version, wasm, previous_hash, &mut rng)
-            .expect("the dev key signs")
-            .into()
+        let digest = signed_message(version, &module_hash(wasm), previous_hash.as_ref());
+        let signature = sign_falcon_1024(&self.secret, &digest, &mut rng).expect("the dev key signs");
+        Signed {
+            version,
+            signature_scheme: FALCON,
+            public_key: ByteBuf::from(self.public.clone()),
+            previous_hash: previous_hash.map(|h| ByteBuf::from(h.to_vec())),
+            signature: ByteBuf::from(signature),
+        }
     }
 }
 
@@ -161,7 +168,7 @@ impl World {
         // CARDANO_VKEY must exist before the guests that pin its hash, so CARDANO_VK starts as a
         // stub that cannot sign.
         let cardano_stub = GuestBuilder::new(target.join("stub"))
-            .build("charms-cardano-guest", "charms-cardano-guest-stub", None, keepalive)
+            .build("charms-cardano-guest", "charms-cardano-guest-stub", None, None, keepalive)
             .expect("the Cardano stub builds");
         let cardano_vk = dev.cardano.vk();
         let signed = dev.cardano.sign(1, &cardano_stub, None);
@@ -176,7 +183,6 @@ impl World {
 
         let mut pins = V16DeploymentPins {
             teevm_canister_id: Some(canister_id.as_slice().to_vec()),
-            attestation_key: Some(attestation_key.public_key.to_vec()),
             scrolls_bitcoin_vk: Some(dev.scrolls_bitcoin.vk()),
             scrolls_litecoin_vk: Some(dev.scrolls_litecoin.vk()),
             cardano_vk: Some(cardano_vk),
@@ -195,9 +201,15 @@ impl World {
         let builder = GuestBuilder::new(target);
         let spell_checker_pins = builder.write_pins("spell-checker", &pins).unwrap();
         let spell_checker = builder
-            .build("charms-spell-checker", "charms-spell-checker", Some(&spell_checker_pins), keepalive)
+            .build(
+                "charms-spell-checker",
+                "charms-spell-checker",
+                Some(&spell_checker_pins),
+                Some(attestation_key.public_key.as_slice()),
+                keepalive,
+            )
             .expect("the spell checker builds");
-        let spell_vk = immutable_vk(&spell_checker);
+        let spell_vk = module_hash(&spell_checker);
         let deployed = teevm.deploy_via_relay(&spell_checker, &spell_vk, None);
         assert_eq!(deployed.expect("the spell checker deploys").vk.as_slice(), spell_vk);
         let (falcon_pubkey, v16_key) = attested(&teevm, &spell_vk, &[0; 32], FALCON);
@@ -206,7 +218,7 @@ impl World {
         pins.v16_falcon_pubkey = Some(falcon_pubkey);
         let pins_file = builder.write_pins("chain-guests", &pins).unwrap();
         let build = |crate_dir: &str| {
-            (builder.build(crate_dir, crate_dir, Some(&pins_file), keepalive))
+            (builder.build(crate_dir, crate_dir, Some(&pins_file), None, keepalive))
                 .unwrap_or_else(|e| panic!("{crate_dir}: {e:#}"))
         };
         let guests = Guests {
@@ -219,7 +231,7 @@ impl World {
             spell_checker,
         };
 
-        let stub_hash = wasm_hash(&guests.cardano_stub);
+        let stub_hash = module_hash(&guests.cardano_stub);
         let replacement = dev.cardano.sign(2, &guests.cardano, Some(stub_hash));
         let replaced = teevm.deploy(user, &guests.cardano, &cardano_vk, Some(replacement));
         assert_eq!(replaced.expect("the Cardano guest replaces the stub").vk.as_slice(), cardano_vk);
@@ -239,7 +251,8 @@ impl World {
         let metadata_pubkey: [u8; 32] = metadata_pubkey.try_into().unwrap();
         pins.eth_verifier_pubkey = Some(eth_verifier_pubkey);
         pins.metadata_signer_v16_pubkey = Some(metadata_pubkey);
-        let verification = VerificationPins::from_deployment_pins(&pins);
+        let mut verification = VerificationPins::from_deployment_pins(&pins);
+        verification.test_attestation_key = Some(attestation_key.public_key.to_vec());
 
         Self {
             teevm: Mutex::new(teevm),
@@ -294,7 +307,7 @@ impl World {
         let public_values = to_serialized_pv(16, &input.self_spell_vk, &input.spell);
         assert_eq!(response.committed.as_slice(), public_values, "stdout is the public values");
         let proof = response.signatures[&FALCON].to_vec();
-        assert!(verify_falcon_1024(self.falcon_pubkey(), &public_values, &proof));
+        assert!(verify_stdout(FALCON, self.falcon_pubkey(), &public_values, &proof));
         (proof, run)
     }
 }
@@ -309,9 +322,16 @@ fn attested_key(
 ) -> (Vec<u8>, PublicKeyAttestation) {
     let response = (teevm.public_keys(caller, vk, signing_nonce, BTreeSet::from([scheme])))
         .unwrap_or_else(|e| panic!("public_keys failed: {e:?}"));
-    let attestation = PublicKeyAttestation::from(response);
+    let attestation = PublicKeyAttestation {
+        keys: response
+            .keys
+            .into_iter()
+            .map(|(scheme, key)| (scheme, key.into_vec()))
+            .collect(),
+        attestation: response.attestation.into_vec(),
+    };
     assert!(
-        attestation.verify(attestation_key, vk, signing_nonce, teevm.id.as_slice()),
+        attestation.verify_with_key(attestation_key, vk, signing_nonce, teevm.id.as_slice()),
         "the public_keys attestation verifies under the canister attestation key"
     );
     let key = attestation.key(scheme).expect("the requested key").to_vec();

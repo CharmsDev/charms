@@ -14,8 +14,8 @@ use charms_client::{
 };
 use charms_data::{Data, UtxoId, util};
 use charms_scrolls_guest_common::{ScrollsChain, ScrollsPins, verify_and_sighash};
-use charms_teevm::types::CanisterError;
 use sha2::{Digest, Sha256};
+use teevm_core::Error as CanisterError;
 
 use crate::{
     fixtures::*,

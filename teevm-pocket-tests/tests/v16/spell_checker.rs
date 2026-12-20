@@ -6,7 +6,7 @@ use charms_client::{
     SpellProverInput, is_correct_with_pins,
     tx::{EnchantedTx, Tx, to_serialized_pv},
 };
-use charms_teevm::crypto::verify_falcon_1024;
+use teevm_core::verify_stdout;
 
 use crate::{
     fixtures::*,
@@ -35,7 +35,7 @@ fn a_v16_proof_verifies_on_bitcoin_and_the_same_bytes_verify_on_litecoin() {
     ];
     for proven in bitcoin {
         let public_values = to_serialized_pv(16, &w.spell_vk, &proven.input.spell);
-        assert!(verify_falcon_1024(w.falcon_pubkey(), &public_values, &proven.proof));
+        assert!(verify_stdout(FALCON, w.falcon_pubkey(), &public_values, &proven.proof));
         assert_eq!(verifies(w, btc(proven.tx.clone())).unwrap(), proven.input.spell);
         assert_eq!(verifies(w, ltc(proven.tx.clone())).unwrap(), proven.input.spell);
     }
@@ -128,7 +128,7 @@ fn a_v16_prev_tx_committing_another_vk_fails_proof_verification() {
         let public_values = to_serialized_pv(16, &FOREIGN_VK, &foreign_input.spell);
         assert_eq!(response.committed.as_slice(), public_values, "it commits the foreign VK");
         let proof = response.signatures[&FALCON].to_vec();
-        assert!(verify_falcon_1024(w.falcon_pubkey(), &public_values, &proof));
+        assert!(verify_stdout(FALCON, w.falcon_pubkey(), &public_values, &proof));
         proof
     };
     let unsigned_source = {

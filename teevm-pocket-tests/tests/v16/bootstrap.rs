@@ -2,13 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use charms_teevm::{
-    SignatureScheme,
-    crypto::wasm_hash,
-    pins::V16DeploymentPins,
-    types::ModuleMetadata,
-};
+use charms_data::pins::V16DeploymentPins;
 use pallas_crypto::hash::Hasher;
+use teevm_core::{ModuleMetadata, SignatureScheme, module_hash};
 use teevm_pocket_tests::{guests::repo_root, hedge::check_value, teevm::HedgeState};
 
 use crate::world::{FALCON, HEDGE_SECRET, assert_refused, world};
@@ -85,7 +81,7 @@ fn cardano_vk_bootstraps_from_a_stub_that_cannot_sign() {
     };
     assert_eq!((version, signature_scheme), (2, FALCON));
     assert_eq!(public_key.as_slice(), w.dev.cardano.public);
-    let stub_hash = wasm_hash(&w.guests.cardano_stub);
+    let stub_hash = module_hash(&w.guests.cardano_stub);
     assert_eq!(previous_hash.map(|hash| hash.into_vec()), Some(stub_hash.to_vec()));
 
     let (vkey, _) = w.attested_key(&teevm, &cardano_vk, &[0; 32], SignatureScheme::Ed25519);

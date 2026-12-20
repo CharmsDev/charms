@@ -3,14 +3,10 @@
 use bitcoin::key::XOnlyPublicKey;
 use candid::Principal;
 use charms_data::util;
-use charms_teevm::{
-    SignatureScheme, TeeVmError,
-    client::TeeVmClient,
-    crypto::{FROZEN_VERSION, wasm_hash},
-    types::{CanisterError, DeployResult, ModuleMetadata, Signed},
-};
-use ic_agent::Agent;
 use serde_bytes::ByteBuf;
+use teevm_core::{
+    DeployResult, Error as CanisterError, ModuleMetadata, SignatureScheme, Signed, module_hash,
+};
 use teevm_pocket_tests::{guests::with_custom_section, teevm::TeeVm};
 
 use crate::{
@@ -20,6 +16,7 @@ use crate::{
 };
 
 const SECTION: &str = "teevm-pocket-tests";
+const FROZEN_VERSION: u32 = u32::MAX;
 
 fn invalid(result: DeployResult, message: &str) {
     match result {
@@ -53,7 +50,7 @@ fn the_spell_checker_deploys_once_and_is_never_replaced() {
     let forbidden = "signed is not allowed for an immutable module";
     invalid(teevm.deploy_via_relay(wasm, &w.spell_vk, Some(signed)), forbidden);
     let other = with_custom_section(wasm, SECTION, b"replacement");
-    let signed = w.dev.metadata.sign(2, &other, Some(wasm_hash(wasm)));
+    let signed = w.dev.metadata.sign(2, &other, Some(module_hash(wasm)));
     invalid(teevm.deploy_via_relay(&other, &w.spell_vk, Some(signed)), forbidden);
     invalid(
         teevm.deploy_via_relay(&other, &w.spell_vk, None),
@@ -84,14 +81,14 @@ fn f6_replacement_keeps_each_guests_vk_and_runtime_keys() {
         assert_eq!(version_of(&teevm, &vk), 1, "{name} starts at version 1");
 
         let equal = with_custom_section(original, SECTION, b"equal version");
-        let signed = dev.sign(1, &equal, Some(wasm_hash(original)));
+        let signed = dev.sign(1, &equal, Some(module_hash(original)));
         let deployed = teevm.deploy(w.user, &equal, &vk, Some(signed)).unwrap();
         assert_eq!(deployed.vk.as_slice(), vk);
         assert_eq!(version_of(&teevm, &vk), 1);
         assert_eq!(schnorr_key(w, &teevm, &vk, &nonce), runtime_key, "{name}");
 
         let higher = with_custom_section(original, SECTION, b"higher version");
-        let signed = dev.sign(2, &higher, Some(wasm_hash(&equal)));
+        let signed = dev.sign(2, &higher, Some(module_hash(&equal)));
         let deployed = teevm.deploy(w.user, &higher, &vk, Some(signed)).unwrap();
         assert_eq!(deployed.vk.as_slice(), vk);
         assert_eq!(version_of(&teevm, &vk), 2);
@@ -148,8 +145,8 @@ fn cardano_vk_refuses_every_deploy_f6_does_not_allow() {
     let teevm = w.teevm();
     let vk = w.dev.cardano.vk();
     let current = &w.guests.cardano;
-    let current_hash = wasm_hash(current);
-    let stub_hash = wasm_hash(&w.guests.cardano_stub);
+    let current_hash = module_hash(current);
+    let stub_hash = module_hash(&w.guests.cardano_stub);
     let next = with_custom_section(current, SECTION, b"refused");
     let before = teevm.module_metadata(&vk).unwrap();
     let probe_credits = teevm.credits(w.probe);
@@ -227,14 +224,14 @@ fn a_frozen_module_takes_no_further_deploy() {
     let first = &w.guests.cardano_stub;
     teevm.deploy(w.user, first, &vk, Some(dev.sign(1, first, None))).unwrap();
     let frozen = with_custom_section(first, SECTION, b"frozen");
-    let signed = dev.sign(FROZEN_VERSION, &frozen, Some(wasm_hash(first)));
+    let signed = dev.sign(FROZEN_VERSION, &frozen, Some(module_hash(first)));
     teevm.deploy(w.user, &frozen, &vk, Some(signed)).unwrap();
     assert_eq!(version_of(&teevm, &vk), FROZEN_VERSION);
 
     let later = with_custom_section(first, SECTION, b"after the freeze");
     let probe_credits = teevm.credits(w.probe);
     for version in [FROZEN_VERSION, 2] {
-        let signed = dev.sign(version, &later, Some(wasm_hash(&frozen)));
+        let signed = dev.sign(version, &later, Some(module_hash(&frozen)));
         invalid(
             teevm.deploy(w.probe, &later, &vk, Some(signed)),
             "updatable module is frozen",
@@ -257,8 +254,4 @@ fn anonymous_callers_are_refused() {
     assert_eq!(keys, Err(refused.clone()));
     let prepared = teevm.prepare(anonymous, &w.spell_vk, &[7; 32]).unwrap_err();
     assert_eq!(prepared.error, refused);
-
-    let agent = Agent::builder().with_url("http://127.0.0.1:1").build().unwrap();
-    let client = TeeVmClient::new(agent, teevm.id);
-    assert!(matches!(client, Err(TeeVmError::AnonymousCallerNotAllowed)));
 }
