@@ -141,20 +141,55 @@ stage-cli: build-component
     cp -R app-template "$dest/charms-app-template"
     install -m 644 "$target_dir/wasm32-wasip3/debug/charms_cli.wasm" "$dest/charms.wasm"
 
-# Install the test-profile charms wrapper and charms.wasm to ~/.cargo/bin.
+# Install the test-profile charms wrapper and charms.wasm as a user-local app.
 [group: 'build']
 install: stage-cli
     #!/bin/sh
     set -eu
     target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-    mkdir -p "$HOME/.cargo/bin"
-    install -m 755 bin/charms "$HOME/.cargo/bin/charms"
-    install -m 755 bin/charms-app-new "$HOME/.cargo/bin/charms-app-new"
-    install -m 755 bin/charms-app-build "$HOME/.cargo/bin/charms-app-build"
-    install -m 755 bin/charms-package-name "$HOME/.cargo/bin/charms-package-name"
+    data_home=${XDG_DATA_HOME:-}
+    case $data_home in
+        /*) ;;
+        *) data_home=$HOME/.local/share ;;
+    esac
+    data_dir=$data_home/charms
+    bin_dir=$HOME/.local/bin
+    mkdir -p "$data_dir" "$bin_dir"
+    install -m 755 bin/charms "$data_dir/charms"
+    install -m 755 bin/charms-app-new "$data_dir/charms-app-new"
+    install -m 755 bin/charms-app-build "$data_dir/charms-app-build"
+    install -m 755 bin/charms-package-name "$data_dir/charms-package-name"
+    rm -rf "$data_dir/charms-app-template"
+    cp -R app-template "$data_dir/charms-app-template"
+    install -m 644 "$target_dir/wasm32-wasip3/debug/charms_cli.wasm" "$data_dir/charms.wasm"
+    ln -sfn "$data_dir/charms" "$bin_dir/charms"
+    rm -f "$HOME/.cargo/bin/charms" \
+        "$HOME/.cargo/bin/charms.wasm" \
+        "$HOME/.cargo/bin/charms-app-new" \
+        "$HOME/.cargo/bin/charms-app-build" \
+        "$HOME/.cargo/bin/charms-package-name"
     rm -rf "$HOME/.cargo/bin/charms-app-template"
-    cp -R app-template "$HOME/.cargo/bin/charms-app-template"
-    install -m 644 "$target_dir/wasm32-wasip3/debug/charms_cli.wasm" "$HOME/.cargo/bin/charms.wasm"
+
+# Remove the user-local charms install and leftover ~/.cargo/bin copies.
+[group: 'build']
+uninstall:
+    #!/bin/sh
+    set -eu
+    data_home=${XDG_DATA_HOME:-}
+    case $data_home in
+        /*) ;;
+        *) data_home=$HOME/.local/share ;;
+    esac
+    if [ -L "$HOME/.local/bin/charms" ]; then
+        rm -f "$HOME/.local/bin/charms"
+    fi
+    rm -rf "$data_home/charms"
+    rm -f "$HOME/.cargo/bin/charms" \
+        "$HOME/.cargo/bin/charms.wasm" \
+        "$HOME/.cargo/bin/charms-app-new" \
+        "$HOME/.cargo/bin/charms-app-build" \
+        "$HOME/.cargo/bin/charms-package-name"
+    rm -rf "$HOME/.cargo/bin/charms-app-template"
 
 # Seven teeVM guest modules. Fails when a module is over 10 MiB.
 [group: 'build']
