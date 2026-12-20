@@ -31,7 +31,7 @@ bincode = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
 # `default-features = false` lets charms-spell-checker leave `validate` off.
 charms-app-runner = { path = "../charms-app-runner", version = "16.0.0", default-features = false }
-charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
+charms-data = { path = "../charms-data", version = "16.0.0" }
 cml-chain = { workspace = true, default-features = false }
 cml-core = { workspace = true, default-features = false }
 ed25519-dalek = { workspace = true }
@@ -43,6 +43,7 @@ pallas-codec = { workspace = true }
 pallas-crypto = { workspace = true }
 scrypt = { version = "0.12.0", optional = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 serde_with = { version = "3.25.0", features = ["hex", "base64"] }
 sha2 = { workspace = true }
 sha3 = { version = "0.10.9" }
@@ -55,12 +56,11 @@ uplc = { version = "=1.1.23" }
 [dev-dependencies]
 ark-ec = { workspace = true }
 bitcoinconsensus = "0.106.0"
-charms-data = { path = "../charms-data", version = "16.0.0", features = ["test", "v16-pins"] }
+charms-data = { path = "../charms-data", version = "16.0.0", features = ["test"] }
 ciborium = { workspace = true }
 fn-dsa = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 rand_chacha = "0.3.1"
-serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 test-strategy = { workspace = true }

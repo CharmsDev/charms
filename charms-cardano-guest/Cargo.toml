@@ -20,14 +20,14 @@ path = "src/stub.rs"
 [dependencies]
 anyhow = "1.0.105"
 charms-client = { path = "../charms-client", default-features = false }
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-data = { path = "../charms-data" }
 cml-chain = { version = "6.2.0", default-features = false }
 cml-core = { version = "6.2.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_with = "3.25.0"
 
 [build-dependencies]
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-client = { path = "../charms-client", default-features = false }
 serde_json = "1.0"
 
 [dev-dependencies]

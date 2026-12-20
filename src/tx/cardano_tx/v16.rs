@@ -12,9 +12,10 @@ use charms_client::{
         original_tx_body_hash_from_raw, tx_hash, tx_id, v16_script_for_vk,
     },
     charms,
+    pins::V16DeploymentPins,
     tx::Tx,
 };
-use charms_data::{App, B32, NFT, TOKEN, TxId, UtxoId, pins::V16DeploymentPins, util};
+use charms_data::{App, B32, NFT, TOKEN, TxId, UtxoId, util};
 use teevm_core::SignatureScheme;
 use cml_chain::{
     Deserialize as _, PolicyId, Serialize as _, Value,

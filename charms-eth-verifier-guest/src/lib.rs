@@ -4,8 +4,10 @@
 #![warn(missing_docs)]
 
 use anyhow::{Context, ensure};
-use charms_client::{attestation::FALCON_1024_SIG_LEN, ethereum_tx::eth_verifier_digest};
-use charms_data::{pins::V16DeploymentPins, util};
+use charms_client::{
+    attestation::FALCON_1024_SIG_LEN, ethereum_tx::eth_verifier_digest, pins::V16DeploymentPins,
+};
+use charms_data::util;
 use serde::{Deserialize, Serialize};
 use serde_with::{Bytes, serde_as};
 use teevm_core::{SignatureScheme, verify_stdout};

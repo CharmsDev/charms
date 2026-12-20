@@ -8,9 +8,10 @@ use charms_client::{
     attestation::PublicKeyAttestation,
     ethereum_tx::eth_verifier_digest,
     is_correct_with_pins,
+    pins::V16DeploymentPins,
     tx::{Tx, extract_spell_for_display, to_serialized_pv},
 };
-use charms_data::{pins::V16DeploymentPins, util};
+use charms_data::util;
 #[cfg(any(feature = "teevm", test))]
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::{Deserialize, Serialize};

@@ -13,13 +13,13 @@ publish = false
 anyhow = "1.0.105"
 bitcoin = "0.32"
 charms-client = { path = "../charms-client", default-features = false, features = ["pre-v16-groth16"] }
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-data = { path = "../charms-data" }
 hex = "0.4.3"
 serde = { version = "1.0", features = ["derive"] }
 sha3 = "0.10.9"
 
 [build-dependencies]
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-client = { path = "../charms-client", default-features = false }
 serde_json = "1.0"
 
 [dev-dependencies]

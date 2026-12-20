@@ -11,9 +11,10 @@ use crate::{
     ethereum_tx::{ETHEREUM_FINALITY, EthereumTx},
     finality::FinalityVkeys,
     litecoin_tx::LitecoinCarried,
+    pins::V16DeploymentPins,
 };
 use anyhow::{anyhow, bail, ensure};
-use charms_data::{NativeOutput, TxId, UtxoId, pins::V16DeploymentPins, util};
+use charms_data::{NativeOutput, TxId, UtxoId, util};
 use enum_dispatch::enum_dispatch;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

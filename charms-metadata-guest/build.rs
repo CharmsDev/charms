@@ -1,6 +1,6 @@
 //! Compiles the metadata guest deployment pins.
 
-use charms_data::pins::{PINS_FILE_ENV, V16DeploymentPins};
+use charms_client::pins::{PINS_FILE_ENV, V16DeploymentPins};
 use serde_json::Value;
 use std::{env, fs, path::Path};
 

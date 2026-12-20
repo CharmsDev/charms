@@ -12,9 +12,10 @@ use charms_client::{
     bitcoin_tx::BitcoinTx,
     ethereum_tx::metadata_v16_digest,
     finality::{bitcoin_finality_message, verify_ed25519_finality},
+    pins::V16DeploymentPins,
     tx::{EnchantedTx, Tx, VerificationPins},
 };
-use charms_data::{App, pins::V16DeploymentPins, util};
+use charms_data::{App, util};
 use metadata::{app_key, created_reference, metadata_from, metadata_hash, reference_nft};
 use serde::{Deserialize, Serialize};
 

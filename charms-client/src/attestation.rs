@@ -281,18 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn pins_constants_match_teevm_core() {
-        assert_eq!(
-            charms_data::pins::MAINNET_TEEVM_CANISTER_ID.as_slice(),
-            teevm_core::MAINNET_TEEVM_PRINCIPAL.as_slice()
-        );
-        assert_eq!(
-            charms_data::pins::FALCON_1024_PUBKEY_LEN,
-            teevm_core::ATTESTATION_KEY_LEN
-        );
-    }
-
-    #[test]
     fn verify_checks_pinned_key_and_test_key_binds_inputs() {
         let mut rng = ChaCha20Rng::seed_from_u64(99);
         let (sk, pk) = keygen_falcon_1024(&mut rng);

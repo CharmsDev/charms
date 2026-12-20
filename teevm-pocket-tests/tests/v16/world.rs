@@ -15,9 +15,10 @@ use charms_client::{
         test_support::{keygen_falcon_1024, sign_falcon_1024},
     },
     is_correct_with_pins,
+    pins::V16DeploymentPins,
     tx::{VerificationPins, to_serialized_pv},
 };
-use charms_data::{pins::V16DeploymentPins, util};
+use charms_data::util;
 use pallas_crypto::hash::Hasher;
 use rand_chacha_03::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;

@@ -1,6 +1,6 @@
 //! Compiles the spell-checker deployment pins. `SPELL_VK` and `V16_FALCON_PUBKEY` stay out.
 
-use charms_data::pins::{PINS_FILE_ENV, V16DeploymentPins};
+use charms_client::pins::{PINS_FILE_ENV, V16DeploymentPins};
 use serde_json::Value;
 use std::{env, fs, path::Path};
 

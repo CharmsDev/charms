@@ -22,14 +22,14 @@ test-overrides = ["charms-client/test-overrides"]
 
 [dependencies]
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate"] }
-charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
+charms-data = { path = "../charms-data", version = "16.0.0" }
 serde_json = { workspace = true }
 
 [target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
 wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros"], optional = true }
 
 [build-dependencies]
-charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false }
 serde_json = { workspace = true }
 
 [dev-dependencies]

@@ -9,13 +9,14 @@ use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, XOnlyPublicKey, consensus::
 use charms_client::{
     CURRENT_VERSION,
     bitcoin_tx::{BitcoinTx, LitecoinTx, parse_spell_and_proof_from_op_return},
+    pins::V16DeploymentPins,
     scrolls::{
         ScrollsSpendInput, extract_coinbase_height, scrolls_p2tr_script_pubkey,
         scrolls_tapscript_sighash,
     },
     tx::{EnchantedTx, Tx, VerificationPins},
 };
-use charms_data::{pins::V16DeploymentPins, util};
+use charms_data::util;
 
 /// Fixtures for Scrolls guest tests.
 #[cfg(any(test, feature = "test-support"))]
