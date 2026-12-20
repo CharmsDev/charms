@@ -21,7 +21,7 @@ use charms::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
     test,
     all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
 ))]
-use charms_teevm::pins::V16DeploymentPins;
+use charms_data::pins::V16DeploymentPins;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
 #[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 use teevm_wasi_p3::Config;

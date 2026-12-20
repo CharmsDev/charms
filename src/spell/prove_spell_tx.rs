@@ -238,7 +238,7 @@ pub(crate) mod tests {
     use charms_data::{
         App, AppSignature, B32, Data, NativeOutput, TOKEN, TxId, UtxoId, VersionedApp,
     };
-    use charms_teevm::crypto::FALCON_1024_SIG_LEN;
+    use charms_client::attestation::FALCON_1024_SIG_LEN;
     use cml_chain::{
         Value,
         address::EnterpriseAddress,

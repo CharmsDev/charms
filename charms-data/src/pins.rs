@@ -3,13 +3,11 @@
 
 use std::collections::BTreeSet;
 
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{hex::Hex, serde_as};
-
-use crate::{
-    TeeVmError, crypto::FALCON_1024_PUBKEY_LEN, types::PRODUCTION_TEEVM_CANISTER_ID_BYTES,
-};
+use teevm_core::{ATTESTATION_KEY_LEN, MAINNET_TEEVM_PRINCIPAL};
 
 /// Path of a JSON file holding [`V16DeploymentPins`].
 pub const PINS_FILE_ENV: &str = "CHARMS_V16_PINS_FILE";
@@ -17,16 +15,17 @@ pub const PINS_FILE_ENV: &str = "CHARMS_V16_PINS_FILE";
 pub const PIN_ENV_PREFIX: &str = "CHARMS_V16_";
 
 /// Byte fields are hex strings in JSON.
+///
+/// The teeVM attestation key is not part of this struct: `teevm-core` pins it at compile time
+/// as `PINNED_ATTESTATION_KEY` (defaulting to `MAINNET_ATTESTATION_KEY`, overridden in
+/// `test-overrides` builds via `TEEVM_ATTESTATION_KEY`).
 #[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct V16DeploymentPins {
-    /// Canonical principal bytes. `None` means [`PRODUCTION_TEEVM_CANISTER_ID_BYTES`].
+    /// Canonical principal bytes. `None` means `teevm_core::MAINNET_TEEVM_PRINCIPAL`.
     #[serde_as(as = "Option<Hex>")]
     pub teevm_canister_id: Option<Vec<u8>>,
-    /// Falcon-1024 canister attestation key. `None` until pinned.
-    #[serde_as(as = "Option<Hex>")]
-    pub attestation_key: Option<Vec<u8>>,
     /// Verification key of the immutable v16 spell checker. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub spell_vk: Option<[u8; 32]>,
@@ -82,13 +81,13 @@ pub struct V16DeploymentPins {
 
 impl V16DeploymentPins {
     /// Parses a JSON object of hex-encoded pins. Unknown fields are rejected.
-    pub fn from_json(json: &str) -> Result<Self, TeeVmError> {
+    pub fn from_json(json: &str) -> Result<Self> {
         Self::from_fields(parse_object(json)?)
     }
 
     /// Reads the [`PINS_FILE_ENV`] file when set, then applies `CHARMS_V16_<FIELD>` hex
     /// overrides. A build script passes `|name| std::env::var(name).ok()`.
-    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self, TeeVmError> {
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let mut fields = match env(PINS_FILE_ENV) {
             Some(path) => parse_object(
                 &std::fs::read_to_string(&path).map_err(|e| invalid(format!("{path}: {e}")))?,
@@ -104,14 +103,14 @@ impl V16DeploymentPins {
     }
 
     /// Canonical principal bytes of the teeVM canister. Unset pins use
-    /// [`PRODUCTION_TEEVM_CANISTER_ID_BYTES`].
+    /// `teevm_core::MAINNET_TEEVM_PRINCIPAL`.
     pub fn teevm_canister_id(&self) -> &[u8] {
         self.teevm_canister_id
             .as_deref()
-            .unwrap_or(PRODUCTION_TEEVM_CANISTER_ID_BYTES)
+            .unwrap_or(MAINNET_TEEVM_PRINCIPAL.as_slice())
     }
 
-    fn from_fields(fields: Map<String, Value>) -> Result<Self, TeeVmError> {
+    fn from_fields(fields: Map<String, Value>) -> Result<Self> {
         let pins: Self = serde_json::from_value(Value::Object(fields)).map_err(invalid)?;
         if pins
             .teevm_canister_id
@@ -120,18 +119,14 @@ impl V16DeploymentPins {
         {
             return Err(invalid("teevm_canister_id must be 1 to 29 principal bytes"));
         }
-        for (name, key) in [
-            ("attestation_key", &pins.attestation_key),
-            ("v16_falcon_pubkey", &pins.v16_falcon_pubkey),
-        ] {
-            if key
-                .as_ref()
-                .is_some_and(|key| key.len() != FALCON_1024_PUBKEY_LEN)
-            {
-                return Err(invalid(format!(
-                    "{name} must be {FALCON_1024_PUBKEY_LEN} bytes"
-                )));
-            }
+        if pins
+            .v16_falcon_pubkey
+            .as_ref()
+            .is_some_and(|key| key.len() != ATTESTATION_KEY_LEN)
+        {
+            return Err(invalid(format!(
+                "v16_falcon_pubkey must be {ATTESTATION_KEY_LEN} bytes"
+            )));
         }
         let vks: Vec<_> = [
             pins.spell_vk,
@@ -152,7 +147,7 @@ impl V16DeploymentPins {
 }
 
 /// Derived struct deserialization also accepts a JSON array, so the object shape is checked here.
-fn parse_object(json: &str) -> Result<Map<String, Value>, TeeVmError> {
+fn parse_object(json: &str) -> Result<Map<String, Value>> {
     match serde_json::from_str(json).map_err(invalid)? {
         Value::Object(fields) => Ok(fields),
         _ => Err(invalid("pins must be a JSON object")),
@@ -166,8 +161,8 @@ fn field_names() -> Vec<String> {
     }
 }
 
-fn invalid(reason: impl ToString) -> TeeVmError {
-    TeeVmError::InvalidPins(reason.to_string())
+fn invalid(reason: impl ToString) -> anyhow::Error {
+    anyhow!("invalid deployment pins: {}", reason.to_string())
 }
 
 #[cfg(test)]
@@ -181,9 +176,8 @@ mod tests {
     fn full_pins() -> V16DeploymentPins {
         V16DeploymentPins {
             teevm_canister_id: Some(vec![0, 0, 0, 0, 2, 0, 0, 7, 1, 1]),
-            attestation_key: Some(vec![0x0a; FALCON_1024_PUBKEY_LEN]),
             spell_vk: Some([1; 32]),
-            v16_falcon_pubkey: Some(vec![0x0b; FALCON_1024_PUBKEY_LEN]),
+            v16_falcon_pubkey: Some(vec![0x0b; ATTESTATION_KEY_LEN]),
             scrolls_bitcoin_vk: Some([2; 32]),
             scrolls_litecoin_vk: Some([3; 32]),
             cardano_vk: Some([4; 32]),
@@ -217,7 +211,7 @@ mod tests {
     fn unset_pins_use_the_production_canister() {
         let pins = V16DeploymentPins::from_json("{}").unwrap();
         assert_eq!(pins, V16DeploymentPins::default());
-        assert_eq!(pins.teevm_canister_id(), PRODUCTION_TEEVM_CANISTER_ID_BYTES);
+        assert_eq!(pins.teevm_canister_id(), MAINNET_TEEVM_PRINCIPAL.as_slice());
     }
 
     #[test]
@@ -236,21 +230,18 @@ mod tests {
         for json in [
             json!([]),
             json!({ "spell_vkey": "01".repeat(32) }),
+            json!({ "attestation_key": "01".repeat(ATTESTATION_KEY_LEN) }),
             json!({ "spell_vk": "01".repeat(31) }),
             json!({ "spell_vk": "zz".repeat(32) }),
             json!({ "cardano_vkey_hash": "01".repeat(32) }),
             json!({ "teevm_canister_id": "" }),
             json!({ "teevm_canister_id": "01".repeat(30) }),
-            json!({ "attestation_key": "01".repeat(FALCON_1024_PUBKEY_LEN - 1) }),
             json!({ "v16_falcon_pubkey": "01".repeat(32) }),
             json!({ "spell_vk": "01".repeat(32), "metadata_vk": "01".repeat(32) }),
             json!({ "scrolls_bitcoin_vk": "02".repeat(32), "scrolls_litecoin_vk": "02".repeat(32) }),
         ] {
             assert!(
-                matches!(
-                    V16DeploymentPins::from_json(&json.to_string()),
-                    Err(TeeVmError::InvalidPins(_))
-                ),
+                V16DeploymentPins::from_json(&json.to_string()).is_err(),
                 "{json}"
             );
         }
@@ -276,7 +267,7 @@ mod tests {
     #[test]
     fn env_overrides_take_precedence_over_the_pins_file() {
         let file = temp_file(
-            "charms-teevm-pins",
+            "charms-v16-pins",
             &json!({ "spell_vk": "01".repeat(32), "metadata_vk": "02".repeat(32) }).to_string(),
         );
         let pins = V16DeploymentPins::from_env(env(vec![
@@ -297,22 +288,22 @@ mod tests {
                 ..Default::default()
             }
         );
-        assert!(matches!(duplicate, Err(TeeVmError::InvalidPins(_))));
+        assert!(duplicate.is_err());
     }
 
     #[test]
     fn unreadable_or_non_object_pins_file_is_rejected() {
-        let file = temp_file("charms-teevm-pins-array", "[]");
+        let file = temp_file("charms-v16-pins-array", "[]");
         let array = V16DeploymentPins::from_env(env(vec![(
             PINS_FILE_ENV.into(),
             file.display().to_string(),
         )]));
         std::fs::remove_file(&file).unwrap();
-        assert!(matches!(array, Err(TeeVmError::InvalidPins(_))));
+        assert!(array.is_err());
         let missing = V16DeploymentPins::from_env(env(vec![(
             PINS_FILE_ENV.into(),
             file.display().to_string(),
         )]));
-        assert!(matches!(missing, Err(TeeVmError::InvalidPins(_))));
+        assert!(missing.is_err());
     }
 }

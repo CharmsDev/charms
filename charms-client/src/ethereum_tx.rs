@@ -2,13 +2,13 @@
 
 use crate::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, V15,
+    attestation::FALCON_1024_SIG_LEN,
     finality::verify_ed25519_finality,
     tx::{self, EnchantedTx, Tx, VerificationPins},
     utxo_id_hash_with_nonce,
 };
 use anyhow::{Context, ensure};
 use charms_data::{App, B32, Data, NFT, NativeOutput, TOKEN, TxId, UtxoId, VersionedApp, util};
-use charms_teevm::crypto::FALCON_1024_SIG_LEN;
 use hex_literal::hex;
 use serde::{Deserialize, Serialize};
 use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};

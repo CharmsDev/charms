@@ -2,9 +2,9 @@
 
 use crate::spell::prove::{SealedRun, TeeVmTransport};
 use anyhow::{Context, anyhow};
-use charms_teevm::{SignatureScheme, types::PublicKeyAttestation};
-use std::collections::{BTreeMap, BTreeSet};
-use teevm_core::RunOptions;
+use charms_client::attestation::PublicKeyAttestation;
+use std::collections::BTreeSet;
+use teevm_core::{RunOptions, SignatureScheme};
 use teevm_wasi_p3::{Identity, Session};
 
 /// teeVM session that implements [`TeeVmTransport`].
@@ -36,7 +36,7 @@ impl TeeVmTransport for SessionTransport {
         signing_nonce: &[u8; 32],
         schemes: BTreeSet<SignatureScheme>,
     ) -> anyhow::Result<PublicKeyAttestation> {
-        let schemes = schemes.into_iter().map(to_core_scheme).collect::<Vec<_>>();
+        let schemes: Vec<SignatureScheme> = schemes.into_iter().collect();
         let keys = self
             .session
             .public_keys(vk, signing_nonce, &schemes)
@@ -44,7 +44,7 @@ impl TeeVmTransport for SessionTransport {
             .map_err(|e| anyhow!("{e}"))
             .context(crate::spell::prove::TEEVM_CALL_FAILED)?;
         Ok(PublicKeyAttestation {
-            keys: from_core_keys(keys.keys),
+            keys: keys.keys,
             attestation: keys.attestation,
         })
     }
@@ -62,7 +62,7 @@ impl TeeVmTransport for SessionTransport {
             signing_nonce: Some(
                 teevm_core::SigningNonce::parse(signing_nonce).map_err(|e| anyhow!("{e}"))?,
             ),
-            schemes: Some(schemes.iter().copied().map(to_core_scheme).collect()),
+            schemes: Some(schemes),
             expected_stdout: committed,
         };
         let output = self
@@ -73,36 +73,7 @@ impl TeeVmTransport for SessionTransport {
             .context(crate::spell::prove::TEEVM_CALL_FAILED)?;
         Ok(SealedRun {
             committed: output.committed,
-            signatures: from_core_keys(output.signatures),
+            signatures: output.signatures,
         })
     }
-}
-
-fn to_core_scheme(scheme: SignatureScheme) -> teevm_core::SignatureScheme {
-    match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => teevm_core::SignatureScheme::Ecdsa_Secp256k1,
-        SignatureScheme::Schnorr_Secp256k1 => teevm_core::SignatureScheme::Schnorr_Secp256k1,
-        SignatureScheme::Ed25519 => teevm_core::SignatureScheme::Ed25519,
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => teevm_core::SignatureScheme::Fn_Dsa_1024_V0_4_0,
-    }
-}
-
-fn from_core_keys(
-    keys: BTreeMap<teevm_core::SignatureScheme, Vec<u8>>,
-) -> BTreeMap<SignatureScheme, Vec<u8>> {
-    keys.into_iter()
-        .map(|(scheme, bytes)| {
-            let scheme = match scheme {
-                teevm_core::SignatureScheme::Ecdsa_Secp256k1 => SignatureScheme::Ecdsa_Secp256k1,
-                teevm_core::SignatureScheme::Schnorr_Secp256k1 => {
-                    SignatureScheme::Schnorr_Secp256k1
-                }
-                teevm_core::SignatureScheme::Ed25519 => SignatureScheme::Ed25519,
-                teevm_core::SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
-                    SignatureScheme::Fn_Dsa_1024_V0_4_0
-                }
-            };
-            (scheme, bytes)
-        })
-        .collect()
 }

@@ -14,8 +14,8 @@ use charms_client::{
     charms,
     tx::Tx,
 };
-use charms_data::{App, B32, NFT, TOKEN, TxId, UtxoId, util};
-use charms_teevm::{SignatureScheme, pins::V16DeploymentPins};
+use charms_data::{App, B32, NFT, TOKEN, TxId, UtxoId, pins::V16DeploymentPins, util};
+use teevm_core::SignatureScheme;
 use cml_chain::{
     Deserialize as _, PolicyId, Serialize as _, Value,
     address::{Address, EnterpriseAddress},
@@ -679,11 +679,11 @@ mod tests {
     use bitcoin::secp256k1::rand::{SeedableRng, rngs::StdRng};
     use charms_client::{
         CURRENT_VERSION, NormalizedCharms, VerificationPins,
+        attestation::test_support::sign_falcon_1024,
         cardano_tx::{CardanoTx, PRE_V16_BURN_SCRIPT_HASH},
         tx::{EnchantedTx, by_txid, to_serialized_pv},
     };
     use charms_data::{Data, NativeOutput};
-    use charms_teevm::crypto::sign_falcon_1024;
 
     const SPELL_VK: [u8; 32] = [0x51; 32];
     const ADA: u64 = 1_000_000;

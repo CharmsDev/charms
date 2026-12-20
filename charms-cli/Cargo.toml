@@ -32,13 +32,13 @@ pallas-crypto = { workspace = true }
 secp256k1 = { version = "0.29", features = ["std"] }
 charms-app-runner = { path = "../charms-app-runner", version = "16.0.0" }
 charms-client = { path = "../charms-client", version = "16.0.0" }
-charms-data = { path = "../charms-data", version = "16.0.0" }
-charms-teevm = { path = "../charms-teevm", version = "16.0.0", features = ["candid"] }
+charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
 charms-verifier = { path = "../charms-verifier", version = "16.0.0" }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = { version = "4.6.12" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ed25519-dalek = { workspace = true, features = ["pkcs8", "pem"] }
+fn-dsa = { workspace = true }
 hex = { workspace = true }
 k256 = { version = "0.13", features = ["ecdsa", "pem"] }
 serde = { workspace = true, features = ["derive"] }
@@ -46,6 +46,7 @@ serde_bytes = { version = "0.11" }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
+teevm-core = { workspace = true, features = ["prove"] }
 toml = { version = "1.2.3" }
 tracing = { workspace = true }
 tracing-forest = { version = "0.3.1" }
@@ -53,11 +54,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wasip3 = { version = "=0.12.0", optional = true }
 
 [target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
-teevm-wasi-p3 = { git = "https://github.com/teevm/teevm", rev = "6ad15e995fc3ffdd7e29f072e370c011d79b770d", default-features = false }
+teevm-wasi-p3 = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 charms = { path = "..", version = "16.0.0", default-features = false, features = ["pre-v16-groth16", "test-helpers"] }
-charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
+charms-client = { path = "../charms-client", version = "16.0.0", features = ["test-support"] }
 ed25519-dalek = { workspace = true, features = ["pkcs8", "pem"] }
 k256 = { version = "0.13", features = ["ecdsa", "pem"] }
 p256 = { version = "0.13", features = ["ecdsa", "pem"] }

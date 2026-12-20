@@ -5,6 +5,7 @@ use crate::{
     V3_SPELL_VK, V4, V4_SPELL_VK, V5, V5_SPELL_VK, V6, V6_SPELL_VK, V7, V7_SPELL_VK, V8,
     V8_SPELL_VK, V9, V9_SPELL_VK, V10, V10_SPELL_VK, V11, V11_SPELL_VK, V12, V12_SPELL_VK, V13,
     V13_SPELL_VK, V14, V14_SPELL_VK, V15, V15_SPELL_VK,
+    attestation::{FALCON_1024_SIG_LEN, PublicKeyAttestation},
     bitcoin_tx::{self, BitcoinTx, LitecoinTx},
     cardano_tx::{CardanoTx, PRE_V16_BURN_SCRIPT_HASH},
     ethereum_tx::{ETHEREUM_FINALITY, EthereumTx},
@@ -12,16 +13,12 @@ use crate::{
     litecoin_tx::LitecoinCarried,
 };
 use anyhow::{anyhow, bail, ensure};
-use charms_data::{NativeOutput, TxId, UtxoId, util};
-use charms_teevm::{
-    crypto::{FALCON_1024_SIG_LEN, verify_falcon_1024},
-    pins::V16DeploymentPins,
-    types::PRODUCTION_TEEVM_CANISTER_ID_BYTES,
-};
+use charms_data::{NativeOutput, TxId, UtxoId, pins::V16DeploymentPins, util};
 use enum_dispatch::enum_dispatch;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use strum::{AsRefStr, EnumDiscriminants, EnumString};
+use teevm_core::{MAINNET_TEEVM_PRINCIPAL, SignatureScheme, verify_stdout};
 use thiserror::Error;
 
 /// Returned by [`spell_vk`] and [`groth16_vk`] when the requested spell version
@@ -44,8 +41,10 @@ pub struct UnsupportedSpellVersion(
 pub struct VerificationPins {
     /// teeVM canister id that attestations must name.
     pub teevm_canister_id: Vec<u8>,
-    /// teeVM attestation public key. Empty means attestations fail closed.
-    pub attestation_key: Vec<u8>,
+    /// Runtime test attestation key override for host unit tests and PocketIC pre-flight checks.
+    /// Absent in production and Wasm guest builds, which verify against `teevm_core::PINNED_ATTESTATION_KEY`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_attestation_key: Option<Vec<u8>>,
     /// v16 Falcon-1024 public key. `None` means v16 proofs fail closed unless attested.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
     /// Bitcoin Scrolls module VK. All zeros means Scrolls checks fail closed.
@@ -65,8 +64,9 @@ pub struct VerificationPins {
 impl Default for VerificationPins {
     fn default() -> Self {
         Self {
-            teevm_canister_id: PRODUCTION_TEEVM_CANISTER_ID_BYTES.to_vec(),
-            attestation_key: Vec::new(),
+            teevm_canister_id: MAINNET_TEEVM_PRINCIPAL.as_slice().to_vec(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_attestation_key: None,
             v16_falcon_pubkey: None,
             scrolls_bitcoin_vk: [0; 32],
             scrolls_litecoin_vk: [0; 32],
@@ -85,7 +85,8 @@ impl VerificationPins {
         let defaults = Self::default();
         Self {
             teevm_canister_id: pins.teevm_canister_id().to_vec(),
-            attestation_key: pins.attestation_key.clone().unwrap_or_default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_attestation_key: None,
             v16_falcon_pubkey: pins.v16_falcon_pubkey.clone(),
             scrolls_bitcoin_vk: pins.scrolls_bitcoin_vk.unwrap_or_default(),
             scrolls_litecoin_vk: pins.scrolls_litecoin_vk.unwrap_or_default(),
@@ -107,6 +108,22 @@ impl VerificationPins {
                 },
             },
         }
+    }
+
+    /// Verifies `attestation` for `(vk, signing_nonce, self.teevm_canister_id)` against the
+    /// build-time `teevm_core::PINNED_ATTESTATION_KEY` (or [`Self::test_attestation_key`] when
+    /// set in host tests).
+    pub fn verify_attestation(
+        &self,
+        attestation: &PublicKeyAttestation,
+        vk: &[u8; 32],
+        signing_nonce: &[u8; 32],
+    ) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(key) = &self.test_attestation_key {
+            return attestation.verify_with_key(key, vk, signing_nonce, &self.teevm_canister_id);
+        }
+        attestation.verify(vk, signing_nonce, &self.teevm_canister_id)
     }
 }
 
@@ -390,7 +407,12 @@ pub fn verify_spell_proof(
                 proof.len()
             );
             ensure!(
-                verify_falcon_1024(pubkey, public_values, proof),
+                verify_stdout(
+                    SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                    pubkey,
+                    public_values,
+                    proof
+                ),
                 "could not verify v16 spell proof"
             );
             Ok(())
@@ -434,25 +456,18 @@ pub fn by_txid(prev_txs: &[Tx]) -> BTreeMap<TxId, Tx> {
 #[cfg(test)]
 pub(crate) mod test_falcon {
     use super::*;
-    use charms_teevm::{
-        SignatureScheme,
-        crypto::{
-            keygen_falcon_1024, public_keys_attestation_message, sign_falcon_1024,
-            sign_public_keys_attestation,
-        },
-        types::PublicKeyAttestation,
+    use crate::attestation::test_support::{
+        keygen_falcon_1024, sign_falcon_1024, sign_public_keys_attestation,
     };
     use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
     use std::sync::OnceLock;
+    use teevm_core::{SigningNonce, Vk, public_keys_message};
 
     /// A deterministic `(secret_key, public_key)` Falcon-1024 pair standing in for the teeVM
     /// `SPELL_VK` key.
     pub fn keypair() -> &'static (Vec<u8>, Vec<u8>) {
         static KEY: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-        KEY.get_or_init(|| {
-            let (sk, pk) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(16));
-            (sk.to_vec(), pk)
-        })
+        KEY.get_or_init(|| keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(16)))
     }
 
     pub fn pins() -> VerificationPins {
@@ -471,7 +486,7 @@ pub(crate) mod test_falcon {
     /// Pins whose teeVM attestation key is the test key.
     pub fn attesting_pins() -> VerificationPins {
         VerificationPins {
-            attestation_key: keypair().1.clone(),
+            test_attestation_key: Some(keypair().1.clone()),
             ..Default::default()
         }
     }
@@ -483,7 +498,13 @@ pub(crate) mod test_falcon {
         canister_id: &[u8],
         keys: BTreeMap<SignatureScheme, Vec<u8>>,
     ) -> PublicKeyAttestation {
-        let message = public_keys_attestation_message(vk, nonce, canister_id, &keys).unwrap();
+        let message = public_keys_message(
+            &Vk::new(*vk),
+            &SigningNonce::new(*nonce),
+            canister_id,
+            &keys,
+        )
+        .unwrap();
         let attestation = sign_public_keys_attestation(
             &keypair().0,
             &message,
@@ -498,7 +519,7 @@ pub(crate) mod test_falcon {
         attest(
             spell_vk,
             &[0; 32],
-            PRODUCTION_TEEVM_CANISTER_ID_BYTES,
+            MAINNET_TEEVM_PRINCIPAL.as_slice(),
             BTreeMap::from([(SignatureScheme::Fn_Dsa_1024_V0_4_0, keypair().1.clone())]),
         )
     }
@@ -613,8 +634,8 @@ mod tests {
     #[test]
     fn default_pins_are_unfinalized_sentinels() {
         let pins = VerificationPins::default();
-        assert_eq!(pins.teevm_canister_id, PRODUCTION_TEEVM_CANISTER_ID_BYTES);
-        assert!(pins.attestation_key.is_empty());
+        assert_eq!(pins.teevm_canister_id, MAINNET_TEEVM_PRINCIPAL.as_slice());
+        assert!(pins.test_attestation_key.is_none());
         assert!(pins.v16_falcon_pubkey.is_none());
         assert_eq!(pins.cardano_vkey_hash, [0; 28]);
         assert!(pins.v16_cardano_script.is_empty());
