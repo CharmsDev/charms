@@ -51,8 +51,8 @@ jobs:
       - name: Test charms-client
         run: cargo test --locked -p charms-client
 
-      - name: Test charms-teevm with all features
-        run: cargo test --locked -p charms-teevm --all-features
+      - name: Test charms-data v16 deployment pins
+        run: cargo test --locked -p charms-data --features v16-pins
 
       - name: Build the charms-verifier component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 -p charms-verifier --features component
