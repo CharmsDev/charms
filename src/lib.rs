@@ -26,7 +26,7 @@ pub mod utils;
 
 use crate::spell::{ProveRequest, ProveSpellTxImpl, TeeVmTransport};
 use charms_client::tx::Tx;
-pub use charms_lib::SPELL_VK;
+pub use charms_verifier::SPELL_VK;
 
 /// Prove a spell in teeVM and return the chain-specific transactions, ready to sign and
 /// broadcast.
@@ -53,8 +53,8 @@ pub(crate) mod test {
     use charms_data::{NativeOutput, UtxoId, util};
 
     #[test]
-    fn spell_vk_is_the_charms_lib_spell_vk() {
-        assert_eq!(SPELL_VK, charms_lib::SPELL_VK);
+    fn spell_vk_is_the_charms_verifier_spell_vk() {
+        assert_eq!(SPELL_VK, charms_verifier::SPELL_VK);
         let pins = crate::spell::deployment_pins().unwrap();
         assert_eq!(pins.spell_vk.unwrap_or_default(), SPELL_VK);
     }

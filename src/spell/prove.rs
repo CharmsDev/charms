@@ -126,13 +126,13 @@ pub fn deployment_pins() -> anyhow::Result<V16DeploymentPins> {
 pub fn deployment_pins_from(
     env: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<V16DeploymentPins> {
-    overridden_pins(charms_lib::compiled_deployment_pins(), env)
+    overridden_pins(charms_verifier::compiled_deployment_pins(), env)
 }
 
 /// The compiled pins, with every pin set in `overrides` (`CHARMS_V16_PINS_FILE` JSON) replaced.
 pub fn deployment_pins_overridden_by(overrides: &str) -> anyhow::Result<V16DeploymentPins> {
     merged_pins(
-        charms_lib::compiled_deployment_pins(),
+        charms_verifier::compiled_deployment_pins(),
         &V16DeploymentPins::from_json(overrides)?,
     )
 }
@@ -658,10 +658,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pins.cardano_vk, Some([0x44; 32]));
-        assert_eq!(pins.spell_vk.unwrap_or([0; 32]), charms_lib::SPELL_VK);
+        assert_eq!(pins.spell_vk.unwrap_or([0; 32]), charms_verifier::SPELL_VK);
         assert_eq!(
             VerificationPins::from_deployment_pins(&pins),
-            charms_lib::compiled_pins()
+            charms_verifier::compiled_pins()
         );
     }
 
@@ -669,7 +669,7 @@ mod tests {
     fn without_env_overrides_every_compiled_pin_is_kept() {
         assert_eq!(
             deployment_pins_from(|_| None).unwrap(),
-            charms_lib::compiled_deployment_pins()
+            charms_verifier::compiled_deployment_pins()
         );
     }
 

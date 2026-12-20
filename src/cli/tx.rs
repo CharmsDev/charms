@@ -32,7 +32,7 @@ pub fn tx_show_spell(params: ShowSpellParams) -> Result<()> {
 /// Prints the verified spell. A pre-v16 Groth16 proof, which this build cannot check, prints
 /// the spell unverified with a warning.
 fn show_verified_spell(tx: &Tx, json: bool) -> Result<()> {
-    match charms_lib::extract_and_verify_spell(tx) {
+    match charms_verifier::extract_and_verify_spell(tx) {
         Ok(spell) => cli::print_output(&spell, json)?,
         Err(e) if e.contains(PRE_V16_GROTH16_DISABLED) => {
             match charms_client::tx::extract_spell_for_display(tx) {

@@ -36,7 +36,7 @@ Beams between chains need the source transaction to be final. A dedicated finali
 certifies this for each chain: proof-of-work headers for Bitcoin and Litecoin, Mithril certificates for Cardano, and the
 beacon chain for Ethereum. The spell checker verifies the canister's Ed25519 signature.
 
-The `charms` CLI is one WASI 0.3.0 component (`wasm32-wasip3`) plus a POSIX shell wrapper. Wasmtime 51 runs the component. jco 1.44 hosts the same file in JavaScript, and `wasi:http` is how `spell prove` reaches teeVM. `charms-lib` is a separate wasm-bindgen module for reading a spell. Apps and teeVM guests stay `wasm32-wasip1`.
+The `charms` CLI is one WASI 0.3.0 component (`wasm32-wasip3`) plus a POSIX shell wrapper. Wasmtime 51 runs the component. jco 1.44 hosts the same file in JavaScript, and `wasi:http` is how `spell prove` reaches teeVM. `charms-verifier` is a separate WASI 0.3.0 component for reading a spell. It is much smaller than the proving component. Apps and teeVM guests stay `wasm32-wasip1`.
 
 ## Get Started
 

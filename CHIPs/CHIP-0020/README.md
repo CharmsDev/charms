@@ -313,7 +313,7 @@ interface ICharms {
     function utxosOf(bytes32 appKey, address owner, uint256 cursor, uint256 limit)
         external view returns (ICharmsTypes.UtxoRef[] memory page, uint256 nextCursor);
 
-    /// @notice The stored record for one UTXO. `charms-lib` and an indexer call this to
+    /// @notice The stored record for one UTXO. `charms-verifier` and an indexer call this to
     /// see that the contract accepted the output.
     /// @dev Returns `owner` and `body` only. `body` is empty for a missing or spent id,
     /// for an Empty UTXO, and for an unpinned Plain token. A missing or spent id is
@@ -535,7 +535,7 @@ The deploy script CREATE2-deploys in this order. `deployer`, `admin`, and `metad
 1. `CharmsInitializer` at `CREATE2(deployer, keccak256("charms-initializer-v2"), type(CharmsInitializer).creationCode)`. Call this address `B`. That creation code has no constructor argument.
 2. The proxy address is known before the proxy exists. `P = CREATE2(deployer, keccak256("charms-proxy-v2"), abi.encodePacked(type(CharmsProxy).creationCode, abi.encode(B, abi.encodeCall(CharmsInitializer.initialize, (admin)))))`. The proxy constructor writes `B` into the ERC-1967 slot and `delegatecall`s `initialize(admin)`.
 3. `CharmToken` at `CREATE2(deployer, keccak256("charms-token"), abi.encodePacked(type(CharmToken).creationCode, abi.encode(ICharmsLedger(P))))`. Call this address `T`. `T` can be deployed before `P` exists. This implementation includes `contractURI`.
-4. The stock Groth16 verifier, then `CharmsApply` at spell version 16 with `charms-lib`'s `SPELL_VK` and that verifier, then `Charms` with `constructor(applier, T, metadataSigner)`.
+4. The stock Groth16 verifier, then `CharmsApply` at spell version 16 with `charms-verifier`'s `SPELL_VK` and that verifier, then `Charms` with `constructor(applier, T, metadataSigner)`.
 5. `CharmsProxy` at `P`. The constructor `delegatecall`s `CharmsInitializer.initialize(admin)`. That call stores `admin` at slot 9 and creates `CharmTokenProxy` as the proxy's first contract, nonce 1. The forwarder's `charms` immutable is `P`, because `msg.sender` in that constructor is the proxy.
 6. The admin calls `upgradeToAndCall` on `P` with the `Charms` address and empty `data`. The script does not deploy per-app clones.
 
@@ -1307,23 +1307,23 @@ CLI:
 | `util eth-token <APP>` | For a non-vault app, the CREATE2 address from the same formula as `tokenAddress`. For a vault app, the underlying address, `address(0)` for ETH. Does not deploy. |
 | `util eth-vault --token <addr\|eth>` | Prints the vault `App`. The `App` does not take a decimals argument. ETH's scale is 10. An ERC-20's scale is derived from `decimals()` and printed beside the `App`. |
 
-App contracts are unchanged. `app_contract` sees `coin_outs[i].amount == 0` and a 20-byte `dest`. An app that wants to move ETH moves the vault charm. `charms-sdk` and the app runner do not change. `charms-lib`'s `extractAndVerifySpell` already decodes an Ethereum envelope and checks its proof. This rebuild changes the `SPELL_VK` that check uses for a current-version spell. The binding documents that a decoded spell is content-authenticated: acceptance of a created output is `utxo(UtxoRef)` on the contract. Acceptance of a beam-out is `beamSourceAt(ethTxId) != 0`.
+App contracts are unchanged. `app_contract` sees `coin_outs[i].amount == 0` and a 20-byte `dest`. An app that wants to move ETH moves the vault charm. `charms-sdk` and the app runner do not change. `charms-verifier`'s `extractAndVerifySpell` already decodes an Ethereum envelope and checks its proof. This rebuild changes the `SPELL_VK` that check uses for a current-version spell. The binding documents that a decoded spell is content-authenticated: acceptance of a created output is `utxo(UtxoRef)` on the contract. Acceptance of a beam-out is `beamSourceAt(ethTxId) != 0`.
 
 ## Protocol version
 
 | Record | Spell version | Guest | Keys |
 |---|---|---|---|
 | First deployment | Spell version 16. A native spell needs no proof. | An empty UTXO does not run the guest. The CLI writes that record at version 16. | The empty-UTXO path does not use `SPELL_VK`. The contract accepts version 16. |
-| Proved Ethereum spell | Version 16. | The guest verifies a spell in `Tx::Ethereum`. A proof-free transfer or beam-out is checked by `native_spell` instead of Groth16. | `programVKey` is `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9`, `charms-lib`'s `SPELL_VK`. Version 15 keeps `0x00425796f4c4fa050043eee14d801b4f935244e44aad6a28de0cd5cb3de0ae52`. Older Bitcoin and Cardano proofs verify under their pinned keys. |
+| Proved Ethereum spell | Version 16. | The guest verifies a spell in `Tx::Ethereum`. A proof-free transfer or beam-out is checked by `native_spell` instead of Groth16. | `programVKey` is `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9`, `charms-verifier`'s `SPELL_VK`. Version 15 keeps `0x00425796f4c4fa050043eee14d801b4f935244e44aad6a28de0cd5cb3de0ae52`. Older Bitcoin and Cardano proofs verify under their pinned keys. |
 | Beaming | The guest checks the `scrolls_ethereum` signature. | `ETHEREUM_FINALITY` names that key, chain 1, and the mainnet proxy. | `programVKey` is this guest's `SPELL_VK`. |
 
 An empty UTXO committed at version 15 stays that version. The bytes are not rewritten, and a version-16 spell can spend it.
 
 This rebuild compiles a new wrapper because the wrapper hardcodes `SPELL_CHECKER_VK`. The `programVKey` is `0x00764be83874ba96706a4134fc8c09ccc40f60a2988a6106f9a9134b1acfa4e9`. Version 16 reuses v15's Groth16 verifying key. `charms-client/vk/v14/groth16_vk.bin` is unchanged, and its SHA-256 is `0x4388a21c687fdd5f218d7e3d13190cac4c5355818d3605fd5fb811df468ee696`. The stock verifier still matches that hash. Proving commits that wrapper `programVKey`. `to_serialized_pv` for version 15 and 16 is CBOR of `([u8; 32], NormalizedSpell)`. Bitcoin and Cardano transaction layouts do not change. Spell version stays 16.
 
-Which spell versions an implementation accepts, and the `programVKey` for each, are part of that implementation's code. The first deployment accepts new spells of version 16 only. There is no version-15 deployment on mainnet. Its `programVKey` is `charms-lib`'s `SPELL_VK`. Its verifier is the stock Groth16 verifier. It still spends UTXOs created by version-15 spells, because that state is in `head` and `body`. It rejects a new spell whose version is 15. A later protocol bump is a new implementation plus `upgradeToAndCall(newImplementation, "")` from the admin. Token addresses and `ETHEREUM_CHARMS` stay on the proxy. A new proxy would change every token address and the guest constant. That is a new deployment, not an upgrade. `scrolls/BITCOIN-V16.md` is the deploy procedure for a `scrolls_bitcoin` wasm that verifies version 16.
+Which spell versions an implementation accepts, and the `programVKey` for each, are part of that implementation's code. The first deployment accepts new spells of version 16 only. There is no version-15 deployment on mainnet. Its `programVKey` is `charms-verifier`'s `SPELL_VK`. Its verifier is the stock Groth16 verifier. It still spends UTXOs created by version-15 spells, because that state is in `head` and `body`. It rejects a new spell whose version is 15. A later protocol bump is a new implementation plus `upgradeToAndCall(newImplementation, "")` from the admin. Token addresses and `ETHEREUM_CHARMS` stay on the proxy. A new proxy would change every token address and the guest constant. That is a new deployment, not an upgrade. `scrolls/BITCOIN-V16.md` is the deploy procedure for a `scrolls_bitcoin` wasm that verifies version 16.
 
-`charms-lib`'s `SPELL_VK` is the version-16 wrapper key. The client calls teeVM directly. The Cardano reference input is still the v15 protocol NFT, and the host still calls `scrolls_bitcoin_v15`. A version-16 Cardano spell's redeemer says `v16` against that NFT. Minting the v16 NFT and delegating the canister are later.
+`charms-verifier`'s `SPELL_VK` is the version-16 wrapper key. The client calls teeVM directly. The Cardano reference input is still the v15 protocol NFT, and the host still calls `scrolls_bitcoin_v15`. A version-16 Cardano spell's redeemer says `v16` against that NFT. Minting the v16 NFT and delegating the canister are later.
 
 ## Edge cases
 

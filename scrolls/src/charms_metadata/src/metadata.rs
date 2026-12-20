@@ -1,5 +1,5 @@
 use charms_data::{App, Data, NFT, TOKEN};
-use charms_lib::NormalizedSpell;
+use charms_verifier::NormalizedSpell;
 use serde::Deserialize;
 use sha3::{Digest, Keccak256};
 

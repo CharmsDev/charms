@@ -271,7 +271,7 @@ interface ICharms is ICharmsErrors {
         view
         returns (ICharmsTypes.UtxoRef[] memory page, uint256 nextCursor);
 
-    /// @notice The stored record for one UTXO. `charms-lib` and an indexer call this to see that
+    /// @notice The stored record for one UTXO. `charms-verifier` and an indexer call this to see that
     /// the contract accepted the output.
     /// @dev Returns `owner` and `body` only. `body` is empty for a missing or spent id, for an
     /// Empty UTXO, and for an unpinned Plain token. A missing or spent id is

@@ -29,8 +29,8 @@ use charms_client::{
     tx::{Chain, Tx, by_txid},
 };
 use charms_data::{AppSignature, B32, UtxoId, util};
-use charms_lib::SPELL_VK;
 use charms_teevm::pins::V16DeploymentPins;
+use charms_verifier::SPELL_VK;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};
 

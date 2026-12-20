@@ -89,7 +89,7 @@ teevm() { (cd "$TEEVM_DIR" && icp canister call -e production teevm "$@"); }
 pin() { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CHARMS_V16_PINS_FILE" >"$CHARMS_V16_PINS_FILE.tmp" && mv "$CHARMS_V16_PINS_FILE.tmp" "$CHARMS_V16_PINS_FILE"; }
 ```
 
-`CHARMS_V16_PINS_FILE` is the JSON file that `charms-lib/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-teevm/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
+`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-teevm/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
 
 Keep every `.wasm` file you deploy in `$V16/wasm`. A replacement deploy signs the BLAKE3 hash of the stored module.
 
@@ -306,7 +306,7 @@ The Scrolls guests have no single key to pin. Their keys are per output.
 
 The pins file is now final. Open one pull request that commits these files:
 
-- `$CHARMS_V16_PINS_FILE`, as the pins that release builds of `charms` and `charms-lib` compile in.
+- `$CHARMS_V16_PINS_FILE`, as the pins that release builds of `charms` and `charms-verifier` compile in.
 - The `[config.mainnet]` section of `cardano/aiken.toml` and `cardano/plutus-mainnet.json`.
 
 After it merges, build `charms` from that commit and confirm that `charms spell vk` prints `SPELL_VK`. Anyone can rebuild `charms-spell-checker` with the committed pins file and compare its BLAKE3 hash with `SPELL_VK`.

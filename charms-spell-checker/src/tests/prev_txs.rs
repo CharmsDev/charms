@@ -7,7 +7,7 @@ use charms_client::{
 
 /// A released v12 Bitcoin transaction whose output 0 holds token charms.
 pub(super) fn v12_source() -> Transaction {
-    let json = repo_json("charms-lib/test/bitcoin-tx.json");
+    let json = repo_json("charms-verifier/test/bitcoin-tx.json");
     deserialize_hex(json["bitcoin"].as_str().unwrap()).unwrap()
 }
 

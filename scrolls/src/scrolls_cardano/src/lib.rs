@@ -10,7 +10,7 @@ mod mithril;
 
 use anyhow::{anyhow, ensure};
 use candid::CandidType;
-use charms_lib::{
+use charms_verifier::{
     cardano_tx::CardanoTx,
     extract_and_verify_spell,
     tx::{EnchantedTx, Tx},
