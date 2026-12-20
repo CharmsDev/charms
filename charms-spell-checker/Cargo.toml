@@ -18,10 +18,10 @@ test-overrides = ["charms-client/test-overrides"]
 [dependencies]
 anyhow = "1.0.105"
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate", "pre-v16-groth16"] }
-charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
+charms-data = { path = "../charms-data", version = "16.0.0" }
 
 [build-dependencies]
-charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false }
 serde_json = "1.0"
 
 [dev-dependencies]

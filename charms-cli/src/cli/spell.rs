@@ -20,9 +20,10 @@ use candid::Principal;
 use charms_app_runner::AppRunner;
 use charms_client::{
     CURRENT_VERSION, VerificationPins, collect_version_changed_apps_with_plain_cardano,
+    pins::V16DeploymentPins,
     tx::{Chain, Tx, by_txid},
 };
-use charms_data::{AppSignature, B32, UtxoId, pins::V16DeploymentPins, util};
+use charms_data::{AppSignature, B32, UtxoId, util};
 use charms_verifier::SPELL_VK;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};

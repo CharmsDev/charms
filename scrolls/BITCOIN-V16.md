@@ -89,7 +89,7 @@ teevm() { (cd "$TEEVM_DIR" && icp canister call -e production teevm "$@"); }
 pin() { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CHARMS_V16_PINS_FILE" >"$CHARMS_V16_PINS_FILE.tmp" && mv "$CHARMS_V16_PINS_FILE.tmp" "$CHARMS_V16_PINS_FILE"; }
 ```
 
-`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-data/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
+`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-client/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
 
 Keep every `.wasm` file you deploy in `$V16/wasm`. A replacement deploy signs the BLAKE3 hash of the stored module.
 

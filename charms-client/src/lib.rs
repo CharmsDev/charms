@@ -44,6 +44,8 @@ pub mod finality;
 pub mod groth16_bn254;
 /// Litecoin transaction wrappers and Litecoin finality certificates.
 pub mod litecoin_tx;
+/// Charms v16 deployment pins for build-time injection.
+pub mod pins;
 /// Prove-request types used to build a spell proof and the hosting chain transaction.
 pub mod request;
 pub mod scrolls;

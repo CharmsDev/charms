@@ -12,9 +12,8 @@
 use charms_client::tx::Tx;
 pub use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction, VerificationPins,
-    bitcoin_tx, cardano_tx, request, tx,
+    bitcoin_tx, cardano_tx, pins::V16DeploymentPins, request, tx,
 };
-pub use charms_data::pins::V16DeploymentPins;
 
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 mod component;

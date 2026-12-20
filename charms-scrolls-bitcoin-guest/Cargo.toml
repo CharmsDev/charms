@@ -11,11 +11,11 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-client = { path = "../charms-client", default-features = false }
 charms-scrolls-guest-common = { path = "../charms-scrolls-guest-common" }
 
 [build-dependencies]
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-client = { path = "../charms-client", default-features = false }
 serde_json = "1.0"
 
 [dev-dependencies]

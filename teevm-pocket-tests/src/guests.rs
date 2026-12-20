@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use charms_data::pins::{PIN_ENV_PREFIX, PINS_FILE_ENV, V16DeploymentPins};
+use charms_client::pins::{PIN_ENV_PREFIX, PINS_FILE_ENV, V16DeploymentPins};
 use serde_json::Value;
 
 /// teeVM v0 rejects larger modules.

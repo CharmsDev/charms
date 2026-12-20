@@ -7,14 +7,10 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::{hex::Hex, serde_as};
-
-/// Canonical principal bytes of the mainnet teeVM canister (`tacke-5iaaa-aaaay-aae4q-cai`).
-pub const MAINNET_TEEVM_CANISTER_ID: [u8; 10] = [
-    0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x39, 0x01, 0x01,
-];
+use teevm_core::{MAINNET_TEEVM_PRINCIPAL, SignatureScheme, public_key_len};
 
 /// Byte length of a Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key.
-pub const FALCON_1024_PUBKEY_LEN: usize = 1793;
+pub const FALCON_1024_PUBKEY_LEN: usize = public_key_len(SignatureScheme::Fn_Dsa_1024_V0_4_0);
 
 /// Path of a JSON file holding [`V16DeploymentPins`].
 pub const PINS_FILE_ENV: &str = "CHARMS_V16_PINS_FILE";
@@ -110,11 +106,11 @@ impl V16DeploymentPins {
     }
 
     /// Canonical principal bytes of the teeVM canister. Unset pins use
-    /// [`MAINNET_TEEVM_CANISTER_ID`].
+    /// [`teevm_core::MAINNET_TEEVM_PRINCIPAL`].
     pub fn teevm_canister_id(&self) -> &[u8] {
         self.teevm_canister_id
             .as_deref()
-            .unwrap_or(&MAINNET_TEEVM_CANISTER_ID)
+            .unwrap_or(MAINNET_TEEVM_PRINCIPAL.as_slice())
     }
 
     fn from_fields(fields: Map<String, Value>) -> Result<Self> {
@@ -218,7 +214,7 @@ mod tests {
     fn unset_pins_use_the_production_canister() {
         let pins = V16DeploymentPins::from_json("{}").unwrap();
         assert_eq!(pins, V16DeploymentPins::default());
-        assert_eq!(pins.teevm_canister_id(), MAINNET_TEEVM_CANISTER_ID);
+        assert_eq!(pins.teevm_canister_id(), MAINNET_TEEVM_PRINCIPAL.as_slice());
     }
 
     #[test]

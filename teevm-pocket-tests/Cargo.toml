@@ -19,7 +19,7 @@ candid = "0.10"
 # The guests' native builds explain a refusal that reaches teeVM only as a trap.
 charms-cardano-guest = { path = "../charms-cardano-guest" }
 charms-client = { path = "../charms-client", features = ["pre-v16-groth16", "test-support"] }
-charms-data = { path = "../charms-data", features = ["v16-pins"] }
+charms-data = { path = "../charms-data" }
 charms-eth-verifier-guest = { path = "../charms-eth-verifier-guest" }
 charms-metadata-guest = { path = "../charms-metadata-guest" }
 charms-scrolls-guest-common = { path = "../charms-scrolls-guest-common" }

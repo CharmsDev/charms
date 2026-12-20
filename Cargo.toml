@@ -99,7 +99,7 @@ bech32 = { version = "0.11.1" }
 bitcoin = { workspace = true, features = ["rand", "rand-std"] }
 charms-app-runner = { path = "./charms-app-runner", version = "16.0.0" }
 charms-client = { path = "./charms-client", version = "16.0.0" }
-charms-data = { path = "./charms-data", version = "16.0.0", features = ["v16-pins"] }
+charms-data = { path = "./charms-data", version = "16.0.0" }
 charms-verifier = { path = "./charms-verifier", version = "16.0.0" }
 cml-chain = { workspace = true }
 cml-core = { workspace = true }

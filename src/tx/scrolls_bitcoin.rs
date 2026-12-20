@@ -7,13 +7,14 @@ use bitcoin::{Transaction, TxOut, XOnlyPublicKey, consensus::serialize, hashes::
 use charms_client::{
     NormalizedSpell,
     attestation::PublicKeyAttestation,
+    pins::V16DeploymentPins,
     scrolls::{
         ScrollsSpendInput, scrolls_p2tr_script_pubkey, scrolls_signing_nonce,
         scrolls_signing_nonce_from_creating_tx, scrolls_tapscript_sighash, scrolls_witness,
     },
     tx::{Chain, Tx},
 };
-use charms_data::{TxId, pins::V16DeploymentPins, util};
+use charms_data::{TxId, util};
 use std::collections::{BTreeMap, BTreeSet};
 use teevm_core::SignatureScheme;
 

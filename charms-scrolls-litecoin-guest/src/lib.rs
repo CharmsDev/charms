@@ -3,7 +3,7 @@
 
 #![warn(missing_docs)]
 
-use charms_data::pins::V16DeploymentPins;
+use charms_client::pins::V16DeploymentPins;
 use charms_scrolls_guest_common::{ScrollsChain, ScrollsPins, verify_and_sighash};
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));

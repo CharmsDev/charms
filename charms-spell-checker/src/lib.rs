@@ -7,9 +7,10 @@
 use anyhow::{Context, ensure};
 use charms_client::{
     CURRENT_VERSION, SpellProverInput, is_correct_with_pins,
+    pins::V16DeploymentPins,
     tx::{VerificationPins, to_serialized_pv},
 };
-use charms_data::{pins::V16DeploymentPins, util};
+use charms_data::util;
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 

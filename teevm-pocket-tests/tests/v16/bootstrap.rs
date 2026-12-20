@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use charms_data::pins::V16DeploymentPins;
+use charms_client::pins::V16DeploymentPins;
 use pallas_crypto::hash::Hasher;
 use teevm_core::{ModuleMetadata, SignatureScheme, module_hash};
 use teevm_pocket_tests::{guests::repo_root, hedge::check_value, teevm::HedgeState};

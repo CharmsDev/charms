@@ -1483,6 +1483,7 @@ dependencies = [
  "pallas-crypto 1.5.2",
  "scrypt",
  "serde",
+ "serde_json",
  "serde_with 3.25.0",
  "sha2 0.10.9",
  "sha3 0.10.9",
@@ -1503,7 +1504,6 @@ dependencies = [
  "ciborium-io",
  "hex",
  "serde",
- "serde_json",
  "serde_with 3.25.0",
 ]
 
