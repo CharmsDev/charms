@@ -1,7 +1,7 @@
 //! teeVM [`Session`] transport for spell proving.
 
 use crate::spell::prove::{SealedRun, TeeVmTransport};
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use charms_teevm::{SignatureScheme, types::PublicKeyAttestation};
 use std::collections::{BTreeMap, BTreeSet};
 use teevm_core::RunOptions;
@@ -36,15 +36,13 @@ impl TeeVmTransport for SessionTransport {
         signing_nonce: &[u8; 32],
         schemes: BTreeSet<SignatureScheme>,
     ) -> anyhow::Result<PublicKeyAttestation> {
-        let schemes = schemes
-            .into_iter()
-            .map(to_core_scheme)
-            .collect::<Vec<_>>();
+        let schemes = schemes.into_iter().map(to_core_scheme).collect::<Vec<_>>();
         let keys = self
             .session
             .public_keys(vk, signing_nonce, &schemes)
             .await
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| anyhow!("{e}"))
+            .context(crate::spell::prove::TEEVM_CALL_FAILED)?;
         Ok(PublicKeyAttestation {
             keys: from_core_keys(keys.keys),
             attestation: keys.attestation,
@@ -71,7 +69,8 @@ impl TeeVmTransport for SessionTransport {
             .session
             .run(vk, private_input, options)
             .await
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| anyhow!("{e}"))
+            .context(crate::spell::prove::TEEVM_CALL_FAILED)?;
         Ok(SealedRun {
             committed: output.committed,
             signatures: from_core_keys(output.signatures),
@@ -95,7 +94,9 @@ fn from_core_keys(
         .map(|(scheme, bytes)| {
             let scheme = match scheme {
                 teevm_core::SignatureScheme::Ecdsa_Secp256k1 => SignatureScheme::Ecdsa_Secp256k1,
-                teevm_core::SignatureScheme::Schnorr_Secp256k1 => SignatureScheme::Schnorr_Secp256k1,
+                teevm_core::SignatureScheme::Schnorr_Secp256k1 => {
+                    SignatureScheme::Schnorr_Secp256k1
+                }
                 teevm_core::SignatureScheme::Ed25519 => SignatureScheme::Ed25519,
                 teevm_core::SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
                     SignatureScheme::Fn_Dsa_1024_V0_4_0

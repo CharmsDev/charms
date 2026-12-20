@@ -1645,6 +1645,7 @@ dependencies = [
  "flate2",
  "hex",
  "k256 0.13.4",
+ "p256 0.13.2",
  "pallas-addresses 1.5.2",
  "pallas-crypto 1.5.2",
  "secp256k1 0.29.100",

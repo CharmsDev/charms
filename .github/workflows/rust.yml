@@ -72,11 +72,19 @@ jobs:
       - name: Build the charms CLI component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 -p charms-cli --features component --example charms
 
+      - name: Build the charms CLI test-overrides component
+        run: cargo build --locked --target wasm32-wasip3 -p charms-cli --features test-overrides --example charms
+
       - name: Build the charms proving component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 --features component --example prove
 
       - name: Transpile the charms proving component with jco
         run: npx --yes @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/examples/prove.wasm -o /tmp/charms-prove --name charms-prove
+
+      - name: Smoke-check the prove JavaScript export
+        run: |
+          npm install --prefix /tmp/charms-prove @bytecodealliance/preview3-shim@0.15.1
+          node test/prove.node.mjs /tmp/charms-prove
 
       - name: Install Wasmtime 51.0.2
         run: |

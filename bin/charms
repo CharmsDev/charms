@@ -277,6 +277,9 @@ add_env() {
 forward_env() {
     : >"$env_file"
     add_env CHARMS_ICP_IDENTITY
+    add_env CHARMS_IC_URL
+    add_env CHARMS_TEVM_LEDGER
+    add_env CHARMS_IC_ROOT_KEY
     add_env RUST_LOG
     add_env RUST_LOGGER
     add_env CHARMS_WASM_PATH

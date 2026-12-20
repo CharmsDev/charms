@@ -317,8 +317,16 @@ impl TeeVmParams {
     pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<SessionTransport>> {
         let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
         if let Some(canister) = self.canister_override()? {
-            let _ = canister;
-            bail!("--teevm-canister needs a test-overrides build");
+            #[cfg(feature = "test-overrides")]
+            {
+                let config = crate::teevm_session::test_config(identity, canister.to_text())?;
+                return crate::teevm_session::prover_open(config);
+            }
+            #[cfg(not(feature = "test-overrides"))]
+            {
+                let _ = canister;
+                bail!("--teevm-canister needs a test-overrides build");
+            }
         }
         crate::teevm_session::prover(identity)
     }

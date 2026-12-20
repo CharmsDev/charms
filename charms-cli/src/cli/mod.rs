@@ -45,13 +45,14 @@ pub struct Cli {
 /// How to reach teeVM.
 #[derive(Args, Clone, Debug, Default)]
 pub struct TeeVmParams {
-    /// ICP identity PEM file (secp256k1, Ed25519 or P-256) that calls teeVM. teeVM refuses the
+    /// ICP identity PEM file (secp256k1 or Ed25519) that calls teeVM. teeVM refuses the
     /// anonymous principal.
     #[arg(long, env = "CHARMS_ICP_IDENTITY")]
     identity: Option<PathBuf>,
 
-    /// teeVM canister ID. Defaults to the pinned canister (`tacke-5iaaa-aaaay-aae4q-cai` in
-    /// production).
+    /// teeVM canister ID. Production builds refuse this flag. A `test-overrides` build opens
+    /// `Session::open` for the given canister. Defaults to the pinned canister
+    /// (`tacke-5iaaa-aaaay-aae4q-cai` in production).
     #[arg(long)]
     teevm_canister: Option<String>,
 }
