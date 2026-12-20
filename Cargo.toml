@@ -130,6 +130,7 @@ tempfile = "3"
 lto = "off"
 opt-level = 3
 debug = false
+overflow-checks = true
 
 [profile.release]
 codegen-units = 1
