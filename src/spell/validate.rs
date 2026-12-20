@@ -492,8 +492,8 @@ mod tests {
     fn validate(request: &mut ProveRequest) -> anyhow::Result<()> {
         validate_prove_request(
             request,
-            &charms_lib::SPELL_VK,
-            &charms_lib::compiled_pins(),
+            &charms_verifier::SPELL_VK,
+            &charms_verifier::compiled_pins(),
             0,
         )
     }
@@ -745,7 +745,7 @@ app_public_inputs: {}
 
     /// A mainnet v12 transaction whose output 0 holds 11600000000 units of its second app.
     fn v12_tx() -> Tx {
-        serde_json::from_str(include_str!("../../charms-lib/test/bitcoin-tx.json")).unwrap()
+        serde_json::from_str(include_str!("../../charms-verifier/test/bitcoin-tx.json")).unwrap()
     }
 
     fn mainnet_p2wpkh() -> ScriptBuf {
@@ -787,9 +787,9 @@ app_public_inputs: {}
         let request = v12_transfer(&v12);
         let prev_spells = charms_client::prev_spells(
             &[v12.clone()],
-            &charms_lib::SPELL_VK,
+            &charms_verifier::SPELL_VK,
             &request.spell,
-            &charms_lib::compiled_pins(),
+            &charms_verifier::compiled_pins(),
         )
         .unwrap();
         assert_eq!(
@@ -817,10 +817,10 @@ app_public_inputs: {}
         let id = unverifiable.tx_id();
         let request = v12_transfer(&unverifiable);
         let prev_txs = [unverifiable.clone()];
-        let pins = charms_lib::compiled_pins();
+        let pins = charms_verifier::compiled_pins();
 
         let mut prev_spells =
-            charms_client::prev_spells(&prev_txs, &charms_lib::SPELL_VK, &request.spell, &pins)
+            charms_client::prev_spells(&prev_txs, &charms_verifier::SPELL_VK, &request.spell, &pins)
                 .unwrap();
         assert!(prev_spells[&id].0.tx.outs.iter().all(|c| c.is_empty()));
 
@@ -871,9 +871,9 @@ app_public_inputs: {}
 
         let mut prev_spells = charms_client::prev_spells(
             std::slice::from_ref(&tx),
-            &charms_lib::SPELL_VK,
+            &charms_verifier::SPELL_VK,
             &NormalizedSpell::default(),
-            &charms_lib::compiled_pins(),
+            &charms_verifier::compiled_pins(),
         )
         .unwrap();
         let mut plain_cardano = BTreeSet::new();
@@ -1032,7 +1032,7 @@ app_public_inputs: {}
     #[test]
     fn unverified_pre_v16_preflight_keeps_trailing_change_outputs() {
         let v12_tx: Tx =
-            serde_json::from_str(include_str!("../../charms-lib/test/bitcoin-tx.json")).unwrap();
+            serde_json::from_str(include_str!("../../charms-verifier/test/bitcoin-tx.json")).unwrap();
         let mut prev_spells = BTreeMap::new();
         let mut plain_cardano = BTreeSet::new();
         read_pre_v16_spells_unverified(

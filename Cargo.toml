@@ -22,7 +22,7 @@ members = [
     "charms-app-runner",
     "charms-client",
     "charms-data",
-    "charms-lib",
+    "charms-verifier",
     "charms-sdk",
     "charms-teevm",
 ]
@@ -75,7 +75,7 @@ cli = [
     "dep:serde_bytes",
 ]
 # Verifies released v0 to v15 Groth16 proofs. Linked into the wasip3 component.
-pre-v16-groth16 = ["charms-lib/pre-v16-groth16"]
+pre-v16-groth16 = ["charms-verifier/pre-v16-groth16"]
 # The charms CLI and its JavaScript host: one `wasm32-wasip3` component.
 # WASI stays at 0.3.0. Wasmtime 51 and jco 1.44 both speak that WIT, not 0.3.2.
 component = [
@@ -114,7 +114,7 @@ candid = { version = "0.10", optional = true }
 charms-app-runner = { path = "./charms-app-runner", version = "16.0.0" }
 charms-client = { path = "./charms-client", version = "16.0.0" }
 charms-data = { path = "./charms-data", version = "16.0.0" }
-charms-lib = { path = "./charms-lib", version = "16.0.0" }
+charms-verifier = { path = "./charms-verifier", version = "16.0.0" }
 charms-teevm = { path = "./charms-teevm", version = "16.0.0" }
 clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
 clap_complete = { version = "4.6.12", optional = true }

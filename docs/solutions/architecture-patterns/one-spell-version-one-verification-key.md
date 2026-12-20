@@ -21,7 +21,7 @@ tags:
 
 ## Context
 
-Spell version 16 is not released. Rebuilding the spell-checker moves `charms-lib`'s `SPELL_VK`, because the wrapper hardcodes `SPELL_CHECKER_VK` and the guest ELF is not stripped. A comment-only edit in a crate the guest links is enough to move the key.
+Spell version 16 is not released. Rebuilding the spell-checker moves `charms-verifier`'s `SPELL_VK`, because the wrapper hardcodes `SPELL_CHECKER_VK` and the guest ELF is not stripped. A comment-only edit in a crate the guest links is enough to move the key.
 
 ## Guidance
 

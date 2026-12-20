@@ -13,7 +13,7 @@ use bitcoin::{
 };
 use candid::{CandidType, Principal};
 use charms_data::{TxId, UtxoId, is_null_outpoint, signed_scroll_script_pubkeys_preimage, util};
-use charms_lib::{
+use charms_verifier::{
     CURRENT_VERSION, NormalizedSpell, SPELL_VK,
     bitcoin_tx::LitecoinTx,
     compiled_pins,

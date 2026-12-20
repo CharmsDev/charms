@@ -4,6 +4,6 @@
 /elf
 /target
 /tmp
-/charms-lib/target/
+/charms-verifier/target/
 /charms-proof-wrapper/vk/target/
 /bin/node_modules/

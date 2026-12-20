@@ -60,7 +60,7 @@ The Cargo workspace contains these crates (`scrolls-api` is excluded — it has 
 
 - **Nonce-based key derivation:** Bitcoin addresses are derived using derivation path `["scrolls", nonce_bytes]`. Cardano uses a fixed path `["scrolls"]`.
 - **Fee validation:** Bitcoin canister validates that transactions include a fee output to configured addresses before signing. Cardano validates a fixed cost.
-- **Spell verification:** Both canisters use `charms-lib` to extract and verify "spells" from transactions. Cardano has a special bypass for CIP-68 reference NFT minting.
+- **Spell verification:** Both canisters use `charms-verifier` to extract and verify "spells" from transactions. Cardano has a special bypass for CIP-68 reference NFT minting.
 - **`certify_final`:** Cardano signs a final transaction. Ethereum signs `SHA-256("charms/ethereum/finality/v1" ‖ chain id ‖ Charms address ‖ eth tx id)` after a beacon light-client check and an `eth_getProof` of `beamSourceAt`. Derivation path `["scrolls", "ethereum", "finality"]`, key `key_1`.
 - **Config from YAML:** Each canister loads its fee addresses and cost parameters from a `config.yaml` embedded at compile time.
 

@@ -1507,15 +1507,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "charms-lib"
-version = "16.0.0"
-dependencies = [
- "charms-client",
- "charms-teevm",
- "serde_json",
-]
-
-[[package]]
 name = "charms-teevm"
 version = "16.0.0"
 dependencies = [
@@ -1530,13 +1521,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "charms-verifier"
+version = "16.0.0"
+dependencies = [
+ "charms-client",
+ "charms-data",
+ "charms-teevm",
+ "serde_json",
+]
+
+[[package]]
 name = "charms_metadata"
 version = "0.1.0"
 dependencies = [
  "bitcoin",
  "candid",
  "charms-data",
- "charms-lib",
+ "charms-verifier",
  "getrandom 0.2.16",
  "hex",
  "ic-cdk",
@@ -4888,7 +4889,7 @@ dependencies = [
  "bitcoin",
  "candid",
  "charms-data",
- "charms-lib",
+ "charms-verifier",
  "getrandom 0.2.16",
  "hex",
  "ic-cdk",
@@ -4907,7 +4908,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "candid",
- "charms-lib",
+ "charms-verifier",
  "cml-chain",
  "cml-core",
  "cml-crypto",
@@ -4956,7 +4957,7 @@ dependencies = [
  "bitcoin",
  "candid",
  "charms-data",
- "charms-lib",
+ "charms-verifier",
  "getrandom 0.2.16",
  "hex",
  "ic-cdk",

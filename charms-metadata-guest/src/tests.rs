@@ -425,7 +425,7 @@ fn image_admission_runs_through_the_guest() {
 #[test]
 fn a_released_pre_v16_spell_verifies_with_groth16() {
     let path = format!(
-        "{}/../charms-lib/test/bitcoin-tx.json",
+        "{}/../charms-verifier/test/bitcoin-tx.json",
         env!("CARGO_MANIFEST_DIR")
     );
     let json: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();

@@ -170,10 +170,10 @@ pub fn charms_root() -> std::path::PathBuf {
     teevm_pocket_tests::guests::repo_root()
 }
 
-/// The released v12 Bitcoin transaction of `charms-lib/test/bitcoin-tx.json`: a Groth16-proven
+/// The released v12 Bitcoin transaction of `charms-verifier/test/bitcoin-tx.json`: a Groth16-proven
 /// spell whose output 0 holds charms.
 pub fn v12_source() -> Transaction {
-    let path = charms_root().join("charms-lib/test/bitcoin-tx.json");
+    let path = charms_root().join("charms-verifier/test/bitcoin-tx.json");
     let json: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     deserialize_hex(json["bitcoin"].as_str().unwrap()).unwrap()
 }

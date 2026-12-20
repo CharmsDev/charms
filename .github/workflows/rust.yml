@@ -40,7 +40,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache-workspaces: .
-          target: wasm32-unknown-unknown,wasm32-wasip3
+          target: wasm32-wasip3
           # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
           build-warnings: warn
@@ -54,8 +54,20 @@ jobs:
       - name: Test charms-teevm with all features
         run: cargo test --locked -p charms-teevm --all-features
 
-      - name: Check charms-lib for wasm32-unknown-unknown
-        run: cargo check --locked --target wasm32-unknown-unknown -p charms-lib --features wasm
+      - name: Build the charms-verifier component for wasm32-wasip3
+        run: cargo build --locked --target wasm32-wasip3 -p charms-verifier --features component
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Transpile the charms-verifier component with jco
+        run: npx --yes @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms_verifier.wasm -o /tmp/charms-verifier --name charms-verifier
+
+      - name: Smoke-check the verifier JavaScript export
+        run: |
+          npm install --prefix /tmp/charms-verifier @bytecodealliance/preview3-shim@0.15.1
+          node charms-verifier/test/extractAndVerifySpell.node.mjs /tmp/charms-verifier
 
       - name: Build the charms CLI component for wasm32-wasip3
         run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms

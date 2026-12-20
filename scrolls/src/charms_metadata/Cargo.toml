@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 candid = { version = "0.10.42" }
 charms-data = { version = "16.0.0", path = "../../../charms-data" }
-charms-lib = { version = "16.0.0", path = "../../../charms-lib", features = ["pre-v16-groth16", "spv"] }
+charms-verifier = { version = "16.0.0", path = "../../../charms-verifier", features = ["pre-v16-groth16", "spv"] }
 getrandom = { version = "0.2", features = ["custom"] }
 hex = { version = "0.4.3" }
 ic-cdk = { version = "0.20.4" }

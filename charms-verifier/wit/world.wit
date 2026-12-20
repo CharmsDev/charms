@@ -1,0 +1,12 @@
+package charms:verifier@16.0.0;
+
+/// Extract a spell from a chain transaction and verify its proof.
+interface verify {
+    /// `tx-json` is JSON of a Charms transaction. Returns CBOR of the verified spell.
+    extract-and-verify-spell: func(tx-json: string) -> result<list<u8>, string>;
+}
+
+/// Verification component. It does not prove spells.
+world verifier {
+    export verify;
+}

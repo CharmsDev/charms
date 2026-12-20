@@ -14,7 +14,7 @@ on:
       - 'charms-client/**'
       - 'charms-data/**'
       - 'charms-app-runner/**'
-      - 'charms-lib/**'
+      - 'charms-verifier/**'
       - 'test-vectors/**'
       - 'Cargo.toml'
       - 'Cargo.lock'

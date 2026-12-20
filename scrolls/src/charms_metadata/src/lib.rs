@@ -13,8 +13,8 @@ use std::cell::RefCell;
 
 use candid::{CandidType, Deserialize};
 use charms_data::{App, B32};
-use charms_lib::bitcoin_tx::BitcoinTx;
-use charms_lib::tx::Tx;
+use charms_verifier::bitcoin_tx::BitcoinTx;
+use charms_verifier::tx::Tx;
 use getrandom::register_custom_getrandom;
 
 use ecdsa::{ethereum_address, signature_65};
@@ -26,7 +26,7 @@ use ic_cdk_management_canister::{
     ecdsa_public_key, sign_with_ecdsa,
 };
 
-use charms_lib::extract_and_verify_spell;
+use charms_verifier::extract_and_verify_spell;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct AppId {
@@ -151,7 +151,7 @@ fn tx_is_final(tx: &Tx) -> bool {
     block_work_final(tx) || tests::regtest_final(tx)
 }
 
-fn open_spell(tx: &Tx) -> Result<charms_lib::NormalizedSpell, String> {
+fn open_spell(tx: &Tx) -> Result<charms_verifier::NormalizedSpell, String> {
     #[cfg(test)]
     if tests::skip_spell_proof() {
         return tests::spell_from_tx(tx);
@@ -266,10 +266,10 @@ mod tests {
         Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
     };
     use charms_data::{Data, NFT, TOKEN};
-    use charms_lib::bitcoin_tx::{
+    use charms_verifier::bitcoin_tx::{
         BitcoinTx, FINALITY_TARGET_BITS, parse_spell_and_proof_from_op_return,
     };
-    use charms_lib::{CURRENT_VERSION, NormalizedCharms, NormalizedSpell};
+    use charms_verifier::{CURRENT_VERSION, NormalizedCharms, NormalizedSpell};
     use k256::ecdsa::SigningKey;
     use serde::{Deserialize, Serialize};
     use std::cell::Cell;

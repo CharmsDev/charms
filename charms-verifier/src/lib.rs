@@ -1,9 +1,9 @@
 //! Extract a spell from a chain transaction and verify it.
 //!
 //! [`extract_and_verify_spell`] uses the [`SPELL_VK`] and pins compiled into this build.
-//! The `wasm` feature exports the same check to JavaScript as `extractAndVerifySpell`.
-//! Default features verify released v0 to v15 Groth16 proofs. They also compile
-//! the Litecoin scrypt header-chain checker. Build with `--no-default-features`
+//! The `wasm32-wasip3` component, built with `--features component`, exports the same check as
+//! `extract-and-verify-spell`. Default features verify released v0 to v15 Groth16 proofs. They also
+//! compile the Litecoin scrypt header-chain checker. Build with `--no-default-features`
 //! to leave those checks out.
 //! This crate does not prove spells.
 
@@ -15,10 +15,9 @@ pub use charms_client::{
     bitcoin_tx, cardano_tx, request, tx,
 };
 pub use charms_teevm::pins::V16DeploymentPins;
-#[cfg(feature = "wasm")]
-use getrandom as _;
-#[cfg(feature = "wasm")]
-use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+mod component;
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 
@@ -34,19 +33,18 @@ pub fn compiled_pins() -> VerificationPins {
     VerificationPins::from_deployment_pins(&compiled_deployment_pins())
 }
 
-/// JavaScript entry point for [`extract_and_verify_spell`].
-#[cfg(feature = "wasm")]
-#[wasm_bindgen(js_name = "extractAndVerifySpell")]
-pub fn extract_and_verify_spell_js(tx: JsValue) -> Result<JsValue, JsValue> {
-    let tx: Tx = serde_wasm_bindgen::from_value(tx)?;
-    let norm_spell = extract_and_verify_spell(&tx)?;
-    let value = serde_wasm_bindgen::to_value(&norm_spell)?;
-    Ok(value)
-}
-
 /// The spell `tx` carries, verified under [`SPELL_VK`] and [`compiled_pins`].
 pub fn extract_and_verify_spell(tx: &Tx) -> Result<NormalizedSpell, String> {
     extract_and_verify_spell_with_pins(tx, &SPELL_VK, &compiled_pins())
+}
+
+/// CBOR of the spell [`extract_and_verify_spell`] returns for JSON `tx_json`.
+///
+/// CBOR is the protocol encoding. JSON cannot represent every [`charms_data::Data`] map key.
+pub fn extract_and_verify_spell_cbor(tx_json: &str) -> Result<Vec<u8>, String> {
+    let tx: Tx = serde_json::from_str(tx_json).map_err(|e| e.to_string())?;
+    let spell = extract_and_verify_spell(&tx)?;
+    charms_data::util::write(&spell).map_err(|e| e.to_string())
 }
 
 /// The spell `tx` carries, verified under `spell_vk` and `pins`.
@@ -120,6 +118,29 @@ mod tests {
                 tx::extract_spell_for_display(&tx).unwrap().tx.ins
             );
         }
+    }
+
+    #[cfg(feature = "pre-v16-groth16")]
+    #[test]
+    fn cbor_extract_and_verify_matches_the_typed_check() {
+        let tx_json = include_str!("../test/bitcoin-tx.json");
+        let spell_cbor = extract_and_verify_spell_cbor(tx_json).unwrap();
+        let spell: NormalizedSpell = charms_data::util::read(spell_cbor.as_slice()).unwrap();
+        let tx: Tx = serde_json::from_str(tx_json).unwrap();
+        assert_eq!(spell, extract_and_verify_spell(&tx).unwrap());
+        assert_eq!(spell.version, 12);
+    }
+
+    #[test]
+    fn cbor_keeps_data_maps_with_non_string_keys() {
+        let data = charms_data::Data::from(&ciborium::Value::Map(vec![(
+            ciborium::Value::Bytes(vec![1, 2, 3]),
+            ciborium::Value::Integer(7.into()),
+        )]));
+        let bytes = charms_data::util::write(&data).unwrap();
+        let decoded: charms_data::Data = charms_data::util::read(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, data);
+        serde_json::to_string(&data).expect_err("JSON rejects byte-string map keys");
     }
 
     #[cfg(feature = "spv")]
