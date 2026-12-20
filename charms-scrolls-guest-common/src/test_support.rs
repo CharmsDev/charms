@@ -13,12 +13,12 @@ use bitcoin::{
 };
 use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
+    attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
     bitcoin_tx::{BitcoinTx, SPELL_MARKER},
     scrolls::{ScrollsSpendInput, scrolls_p2tr_script_pubkey},
     tx::{Tx, extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::util;
-use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
 /// Test spell-checker verification key. Not a production pin.

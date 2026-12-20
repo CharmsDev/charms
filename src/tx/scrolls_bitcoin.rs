@@ -6,15 +6,16 @@ use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::{Transaction, TxOut, XOnlyPublicKey, consensus::serialize, hashes::Hash};
 use charms_client::{
     NormalizedSpell,
+    attestation::PublicKeyAttestation,
     scrolls::{
         ScrollsSpendInput, scrolls_p2tr_script_pubkey, scrolls_signing_nonce,
         scrolls_signing_nonce_from_creating_tx, scrolls_tapscript_sighash, scrolls_witness,
     },
     tx::{Chain, Tx},
 };
-use charms_data::{TxId, util};
-use charms_teevm::{SignatureScheme, pins::V16DeploymentPins, types::PublicKeyAttestation};
+use charms_data::{TxId, pins::V16DeploymentPins, util};
 use std::collections::{BTreeMap, BTreeSet};
+use teevm_core::SignatureScheme;
 
 const SCHNORR: SignatureScheme = SignatureScheme::Schnorr_Secp256k1;
 
@@ -309,8 +310,8 @@ mod tests {
         assert_eq!(coins[2].dest, scrolls_p2tr_script_pubkey(&key).to_bytes());
         assert!(coins[0].dest.is_empty() && coins[1].dest.is_empty());
         assert_eq!(attestations.keys().copied().collect::<Vec<_>>(), vec![2]);
-        assert!(attestations[&2].verify(
-            pins.attestation_key.as_ref().unwrap(),
+        assert!(attestations[&2].verify_with_key(
+            &crate::spell::prove::test_transport::falcon_keypair().1,
             &[0x52; 32],
             &nonce,
             pins.teevm_canister_id()

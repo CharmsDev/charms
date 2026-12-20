@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 
 use crate::{
+    attestation::PublicKeyAttestation,
     ethereum_tx::EthereumTx,
     scrolls::{is_coinbase_hosted_spell, scrolls_p2tr_script_pubkey, scrolls_signing_nonce},
     tx::{Chain, EnchantedTx, Tx, by_txid, extended_normalized_spell},
@@ -23,13 +24,15 @@ use charms_data::{
     App, AppInput, B32, Charms, Data, NativeOutput, SCROLL, TOKEN, Transaction, TxId, UtxoId,
     VersionedApp, check, is_simple_transfer,
 };
-use charms_teevm::{SignatureScheme, types::PublicKeyAttestation};
 use hex_literal::hex;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, IfIsHumanReadable, serde_as};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use teevm_core::SignatureScheme;
 
+/// teeVM `public_keys` attestation wire types and serde helpers.
+pub mod attestation;
 /// Bitcoin transaction encoding, spell `OP_RETURN` parsing, and Bitcoin finality certificates.
 pub mod bitcoin_tx;
 /// Cardano transaction encoding, CNT mapping, and Cardano finality certificates.
@@ -519,12 +522,7 @@ pub fn attested_pins(
         None => None,
         Some(attestation) => {
             ensure!(
-                attestation.verify(
-                    &pins.attestation_key,
-                    self_spell_vk,
-                    &[0; 32],
-                    &pins.teevm_canister_id
-                ),
+                pins.verify_attestation(attestation, self_spell_vk, &[0; 32]),
                 "invalid V16_FALCON_PUBKEY attestation"
             );
             let key = attestation
@@ -1281,11 +1279,10 @@ fn host_scrolls(
         .ok_or_else(|| anyhow!("spell with Scrolls outputs must have a first input"))?;
     for (&vout, attestation) in attestations {
         ensure!(
-            attestation.verify(
-                &pins.attestation_key,
+            pins.verify_attestation(
+                attestation,
                 scrolls_vk,
                 &scrolls_signing_nonce(first_input, vout),
-                &pins.teevm_canister_id
             ),
             "scroll output #{vout}: invalid Scrolls key attestation"
         );

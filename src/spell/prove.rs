@@ -5,15 +5,12 @@ use anyhow::{anyhow, ensure};
 use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey, schnorr};
 use charms_client::{
     CURRENT_VERSION, NormalizedSpell, SpellProverInput, VerificationPins, attested_pins,
+    attestation::PublicKeyAttestation,
     ethereum_tx::eth_verifier_digest,
     is_correct_with_pins,
     tx::{Tx, extract_spell_for_display, to_serialized_pv},
 };
-use charms_data::util;
-use charms_teevm::{
-    SignatureScheme, crypto::verify_falcon_1024, pins::V16DeploymentPins,
-    types::PublicKeyAttestation,
-};
+use charms_data::{pins::V16DeploymentPins, util};
 #[cfg(any(feature = "teevm", test))]
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -23,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
 };
+use teevm_core::{SignatureScheme, signature_len, verify_stdout};
 
 /// Context of every error a teeVM call returns.
 pub const TEEVM_CALL_FAILED: &str = "teeVM call failed";
@@ -45,7 +43,7 @@ impl SealedRun {
         let signature = (self.signatures.get(&scheme))
             .ok_or_else(|| anyhow!("teeVM returned no {} signature", scheme.id()))?;
         ensure!(
-            signature.len() == scheme.signature_len(),
+            signature.len() == signature_len(scheme),
             "teeVM returned a {}-byte {} signature",
             signature.len(),
             scheme.id()
@@ -204,12 +202,26 @@ pub struct TeeVmSpellProver<T> {
     pub transport: T,
     /// Deployment pins this prover trusts.
     pub pins: V16DeploymentPins,
+    #[cfg(any(test, feature = "test-helpers"))]
+    test_attestation_key: Option<Vec<u8>>,
 }
 
 impl<T: TeeVmTransport> TeeVmSpellProver<T> {
     /// A prover that calls `transport` under `pins`.
     pub fn new(transport: T, pins: V16DeploymentPins) -> Self {
-        Self { transport, pins }
+        Self {
+            transport,
+            pins,
+            #[cfg(any(test, feature = "test-helpers"))]
+            test_attestation_key: None,
+        }
+    }
+
+    /// Sets a runtime test attestation key for host tests using [`test_transport::FakeTeeVm`].
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn with_test_attestation_key(mut self, key: Vec<u8>) -> Self {
+        self.test_attestation_key = Some(key);
+        self
     }
 
     /// The pinned [`SPELL_VK`](crate::SPELL_VK), or an error if it is unset.
@@ -219,7 +231,13 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
 
     /// Verification pins derived from [`Self::pins`].
     pub fn verification_pins(&self) -> VerificationPins {
-        VerificationPins::from_deployment_pins(&self.pins)
+        #[allow(unused_mut)]
+        let mut pins = VerificationPins::from_deployment_pins(&self.pins);
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            pins.test_attestation_key = self.test_attestation_key.clone();
+        }
+        pins
     }
 
     /// teeVM `public_keys(SPELL_VK, [0; 32], {Fn_Dsa_1024_V0_4_0})` when a previous
@@ -275,7 +293,12 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
         let proof = run.signature(SignatureScheme::Fn_Dsa_1024_V0_4_0)?.to_vec();
         if let Some(pubkey) = falcon_pubkey {
             ensure!(
-                verify_falcon_1024(&pubkey, &public_values, &proof),
+                verify_stdout(
+                    SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                    &pubkey,
+                    &public_values,
+                    &proof
+                ),
                 "the spell proof does not verify under V16_FALCON_PUBKEY"
             );
         }
@@ -351,20 +374,17 @@ pub fn verify_bip340(pubkey: &[u8; 32], digest: &[u8; 32], signature: &[u8; 64])
 pub mod test_transport {
     use super::*;
     use bitcoin::secp256k1::{Keypair, rand::SeedableRng, rand::rngs::StdRng};
-    use charms_teevm::crypto::{
-        keygen_falcon_1024, public_keys_attestation_message, sign_falcon_1024,
-        sign_public_keys_attestation,
+    use charms_client::attestation::test_support::{
+        keygen_falcon_1024, sign_falcon_1024, sign_public_keys_attestation,
     };
     use ed25519_dalek::Signer;
     use sha2::Digest;
     use std::sync::{Mutex, OnceLock};
+    use teevm_core::{SigningNonce, Vk, public_keys_message};
 
     pub fn falcon_keypair() -> &'static (Vec<u8>, Vec<u8>) {
         static KEY: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-        KEY.get_or_init(|| {
-            let (sk, pk) = keygen_falcon_1024(&mut StdRng::seed_from_u64(16));
-            (sk.to_vec(), pk)
-        })
+        KEY.get_or_init(|| keygen_falcon_1024(&mut StdRng::seed_from_u64(16)))
     }
 
     /// Derives each module key from `(vk, signing_nonce)` and attests with the Falcon key. `run`
@@ -451,9 +471,13 @@ pub mod test_transport {
             let keys: BTreeMap<SignatureScheme, Vec<u8>> = (schemes.into_iter())
                 .map(|scheme| (scheme, Self::key(scheme, vk, signing_nonce)))
                 .collect();
-            let message =
-                public_keys_attestation_message(vk, signing_nonce, &self.canister_id, &keys)
-                    .unwrap();
+            let message = public_keys_message(
+                &Vk::new(*vk),
+                &SigningNonce::new(*signing_nonce),
+                &self.canister_id,
+                &keys,
+            )
+            .unwrap();
             let attestation = sign_public_keys_attestation(
                 &falcon_keypair().0,
                 &message,
@@ -512,7 +536,6 @@ pub mod test_transport {
             .verifying_key()
             .to_bytes();
         V16DeploymentPins {
-            attestation_key: Some(falcon_keypair().1.clone()),
             spell_vk: Some([0x51; 32]),
             v16_falcon_pubkey: Some(falcon_keypair().1.clone()),
             scrolls_bitcoin_vk: Some([0x52; 32]),
@@ -535,6 +558,7 @@ pub mod test_transport {
     pub fn prover() -> TeeVmSpellProver<FakeTeeVm> {
         let pins = pins();
         TeeVmSpellProver::new(FakeTeeVm::new(pins.teevm_canister_id()), pins)
+            .with_test_attestation_key(falcon_keypair().1.clone())
     }
 }
 
@@ -543,7 +567,7 @@ mod tests {
     use super::{test_transport::*, *};
     use charms_client::{NormalizedCharms, bitcoin_tx::BitcoinTx, tx::EnchantedTx};
     use charms_data::{NativeOutput, TxId, UtxoId};
-    use charms_teevm::types::PRODUCTION_TEEVM_CANISTER_ID_BYTES;
+    use teevm_core::MAINNET_TEEVM_PRINCIPAL;
 
     fn input(spell: NormalizedSpell, prev_txs: Vec<Tx>) -> SpellProverInput {
         SpellProverInput {
@@ -597,7 +621,8 @@ mod tests {
 
         let proof = prover.prove(input(spell, vec![prev])).await.unwrap();
         assert_eq!(proof.len(), 1280);
-        assert!(verify_falcon_1024(
+        assert!(teevm_core::verify_stdout(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &falcon_keypair().1,
             &public_values,
             &proof
@@ -643,7 +668,7 @@ mod tests {
     #[test]
     fn unpinned_keys_are_named() {
         let prover = TeeVmSpellProver::new(
-            FakeTeeVm::new(PRODUCTION_TEEVM_CANISTER_ID_BYTES),
+            FakeTeeVm::new(MAINNET_TEEVM_PRINCIPAL.as_slice()),
             V16DeploymentPins::default(),
         );
         assert_eq!(

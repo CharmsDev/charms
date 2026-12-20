@@ -13,17 +13,17 @@ publish = false
 anyhow = "1.0.105"
 bitcoin = "0.32"
 charms-client = { path = "../charms-client", default-features = false, features = ["pre-v16-groth16"] }
-charms-data = { path = "../charms-data" }
-charms-teevm = { path = "../charms-teevm" }
+charms-data = { path = "../charms-data", features = ["v16-pins"] }
 hex = "0.4.3"
 serde = { version = "1.0", features = ["derive"] }
 sha3 = "0.10.9"
 
 [build-dependencies]
-charms-teevm = { path = "../charms-teevm" }
+charms-data = { path = "../charms-data", features = ["v16-pins"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+charms-client = { path = "../charms-client", default-features = false, features = ["pre-v16-groth16", "test-support"] }
 ed25519-dalek = "2"
 rand_chacha = "0.3.1"
 serde_json = "1.0"

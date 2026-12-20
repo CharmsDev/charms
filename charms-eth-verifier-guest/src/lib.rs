@@ -4,14 +4,11 @@
 #![warn(missing_docs)]
 
 use anyhow::{Context, ensure};
-use charms_client::ethereum_tx::eth_verifier_digest;
-use charms_data::util;
-use charms_teevm::{
-    crypto::{FALCON_1024_SIG_LEN, verify_falcon_1024},
-    pins::V16DeploymentPins,
-};
+use charms_client::{attestation::FALCON_1024_SIG_LEN, ethereum_tx::eth_verifier_digest};
+use charms_data::{pins::V16DeploymentPins, util};
 use serde::{Deserialize, Serialize};
 use serde_with::{Bytes, serde_as};
+use teevm_core::{SignatureScheme, verify_stdout};
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 
@@ -82,7 +79,12 @@ pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
         "public values exceed {MAX_PUBLIC_VALUES} bytes"
     );
     ensure!(
-        verify_falcon_1024(falcon_pubkey, &public_values, &input.falcon_proof),
+        verify_stdout(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            falcon_pubkey,
+            &public_values,
+            &input.falcon_proof
+        ),
         "the Falcon proof does not verify under V16_FALCON_PUBKEY"
     );
     Ok(eth_verifier_digest(

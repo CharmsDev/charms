@@ -9,8 +9,7 @@ use charms_client::{
     CURRENT_VERSION, SpellProverInput, is_correct_with_pins,
     tx::{VerificationPins, to_serialized_pv},
 };
-use charms_data::util;
-use charms_teevm::pins::V16DeploymentPins;
+use charms_data::{pins::V16DeploymentPins, util};
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
 

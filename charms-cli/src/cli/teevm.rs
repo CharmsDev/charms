@@ -1,15 +1,13 @@
 //! teeVM developer keys, module VKs and `deploy` requests. Runs offline.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use charms_teevm::{
-    SignatureScheme,
-    crypto::{
-        FALCON_1024_PUBKEY_LEN, immutable_vk, keygen_falcon_1024, sign_updatable_deploy,
-        updatable_vk, wasm_hash,
-    },
-    types::DeployRequest,
-};
+use charms_client::attestation::scheme_serde;
 use flate2::{Compression, write::GzEncoder};
+use fn_dsa::{
+    CryptoRng, DOMAIN_NONE, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _,
+    KeyPairGenerator1024, RngCore, SigningKey as _, SigningKey1024, sign_key_size, signature_size,
+    vrfy_key_size,
+};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{
@@ -17,11 +15,16 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use teevm_core::{
+    ATTESTATION_KEY_LEN, DeployRequest, MAX_WASM_BYTES, SignatureScheme, Signed, module_hash,
+    signed_message, updatable_vk, verify_deploy,
+};
+use zeroize::Zeroizing;
 
 const WASM_MAGIC: &[u8] = b"\0asm";
 
 /// The largest decompressed module teeVM deploys.
-pub const MAX_DECOMPRESSED_WASM_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_DECOMPRESSED_WASM_BYTES: usize = MAX_WASM_BYTES;
 
 /// The ICP ingress message limit a `deploy` call from an agent must fit.
 pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
@@ -30,6 +33,7 @@ pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeveloperKey {
     /// Falcon-1024 scheme used by teeVM developer keys.
+    #[serde(with = "scheme_serde")]
     pub scheme: SignatureScheme,
     /// Hex-encoded Falcon-1024 public key.
     pub public_key: String,
@@ -44,6 +48,55 @@ pub fn keygen() -> Result<()> {
     let key = generate_developer_key()?;
     println!("{}", serde_json::to_string_pretty(&key)?);
     Ok(())
+}
+
+fn keygen_falcon_1024<R: CryptoRng + RngCore>(rng: &mut R) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
+    let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
+    let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
+    KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, rng, &mut secret_key, &mut public_key);
+    (secret_key, public_key)
+}
+
+fn sign_updatable_deploy<R: CryptoRng + RngCore>(
+    secret_key: &[u8],
+    public_key: &[u8],
+    version: u32,
+    wasm_module: &[u8],
+    previous_hash: Option<[u8; 32]>,
+    rng: &mut R,
+) -> Result<([u8; 32], Signed)> {
+    ensure!(version >= 1, "deploy version must be at least 1");
+    ensure!(
+        public_key.len() == ATTESTATION_KEY_LEN,
+        "a Falcon-1024 public key is {ATTESTATION_KEY_LEN} bytes, got {}",
+        public_key.len()
+    );
+    let mut signing_key =
+        SigningKey1024::decode(secret_key).context("invalid Falcon-1024 secret key")?;
+    let new_hash = module_hash(wasm_module);
+    let digest = signed_message(version, &new_hash, previous_hash.as_ref());
+    let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
+    signing_key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, &digest, &mut signature);
+    ensure!(
+        verify_deploy(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            public_key,
+            &digest,
+            &signature
+        ),
+        "secret_key does not match public_key"
+    );
+    let vk = updatable_vk(SignatureScheme::Fn_Dsa_1024_V0_4_0, public_key);
+    Ok((
+        vk,
+        Signed {
+            version,
+            signature_scheme: SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            public_key: ByteBuf::from(public_key.to_vec()),
+            previous_hash: previous_hash.map(|h| ByteBuf::from(h.to_vec())),
+            signature: ByteBuf::from(signature),
+        },
+    ))
 }
 
 fn generate_developer_key() -> Result<DeveloperKey> {
@@ -77,7 +130,7 @@ pub fn vk(pubkey: Option<&Path>, wasm: Option<&Path>) -> Result<[u8; 32]> {
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &read_public_key(pubkey)?,
         )),
-        (None, Some(wasm)) => Ok(immutable_vk(&read_wasm(wasm)?)),
+        (None, Some(wasm)) => Ok(module_hash(&read_wasm(wasm)?)),
         _ => bail!("pass exactly one of --pubkey or --wasm"),
     }
 }
@@ -109,32 +162,34 @@ pub fn sign_deploy(
                 "--version, --previous-wasm and --previous-hash need --key: an immutable deploy is \
                  unsigned"
             );
-            (immutable_vk(&wasm_module), None)
+            (module_hash(&wasm_module), None)
         }
         Some(key) => {
             let key = read_key(key)?;
             let version = version.context("--version is required with --key")?;
             let previous_hash = match (previous_wasm, previous_hash) {
                 (Some(_), Some(_)) => bail!("pass one of --previous-wasm or --previous-hash"),
-                (Some(path), None) => Some(wasm_hash(&read_wasm(path)?)),
+                (Some(path), None) => Some(module_hash(&read_wasm(path)?)),
                 (None, Some(hash)) => Some(parse_hash(hash)?),
                 (None, None) => None,
             };
-            let signed = sign_updatable_deploy(
-                &hex::decode(&key.secret_key).context("secret_key is not hex")?,
+            let secret_key =
+                Zeroizing::new(hex::decode(&key.secret_key).context("secret_key is not hex")?);
+            let (vk, signed) = sign_updatable_deploy(
+                &secret_key,
                 &hex::decode(&key.public_key).context("public_key is not hex")?,
                 version,
                 &wasm_module,
                 previous_hash,
                 &mut charms::utils::os_rng()?,
             )?;
-            (signed.vk(), Some(signed))
+            (vk, Some(signed))
         }
     };
     let request = DeployRequest {
         wasm_module: ByteBuf::from(smaller_encoding(wasm_module)?),
         vk: ByteBuf::from(vk.to_vec()),
-        signed: signed.map(Into::into),
+        signed,
     };
     let encoded = candid::encode_one(&request)?;
     ensure!(
@@ -196,8 +251,8 @@ fn read_public_key(path: &Path) -> Result<Vec<u8>> {
     let public_key = hex::decode(&hex_key)
         .map_err(|_| anyhow!("{} holds no hex Falcon-1024 public key", path.display()))?;
     ensure!(
-        public_key.len() == FALCON_1024_PUBKEY_LEN,
-        "a Falcon-1024 public key is {FALCON_1024_PUBKEY_LEN} bytes, got {}",
+        public_key.len() == ATTESTATION_KEY_LEN,
+        "a Falcon-1024 public key is {ATTESTATION_KEY_LEN} bytes, got {}",
         public_key.len()
     );
     Ok(public_key)
@@ -219,14 +274,10 @@ pub(crate) fn default_out(wasm: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use bitcoin::secp256k1::rand::{RngCore, SeedableRng, rngs::StdRng};
-    use charms_teevm::{
-        crypto::{SignedDeploy, verify_updatable_deploy},
-        types::Signed,
-    };
     use std::io::Read;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("charms-teevm-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("charms-cli-teevm-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -236,16 +287,28 @@ mod tests {
         [WASM_MAGIC, &[1, 0, 0, 0, byte]].concat()
     }
 
-    fn signed_deploy(signed: Signed) -> SignedDeploy {
-        SignedDeploy {
-            version: signed.version,
-            signature_scheme: signed.signature_scheme,
-            public_key: signed.public_key.into_vec(),
-            previous_hash: signed
-                .previous_hash
-                .map(|hash| hash.into_vec().try_into().unwrap()),
-            signature: signed.signature.into_vec(),
-        }
+    fn assert_valid_signed_deploy(
+        signed: &Signed,
+        expected_vk: &[u8; 32],
+        new_hash: &[u8; 32],
+        expected_previous_hash: Option<&[u8; 32]>,
+    ) {
+        assert_eq!(
+            updatable_vk(signed.signature_scheme, &signed.public_key),
+            *expected_vk
+        );
+        let prev = signed
+            .previous_hash
+            .as_ref()
+            .map(|h| <[u8; 32]>::try_from(h.as_slice()).unwrap());
+        assert_eq!(prev.as_ref(), expected_previous_hash);
+        let digest = signed_message(signed.version, new_hash, prev.as_ref());
+        assert!(verify_deploy(
+            signed.signature_scheme,
+            &signed.public_key,
+            &digest,
+            &signed.signature,
+        ));
     }
 
     #[test]
@@ -268,16 +331,13 @@ mod tests {
         let request: DeployRequest = candid::decode_one(&fs::read(&out).unwrap()).unwrap();
         assert_eq!(request.vk.as_slice(), key_vk.as_slice());
         assert_eq!(request.wasm_module.as_slice(), module(2).as_slice());
-        let signed = signed_deploy(request.signed.unwrap());
-        assert_eq!(signed.previous_hash, Some(wasm_hash(&module(1))));
-        verify_updatable_deploy(
+        let signed = request.signed.unwrap();
+        assert_valid_signed_deploy(
             &signed,
             &key_vk,
-            &wasm_hash(&module(2)),
-            Some(1),
-            Some(&wasm_hash(&module(1))),
-        )
-        .unwrap();
+            &module_hash(&module(2)),
+            Some(&module_hash(&module(1))),
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -288,7 +348,7 @@ mod tests {
         fs::write(&wasm, module(7)).unwrap();
         let out = dir.join("spell-checker.deploy.bin");
         let deployed_vk = sign_deploy(&wasm, None, None, None, None, &out, false).unwrap();
-        assert_eq!(deployed_vk, immutable_vk(&module(7)));
+        assert_eq!(deployed_vk, module_hash(&module(7)));
         assert_eq!(vk(None, Some(&wasm)).unwrap(), deployed_vk);
         let request: DeployRequest = candid::decode_one(&fs::read(&out).unwrap()).unwrap();
         assert!(request.signed.is_none());
@@ -335,18 +395,16 @@ mod tests {
         assert!(request.wasm_module.starts_with(&[0x1f, 0x8b]));
         assert!(request.wasm_module.len() < MAX_INGRESS_BYTES);
         assert_eq!(gunzip(&request.wasm_module), module);
-        verify_updatable_deploy(
-            &signed_deploy(request.signed.unwrap()),
+        assert_valid_signed_deploy(
+            &request.signed.unwrap(),
             &deployed_vk,
-            &wasm_hash(&module),
+            &module_hash(&module),
             None,
-            None,
-        )
-        .unwrap();
+        );
 
         let immutable_out = dir.join("immutable.deploy.bin");
         let immutable = sign_deploy(&wasm, None, None, None, None, &immutable_out, false).unwrap();
-        assert_eq!(immutable, immutable_vk(&module));
+        assert_eq!(immutable, module_hash(&module));
         let _ = fs::remove_dir_all(dir);
     }
 

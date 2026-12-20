@@ -11,12 +11,12 @@ use bitcoin::{
 };
 use charms_client::{
     NormalizedSpell, NormalizedTransaction,
+    attestation::FALCON_1024_SIG_LEN,
     bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
     scrolls::{SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell},
     tx::{Chain, Tx},
 };
 use charms_data::{TxId, UtxoId, util};
-use charms_teevm::crypto::FALCON_1024_SIG_LEN;
 use std::{collections::BTreeMap, str::FromStr};
 
 pub(crate) const DUST_LIMIT: Amount = Amount::from_sat(300);

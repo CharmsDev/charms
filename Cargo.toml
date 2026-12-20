@@ -22,7 +22,6 @@ members = [
     "charms-data",
     "charms-verifier",
     "charms-sdk",
-    "charms-teevm",
 ]
 exclude = ["charms-spell-checker"]
 
@@ -47,6 +46,7 @@ ciborium-io = { version = "0.2.2" }
 cml-chain = { version = "6.2.0", default-features = false }
 cml-core = { version = "6.2.0", default-features = false }
 ed25519-dalek = { version = "2", default-features = false }
+fn-dsa = { version = "=0.4.0" }
 hex = { version = "0.4.3" }
 pallas-addresses = { version = "1.5.2" }
 pallas-codec = { version = "1.5.2" }
@@ -57,6 +57,8 @@ serde = { version = "1.0" }
 serde_json = { version = "1.0.157" }
 serde_yaml = { version = "0.9.34" }
 sha2 = { version = "0.10.9" }
+teevm-core = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false }
+teevm-wasi-p3 = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false, features = ["prove"] }
 test-strategy = { version = "0.4.5" }
 tracing = { version = "0.1" }
 
@@ -67,7 +69,7 @@ pre-v16-groth16 = ["charms-verifier/pre-v16-groth16"]
 # teeVM session transport for the CLI and the proving component.
 teevm = [
     "dep:teevm-wasi-p3",
-    "dep:teevm-core",
+    "teevm-core/prove",
     "dep:rand_chacha",
 ]
 # WIT exports for the proving component. Separate from `teevm` so charms-cli
@@ -77,8 +79,13 @@ component = [
     "teevm",
     "dep:wit-bindgen",
 ]
-test-overrides = ["teevm", "teevm-wasi-p3/test-overrides"]
-test-helpers = []
+test-overrides = [
+    "teevm",
+    "teevm-wasi-p3/test-overrides",
+    "charms-client/test-overrides",
+    "charms-verifier/test-overrides",
+]
+test-helpers = ["charms-client/test-support"]
 
 [dependencies]
 alloy-consensus = { version = "1.8.3", default-features = false, features = ["std"] }
@@ -92,9 +99,8 @@ bech32 = { version = "0.11.1" }
 bitcoin = { workspace = true, features = ["rand", "rand-std"] }
 charms-app-runner = { path = "./charms-app-runner", version = "16.0.0" }
 charms-client = { path = "./charms-client", version = "16.0.0" }
-charms-data = { path = "./charms-data", version = "16.0.0" }
+charms-data = { path = "./charms-data", version = "16.0.0", features = ["v16-pins"] }
 charms-verifier = { path = "./charms-verifier", version = "16.0.0" }
-charms-teevm = { path = "./charms-teevm", version = "16.0.0" }
 cml-chain = { workspace = true }
 cml-core = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -109,15 +115,16 @@ serde_json = { workspace = true }
 serde_with = { version = "3.25.0", features = ["base64"] }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
+teevm-core = { workspace = true, default-features = false }
 tracing = { workspace = true }
 rand_chacha = { version = "0.10.0", optional = true }
 
 [target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
-teevm-core = { git = "https://github.com/teevm/teevm", rev = "6ad15e995fc3ffdd7e29f072e370c011d79b770d", optional = true }
-teevm-wasi-p3 = { git = "https://github.com/teevm/teevm", rev = "6ad15e995fc3ffdd7e29f072e370c011d79b770d", default-features = false, optional = true }
+teevm-wasi-p3 = { workspace = true, optional = true }
 wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "async"], optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+charms-client = { path = "./charms-client", version = "16.0.0", features = ["test-support"] }
 tokio = { version = "1.54", features = ["macros", "rt"] }
 alloy-signer = { version = "1.8.3", default-features = false }
 alloy-signer-local = { version = "1.8.3", default-features = false }

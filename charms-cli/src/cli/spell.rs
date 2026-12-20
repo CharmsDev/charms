@@ -22,8 +22,7 @@ use charms_client::{
     CURRENT_VERSION, VerificationPins, collect_version_changed_apps_with_plain_cardano,
     tx::{Chain, Tx, by_txid},
 };
-use charms_data::{AppSignature, B32, UtxoId, util};
-use charms_teevm::pins::V16DeploymentPins;
+use charms_data::{AppSignature, B32, UtxoId, pins::V16DeploymentPins, util};
 use charms_verifier::SPELL_VK;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};
@@ -653,11 +652,11 @@ mod tests {
     };
     use charms_client::{
         NormalizedCharms,
+        attestation::test_support::sign_falcon_1024,
         bitcoin_tx::BitcoinTx,
         tx::{EnchantedTx, extract_spell_for_display, to_serialized_pv},
     };
     use charms_data::{App, Data, NativeOutput, TOKEN, TxId};
-    use charms_teevm::crypto::sign_falcon_1024;
     use std::path::PathBuf;
 
     fn p2wpkh(byte: u8) -> ScriptBuf {

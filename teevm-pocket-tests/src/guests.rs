@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use charms_teevm::pins::{PIN_ENV_PREFIX, PINS_FILE_ENV, V16DeploymentPins};
+use charms_data::pins::{PIN_ENV_PREFIX, PINS_FILE_ENV, V16DeploymentPins};
 use serde_json::Value;
 
 /// teeVM v0 rejects larger modules.
@@ -58,6 +58,8 @@ impl GuestBuilder {
 
     /// Builds `bin` of the guest crate `crate_dir` for `wasm32-wasip1` the way
     /// `charms-spell-checker/build-guests.sh` does, with `pins_file` as the only pin source.
+    /// When `attestation_key` is `Some`, compiles with `--features test-overrides` and
+    /// `TEEVM_ATTESTATION_KEY` so `teevm_core::PINNED_ATTESTATION_KEY` pins PocketIC's key.
     /// `while_building` runs every few seconds until cargo exits: a PocketIC server stops once it
     /// has gone a minute without a request.
     pub fn build(
@@ -65,6 +67,7 @@ impl GuestBuilder {
         crate_dir: &str,
         bin: &str,
         pins_file: Option<&Path>,
+        attestation_key: Option<&[u8]>,
         mut while_building: impl FnMut(),
     ) -> anyhow::Result<Vec<u8>> {
         let dir = repo_root().join(crate_dir);
@@ -82,6 +85,10 @@ impl GuestBuilder {
         }
         if let Some(path) = pins_file {
             cargo.env(PINS_FILE_ENV, path);
+        }
+        if let Some(key) = attestation_key {
+            cargo.args(["--features", "test-overrides"]);
+            cargo.env("TEEVM_ATTESTATION_KEY", hex::encode(key));
         }
         eprintln!("building {bin} ({crate_dir}) into {}", self.target_dir.display());
         let mut child = cargo.spawn().context("running cargo")?;
@@ -115,6 +122,7 @@ fn inherited_build_env() -> Vec<OsString> {
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_BUILD_TARGET",
         "CARGO_TARGET_DIR",
+        "TEEVM_ATTESTATION_KEY",
         PINS_FILE_ENV,
     ];
     let mut names: Vec<OsString> = fixed.iter().map(OsString::from).collect();

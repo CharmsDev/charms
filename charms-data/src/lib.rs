@@ -23,6 +23,9 @@ use serde::{
 };
 use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};
 
+/// Charms v16 deployment pins for build-time injection.
+#[cfg(feature = "v16-pins")]
+pub mod pins;
 /// CBOR serialization helpers for Charms values.
 pub mod util;
 

@@ -27,12 +27,12 @@ _doctests:
     fi
     exec cargo test --locked --workspace --doc
 
-# Workspace, charms-client, charms-teevm, and doctests.
+# Workspace, charms-client, charms-data pins, and doctests.
 [group: 'test']
 test: \
     (_rust "--locked" "--workspace") \
     (_rust "--locked" "-p" "charms-client") \
-    (_rust "--locked" "-p" "charms-teevm" "--all-features") \
+    (_rust "--locked" "-p" "charms-data" "--features" "v16-pins") \
     _doctests
 
 # Every CI test suite.

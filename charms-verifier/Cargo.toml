@@ -18,21 +18,22 @@ default = ["pre-v16-groth16", "spv"]
 pre-v16-groth16 = ["charms-client/pre-v16-groth16"]
 spv = ["charms-client/spv"]
 component = ["dep:wit-bindgen"]
+test-overrides = ["charms-client/test-overrides"]
 
 [dependencies]
 charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate"] }
-charms-data = { path = "../charms-data", version = "16.0.0" }
-charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
+charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
 serde_json = { workspace = true }
 
 [target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
 wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros"], optional = true }
 
 [build-dependencies]
-charms-teevm = { path = "../charms-teevm", version = "16.0.0" }
+charms-data = { path = "../charms-data", version = "16.0.0", features = ["v16-pins"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate", "test-support"] }
 ciborium = { workspace = true }
 rand_chacha = "0.3.1"
 serde_json = { workspace = true }

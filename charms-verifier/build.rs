@@ -1,6 +1,6 @@
 //! Compiles v16 deployment pins into `charms-verifier`.
 
-use charms_teevm::pins::{PINS_FILE_ENV, V16DeploymentPins};
+use charms_data::pins::{PINS_FILE_ENV, V16DeploymentPins};
 use std::{env, fs, path::Path};
 
 fn main() {

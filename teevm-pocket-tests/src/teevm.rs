@@ -1,5 +1,5 @@
 //! The teeVM canister and its credit ledger in PocketIC, called the way a Charms client calls
-//! them: Candid wire types from `charms-teevm`, private inputs sealed with its HPKE envelope.
+//! them: Candid wire types from `teevm-core`, private inputs sealed with its HPKE envelope.
 
 use std::{
     collections::BTreeSet,
@@ -10,16 +10,6 @@ use std::{
 
 use anyhow::{Context, ensure};
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
-use charms_teevm::{
-    SignatureScheme,
-    crypto::certified_attestation_key_hash,
-    envelope::seal_private_input,
-    types::{
-        AttestationKeyResponse, AttestationKeyResult, CanisterError, DeployRequest, DeployResult,
-        ModuleMetadataRequest, ModuleMetadataResult, PrepareError, PrepareRequest, PrepareResult,
-        PublicKeyRequest, PublicKeyResult, RunRequest, RunResult, Signed,
-    },
-};
 use flate2::{Compression, write::GzEncoder};
 use ic_agent::{Agent, Certificate, lookup_value};
 use pocket_ic::{
@@ -28,6 +18,12 @@ use pocket_ic::{
 };
 use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
+use teevm_core::{
+    AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResult,
+    Error as CanisterError, ModuleMetadataRequest, ModuleMetadataResult, Nonce, PrepareError,
+    PrepareRequest, PrepareResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResult,
+    SignatureScheme, Signed, Vk, attestation_key_hash, seal,
+};
 
 use crate::hedge;
 
@@ -339,7 +335,7 @@ impl TeeVm {
         let path: [&[u8]; 3] = [b"canister", self.id.as_slice(), b"certified_data"];
         let certified = lookup_value(&certificate, path)?;
         ensure!(
-            certified == certified_attestation_key_hash(&response.public_key),
+            certified == attestation_key_hash(&response.public_key),
             "the certificate does not certify the attestation key"
         );
         Ok(())
@@ -443,11 +439,11 @@ impl TeeVm {
             Ok(response) => response.encryption_key.into_vec(),
             Err(error) => panic!("prepare failed: {error:?}"),
         };
-        let encrypted_input = seal_private_input(
+        let encrypted_input = seal(
             &encryption_key,
-            vk,
-            &nonce,
-            caller.as_slice(),
+            &Vk::new(*vk),
+            &Nonce::new(nonce),
+            &caller,
             stdin,
             &mut ChaCha20Rng::from_seed(nonce),
         )

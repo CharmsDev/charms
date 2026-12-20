@@ -89,7 +89,7 @@ teevm() { (cd "$TEEVM_DIR" && icp canister call -e production teevm "$@"); }
 pin() { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CHARMS_V16_PINS_FILE" >"$CHARMS_V16_PINS_FILE.tmp" && mv "$CHARMS_V16_PINS_FILE.tmp" "$CHARMS_V16_PINS_FILE"; }
 ```
 
-`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-teevm/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
+`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-data/src/pins.rs`, and values are hex. The loader rejects module VKs that are not pairwise distinct. Leave `teevm_canister_id` out, which selects the production canister.
 
 Keep every `.wasm` file you deploy in `$V16/wasm`. A replacement deploy signs the BLAKE3 hash of the stored module.
 
@@ -117,23 +117,18 @@ An in-place upgrade over a pre-hedge or pre-nonce teeVM is not supported. A rein
 
 The same `S` reproduces the same keys after a later reinstall.
 
-### 2. Record the attestation key
+### 2. Verify the attestation key
 
 ```bash
 teevm attestation_key --query
 ```
 
-Verify the response before you pin it:
+Verify the response before deploying modules:
 
 1. Verify the CBOR `certificate` against the IC root public key, including the subnet delegation, `canister_ranges`, and `/time`.
-2. Confirm that `/canister/tacke-5iaaa-aaaay-aae4q-cai/certified_data` equals `SHA-256("teevm/v0/certified-attestation-key" || public_key)`. `charms_teevm::crypto::certified_attestation_key_hash` computes this value.
+2. Confirm that `/canister/tacke-5iaaa-aaaay-aae4q-cai/certified_data` equals `SHA-256("teevm/v0/certified-attestation-key" || public_key)`. `teevm_core::attestation_key_hash` computes this value.
 3. Confirm that the certified `module_hash` is the teeVM build from step 1, and that `controllers` lists only the deploy identity.
-
-Then pin the 1793-byte `public_key`.
-
-```bash
-pin attestation_key <public_key hex>
-```
+4. Confirm that the 1793-byte `public_key` matches `teevm_core::MAINNET_ATTESTATION_KEY` (pinned in `teevm-core`). For a non-mainnet test canister, build with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<public_key hex>`.
 
 ### 3. Create the five developer keys
 
@@ -173,7 +168,7 @@ Check these results:
 
 - `deploy` returns `CARDANO_VK`.
 - `module_metadata` returns `Updatable` with `version = 1` and a null `previous_hash`.
-- The `public_keys` attestation verifies under `attestation_key` for `CARDANO_VK`, `ZERO32`, and the teeVM canister ID. `charms_teevm::crypto::verify_public_keys_attestation` performs this check.
+- The `public_keys` attestation verifies under `teevm_core::PINNED_ATTESTATION_KEY` for `CARDANO_VK`, `ZERO32`, and the teeVM canister ID. `teevm_core::verify_public_keys` performs this check.
 
 Then pin the 32-byte Ed25519 key and its hash.
 
@@ -224,10 +219,10 @@ The `scrolls_ethereum` key must equal `ETHEREUM_FINALITY.vkey` in `charms-client
 
 ### 6. Deploy the immutable spell checker
 
-The spell checker compiles in `attestation_key`, `scrolls_bitcoin_vk`, `scrolls_litecoin_vk`, `cardano_vkey_hash`, `v16_cardano_script`, `pre_v16_burn_script_hash`, and the four finality keys. Confirm that every one of these pins is set before you build. You cannot replace this module.
+The spell checker compiles in `scrolls_bitcoin_vk`, `scrolls_litecoin_vk`, `cardano_vkey_hash`, `v16_cardano_script`, `pre_v16_burn_script_hash`, and the four finality keys (plus `teevm_core::PINNED_ATTESTATION_KEY`). Confirm that every one of these pins is set before you build. You cannot replace this module.
 
 ```bash
-jq '{attestation_key, scrolls_bitcoin_vk, scrolls_litecoin_vk, cardano_vkey_hash, v16_cardano_script, pre_v16_burn_script_hash, bitcoin_finality_vkey, litecoin_finality_vkey, cardano_finality_vkey, ethereum_finality_vkey} | map_values(. != null)' "$CHARMS_V16_PINS_FILE"
+jq '{scrolls_bitcoin_vk, scrolls_litecoin_vk, cardano_vkey_hash, v16_cardano_script, pre_v16_burn_script_hash, bitcoin_finality_vkey, litecoin_finality_vkey, cardano_finality_vkey, ethereum_finality_vkey} | map_values(. != null)' "$CHARMS_V16_PINS_FILE"
 
 charms-spell-checker/build-guests.sh
 cp target/teevm-guests/charms-spell-checker.wasm "$V16/wasm/spell-checker.wasm"

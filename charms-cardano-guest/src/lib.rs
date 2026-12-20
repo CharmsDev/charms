@@ -15,8 +15,7 @@ use charms_client::{
     charms,
     tx::{to_serialized_pv, verify_spell_proof},
 };
-use charms_data::{App, B32, NFT, TOKEN, util};
-use charms_teevm::pins::V16DeploymentPins;
+use charms_data::{App, B32, NFT, TOKEN, pins::V16DeploymentPins, util};
 use cml_chain::{
     Deserialize as _, PolicyId,
     address::Address,

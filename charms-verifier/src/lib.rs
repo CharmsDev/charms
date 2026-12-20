@@ -14,7 +14,7 @@ pub use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction, VerificationPins,
     bitcoin_tx, cardano_tx, request, tx,
 };
-pub use charms_teevm::pins::V16DeploymentPins;
+pub use charms_data::pins::V16DeploymentPins;
 
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 mod component;
@@ -59,9 +59,12 @@ pub fn extract_and_verify_spell_with_pins(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charms_client::{ethereum_tx::record_with_proof, tx::to_serialized_pv};
+    use charms_client::{
+        attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
+        ethereum_tx::record_with_proof,
+        tx::to_serialized_pv,
+    };
     use charms_data::{NativeOutput, TxId, UtxoId};
-    use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
     use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
     #[test]

@@ -12,16 +12,17 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 charms-client = { path = "../charms-client", default-features = false }
-charms-data = { path = "../charms-data" }
-charms-teevm = { path = "../charms-teevm" }
+charms-data = { path = "../charms-data", features = ["v16-pins"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_with = "3.25.0"
+teevm-core = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false }
 
 [build-dependencies]
-charms-teevm = { path = "../charms-teevm" }
+charms-data = { path = "../charms-data", features = ["v16-pins"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+charms-client = { path = "../charms-client", default-features = false, features = ["test-support"] }
 hex = "0.4.3"
 rand_chacha = "0.3.1"
 serde_json = "1.0"

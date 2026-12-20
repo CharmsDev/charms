@@ -31,7 +31,6 @@ use charms_client::{
     utxo_id_hash,
 };
 use charms_data::{App, Data, NativeOutput, UtxoId, util};
-use charms_teevm::SignatureScheme;
 use cml_chain::{
     Serialize as _, Value,
     address::{Address, EnterpriseAddress},
@@ -44,6 +43,7 @@ use cml_chain::{
         TransactionOutput, TransactionWitnessSet,
     },
 };
+use teevm_core::SignatureScheme;
 use cml_core::serialization::RawBytesEncoding;
 use ed25519_dalek::Signer;
 use teevm_pocket_tests::teevm::{Run, TeeVm};
@@ -155,7 +155,7 @@ pub fn scrolls_key(
     teevm: &TeeVm,
     scrolls_vk: &[u8; 32],
     signing_nonce: &[u8; 32],
-) -> (XOnlyPublicKey, charms_teevm::types::PublicKeyAttestation) {
+) -> (XOnlyPublicKey, charms_client::attestation::PublicKeyAttestation) {
     let (key, attestation) = w.attested_key(teevm, scrolls_vk, signing_nonce, SCHNORR);
     (XOnlyPublicKey::from_slice(&key).unwrap(), attestation)
 }

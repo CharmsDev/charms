@@ -10,7 +10,6 @@ on:
       - 'charms-cardano-guest/**'
       - 'charms-eth-verifier-guest/**'
       - 'charms-metadata-guest/**'
-      - 'charms-teevm/**'
       - 'charms-client/**'
       - 'charms-data/**'
       - 'charms-app-runner/**'
