@@ -1,8 +1,10 @@
 use super::*;
 use cbor_event::Sz;
-use charms_client::cardano_tx::policy_id;
+use charms_client::{
+    attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
+    cardano_tx::policy_id,
+};
 use charms_data::{Data, SCROLL};
-use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
 use cml_chain::{
     Serialize as _, Value,
     address::EnterpriseAddress,

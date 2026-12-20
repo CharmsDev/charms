@@ -11,24 +11,21 @@ use bitcoin::{
 };
 use charms_client::{
     NormalizedCharms, NormalizedSpell,
+    attestation::{
+        PublicKeyAttestation,
+        test_support::{keygen_falcon_1024, sign_falcon_1024, sign_public_keys_attestation},
+    },
     bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
     ethereum_tx::EthereumFinality,
     finality::FinalityVkeys,
     tx::{Tx, extract_spell_for_display},
 };
 use charms_data::{App, AppInput, B32, Data, SCROLL, TOKEN, TxId, UtxoId};
-use charms_teevm::{
-    SignatureScheme,
-    crypto::{
-        keygen_falcon_1024, public_keys_attestation_message, sign_falcon_1024,
-        sign_public_keys_attestation,
-    },
-    types::PublicKeyAttestation,
-};
 use ed25519_dalek::SigningKey;
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::OnceLock};
+use teevm_core::{SignatureScheme, SigningNonce, Vk, public_keys_message};
 
 mod beams;
 mod cardano;
@@ -44,8 +41,7 @@ const ETH_CHARMS: [u8; 20] = [0x33; 20];
 
 /// `(secret_key, public_key)` of a deterministic Falcon-1024 key.
 fn falcon_key(seed: u64) -> (Vec<u8>, Vec<u8>) {
-    let (secret_key, public_key) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(seed));
-    (secret_key.to_vec(), public_key)
+    keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(seed))
 }
 
 /// The test teeVM key: both `V16_FALCON_PUBKEY` and the canister `attestation_key`.
@@ -70,7 +66,8 @@ fn attest_with(
     keys: BTreeMap<SignatureScheme, Vec<u8>>,
 ) -> PublicKeyAttestation {
     let canister = Pins::default().teevm_canister_id;
-    let message = public_keys_attestation_message(vk, nonce, &canister, &keys).unwrap();
+    let message =
+        public_keys_message(&Vk::new(*vk), &SigningNonce::new(*nonce), &canister, &keys).unwrap();
     let attestation = sign_public_keys_attestation(
         attestation_secret_key,
         &message,
@@ -112,7 +109,7 @@ fn finality_vkey(seed: u8) -> [u8; 32] {
 
 fn pins() -> Pins {
     VerificationPins {
-        attestation_key: falcon().1.clone(),
+        test_attestation_key: Some(falcon().1.clone()),
         scrolls_bitcoin_vk: SCROLLS_BITCOIN_VK,
         scrolls_litecoin_vk: SCROLLS_LITECOIN_VK,
         cardano_vkey_hash: cardano::vkey_hash(&cardano::cosigner()),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the six teeVM guests for wasm32-wasip1 and copy the modules to target/teevm-guests.
-# Deployment pins come from the environment (see charms-teevm's V16DeploymentPins::from_env);
+# Deployment pins come from the environment (see charms-data's V16DeploymentPins::from_env);
 # an unset pin is compiled in as a fail-closed sentinel.
 set -euo pipefail
 

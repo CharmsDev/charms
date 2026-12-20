@@ -14,8 +14,7 @@ use charms_client::{
     finality::{bitcoin_finality_message, verify_ed25519_finality},
     tx::{EnchantedTx, Tx, VerificationPins},
 };
-use charms_data::{App, util};
-use charms_teevm::pins::V16DeploymentPins;
+use charms_data::{App, pins::V16DeploymentPins, util};
 use metadata::{app_key, created_reference, metadata_from, metadata_hash, reference_nft};
 use serde::{Deserialize, Serialize};
 

@@ -1,7 +1,10 @@
 use super::*;
-use charms_client::{CURRENT_VERSION, NormalizedCharms, NormalizedSpell, tx::to_serialized_pv};
+use charms_client::{
+    CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
+    attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
+    tx::to_serialized_pv,
+};
 use charms_data::{App, B32, Data, TOKEN, TxId, UtxoId};
-use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_json::Value;
 use sha3::{Digest, Keccak256};

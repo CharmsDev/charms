@@ -1,6 +1,6 @@
 //! Compiles the spell-checker deployment pins. `SPELL_VK` and `V16_FALCON_PUBKEY` stay out.
 
-use charms_teevm::pins::{PINS_FILE_ENV, V16DeploymentPins};
+use charms_data::pins::{PINS_FILE_ENV, V16DeploymentPins};
 use serde_json::Value;
 use std::{env, fs, path::Path};
 
@@ -8,7 +8,6 @@ use std::{env, fs, path::Path};
 /// are this module's own identity and come from stdin under a teeVM attestation.
 const COMPILED: &[&str] = &[
     "teevm_canister_id",
-    "attestation_key",
     "scrolls_bitcoin_vk",
     "scrolls_litecoin_vk",
     "cardano_vkey_hash",

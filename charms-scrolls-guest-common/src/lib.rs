@@ -15,8 +15,7 @@ use charms_client::{
     },
     tx::{EnchantedTx, Tx, VerificationPins},
 };
-use charms_data::util;
-use charms_teevm::pins::V16DeploymentPins;
+use charms_data::{pins::V16DeploymentPins, util};
 
 /// Fixtures for Scrolls guest tests.
 #[cfg(any(test, feature = "test-support"))]

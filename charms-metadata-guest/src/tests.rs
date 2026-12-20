@@ -9,11 +9,11 @@ use bitcoin::{
 };
 use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
+    attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
     bitcoin_tx::{SPELL_MARKER, parse_spell_and_proof_from_op_return},
     tx::{extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::{B32, Data, NFT, TOKEN};
-use charms_teevm::crypto::{keygen_falcon_1024, sign_falcon_1024};
 use ed25519_dalek::{Signer, SigningKey};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::Serialize;

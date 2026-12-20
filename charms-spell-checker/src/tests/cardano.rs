@@ -1,11 +1,11 @@
 use super::*;
 use charms_client::{
     apps,
+    attestation::FALCON_1024_SIG_LEN,
     cardano_tx::{CardanoTx, asset_name, original_tx_body_hash, v16_policy_id, v16_script_for_vk},
     tx::EnchantedTx,
 };
 use charms_data::NativeOutput;
-use charms_teevm::crypto::FALCON_1024_SIG_LEN;
 use cml_chain::{
     Value,
     address::{Address, EnterpriseAddress},
