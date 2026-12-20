@@ -2,13 +2,26 @@
 
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use anyhow::Context;
-#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+#[cfg(any(
+    test,
+    all(feature = "component", target_os = "wasi", target_env = "p3")
+))]
 use anyhow::anyhow;
 use anyhow::bail;
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+use candid::Principal;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use charms::session::SessionTransport;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use charms::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+use charms_teevm::pins::V16DeploymentPins;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
 #[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 use teevm_wasi_p3::Config;
@@ -71,11 +84,29 @@ pub fn prover(identity: Identity) -> anyhow::Result<ProveSpellTxImpl<SessionTran
 /// A prover for PocketIC or another network.
 #[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 pub fn prover_open(config: Config) -> anyhow::Result<ProveSpellTxImpl<SessionTransport>> {
-    let pins = deployment_pins()?;
+    let pins = pins_for_canister(deployment_pins()?, &config.canister_id)?;
     let transport = SessionTransport::open(config)?;
     Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
         transport, pins,
     )))
+}
+
+/// Deployment pins whose teeVM canister is `canister_id`.
+///
+/// Attestation checks bind replies to [`V16DeploymentPins::teevm_canister_id`]. A test
+/// session that talks to another canister must verify under that same principal.
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+pub fn pins_for_canister(
+    mut pins: V16DeploymentPins,
+    canister_id: &str,
+) -> anyhow::Result<V16DeploymentPins> {
+    let canister = Principal::from_text(canister_id)
+        .map_err(|e| anyhow!("teeVM canister {canister_id} is not a principal: {e}"))?;
+    pins.teevm_canister_id = Some(canister.as_slice().to_vec());
+    Ok(pins)
 }
 
 /// Builds a `Session::open` config for `canister_id`.
@@ -123,6 +154,7 @@ pub fn identity_from_pem_file(path: &std::path::Path) -> anyhow::Result<Identity
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candid::Principal;
     use ed25519_dalek::pkcs8::EncodePrivateKey as _;
     use k256::pkcs8::LineEnding;
 
@@ -196,5 +228,18 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("not a secp256k1 or Ed25519"), "{err}");
+    }
+
+    #[test]
+    fn test_canister_replaces_the_production_pin() {
+        let pins = pins_for_canister(V16DeploymentPins::default(), "aaaaa-aa").unwrap();
+        assert_eq!(
+            pins.teevm_canister_id(),
+            Principal::from_text("aaaaa-aa").unwrap().as_slice()
+        );
+        assert_ne!(
+            pins.teevm_canister_id(),
+            V16DeploymentPins::default().teevm_canister_id()
+        );
     }
 }
