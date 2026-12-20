@@ -10,11 +10,8 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
-[[example]]
-name = "prove"
-path = "src/component.rs"
-crate-type = ["cdylib"]
-required-features = ["component"]
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [workspace]
 members = [
@@ -67,15 +64,20 @@ tracing = { version = "0.1" }
 default = ["pre-v16-groth16"]
 # Verifies released v0 to v15 Groth16 proofs.
 pre-v16-groth16 = ["charms-verifier/pre-v16-groth16"]
-# The proving component and the CLI session transport.
-component = [
-    "pre-v16-groth16",
+# teeVM session transport for the CLI and the proving component.
+teevm = [
     "dep:teevm-wasi-p3",
     "dep:teevm-core",
-    "dep:wit-bindgen",
     "dep:rand_chacha",
 ]
-test-overrides = ["component", "teevm-wasi-p3/test-overrides"]
+# WIT exports for the proving component. Separate from `teevm` so charms-cli
+# can use the session transport without pulling in these exports.
+component = [
+    "pre-v16-groth16",
+    "teevm",
+    "dep:wit-bindgen",
+]
+test-overrides = ["teevm", "teevm-wasi-p3/test-overrides"]
 test-helpers = []
 
 [dependencies]

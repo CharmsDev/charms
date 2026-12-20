@@ -9,7 +9,7 @@ struct Charms;
 
 impl wasip3::exports::cli::run::Guest for Charms {
     async fn run() -> Result<(), ()> {
-        match charms_cli::run().await {
+        match crate::run().await {
             Ok(()) => Ok(()),
             Err(error) => {
                 eprintln!("Error: {error:#}");

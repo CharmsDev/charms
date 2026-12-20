@@ -114,7 +114,7 @@ fn explicit_override_wins_over_the_sibling_component() {
 fn cargo_layout_is_used_when_no_sibling_component_exists() {
     let root = temp_root();
     let host = root.path().join("debug/charms");
-    let cargo_component = root.path().join("wasm32-wasip3/debug/examples/charms.wasm");
+    let cargo_component = root.path().join("wasm32-wasip3/debug/charms_cli.wasm");
     copy_wrapper(&host);
     fs::create_dir_all(cargo_component.parent().unwrap()).unwrap();
     fs::write(&cargo_component, b"cargo").unwrap();

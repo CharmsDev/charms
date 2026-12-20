@@ -17,14 +17,14 @@ fn component() -> PathBuf {
     let target = std::env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
-    target.join("wasm32-wasip3/debug/examples/charms.wasm")
+    target.join("wasm32-wasip3/debug/charms_cli.wasm")
 }
 
 fn wasmtime(args: &[&str]) -> Command {
     let component = component();
     assert!(
         component.is_file(),
-        "missing {}: cargo build --target wasm32-wasip3 -p charms-cli --features component --example charms",
+        "missing {}: cargo build --target wasm32-wasip3 -p charms-cli --features component",
         component.display()
     );
     let wasmtime = std::env::var("WASMTIME").unwrap_or_else(|_| "wasmtime".to_string());
@@ -62,7 +62,7 @@ fn charms(args: &[&str]) -> Command {
     let component = component();
     assert!(
         component.is_file(),
-        "missing {}: cargo build --target wasm32-wasip3 -p charms-cli --features component --example charms",
+        "missing {}: cargo build --target wasm32-wasip3 -p charms-cli --features component",
         component.display()
     );
     let mut cmd = Command::new(wrapper());
@@ -151,9 +151,9 @@ fn charm_token_transfer() -> String {
 }
 
 /// The CLI is the wasip3 component, not a Cargo bin. `cargo test --workspace` skips this.
-/// CI builds the example, then runs `cargo test --test show_spell_absent -- --ignored`.
+/// CI builds the CLI component, then runs `cargo test --test show_spell_absent -- --ignored`.
 #[test]
-#[ignore = "needs target/wasm32-wasip3/debug/examples/charms.wasm"]
+#[ignore = "needs target/wasm32-wasip3/debug/charms_cli.wasm"]
 fn a_charm_token_transfer_matches_a_bitcoin_transaction_with_no_spell() {
     let transfer = charm_token_transfer();
     for json in [false, true] {
@@ -186,7 +186,7 @@ fn a_charm_token_transfer_matches_a_bitcoin_transaction_with_no_spell() {
 }
 
 /// The CLI is the wasip3 component. `cargo test --workspace` skips these.
-/// CI builds the example, then runs `cargo test --test show_spell_absent -- --ignored`.
+/// CI builds the CLI component, then runs `cargo test --test show_spell_absent -- --ignored`.
 #[test]
 #[ignore = "needs the wasip3 component"]
 fn a_piped_spell_is_read_from_stdin() {

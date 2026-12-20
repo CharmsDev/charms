@@ -28,7 +28,7 @@ cargo build --release --locked --target wasm32-wasip3 -p charms-verifier --featu
 
 The component is `target/wasm32-wasip3/release/charms_verifier.wasm`. The WIT export is `extract-and-verify-spell`. `tx-json` is JSON of a Charms `Tx`. The result is CBOR of the verified `NormalizedSpell`.
 
-This component is much smaller than the `charms` proving component. Use it when you only need to read a spell.
+This component is much smaller than the `charms` component. Use it when you only need to read a spell.
 
 ## Node.js
 

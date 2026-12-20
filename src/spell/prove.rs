@@ -14,7 +14,7 @@ use charms_teevm::{
     SignatureScheme, crypto::verify_falcon_1024, pins::V16DeploymentPins,
     types::PublicKeyAttestation,
 };
-#[cfg(any(feature = "component", test))]
+#[cfg(any(feature = "teevm", test))]
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,7 +102,7 @@ pub trait TeeVmTransport: MaybeSend + MaybeSync {
 }
 
 /// A ChaCha20 RNG seeded from the platform's randomness.
-#[cfg(any(feature = "component", test))]
+#[cfg(any(feature = "teevm", test))]
 pub fn seeded_rng() -> anyhow::Result<ChaCha20Rng> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow!("no platform randomness: {e}"))?;

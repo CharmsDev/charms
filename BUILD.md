@@ -22,12 +22,12 @@ cargo build --locked --target wasm32-wasip3 -p charms-verifier --features compon
 # Build the charms CLI component. WASI stays at 0.3.0.
 # .cargo/config.toml points secp256k1-sys at clang-23.
 # `bin/charms` is the POSIX wrapper that starts Wasmtime.
-cargo build --locked --target wasm32-wasip3 -p charms-cli --features component --example charms
+cargo build --locked --target wasm32-wasip3 -p charms-cli --features component
 ./bin/charms --version
-wasmtime run -S cli,http,p3 --dir . target/wasm32-wasip3/debug/examples/charms.wasm spell prove --identity id.pem ...
+wasmtime run -S cli,http,p3 --dir . target/wasm32-wasip3/debug/charms_cli.wasm spell prove --identity id.pem ...
 
-# Build the proving component. The WIT export is `prove`.
-cargo build --locked --target wasm32-wasip3 --features component --example prove
+# Build the charms component. The WIT exports are `prove` and `extract-and-verify-spell`.
+cargo build --locked --target wasm32-wasip3 --features component
 
 # Install the CLI locally. Uses the test profile (`opt-level = 3`, LTO off).
 # Writes `~/.cargo/bin/charms`, helper scripts, the app template, and `charms.wasm`.
@@ -41,9 +41,9 @@ charms --help
 # CHIP-0020 bench crates clone Helios and are not part of this recipe.
 just build-all
 
-# Host the proving component in JavaScript. jco 1.44.0 and preview3-shim 0.15.1
+# Host the charms component in JavaScript. jco 1.44.0 and preview3-shim 0.15.1
 # speak wasi:http. Node 26 or a JSPI-enabled browser is required.
-npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/examples/prove.wasm -o dist/charms --name charms
+npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms.wasm -o dist/charms --name charms
 
 # Host the verifier component in JavaScript. Same jco and Node 26 JSPI requirement.
 npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms_verifier.wasm -o dist/charms-verifier --name charms-verifier
@@ -87,9 +87,9 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 The `charms` crate builds for these targets:
 
 - **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments, and forwards `CHARMS_*` and `RUST_LOG`. `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `~/.cargo/bin`. `just stage-cli` writes the same files to `target/debug`.
-- **CLI component** (`charms-cli`, `wasm32-wasip3`, `--features component`, example `charms`). `wasi:cli/run` is the command. `spell prove` opens a `teevm-wasi-p3` session and calls the `charms` library. PEM parsing stays in `charms-cli`. teeVM sessions accept Ed25519 and secp256k1.
-- **Proving component** (`wasm32-wasip3`, `--features component`, example `prove`). The WIT export is `prove`. It takes JSON of a `ProveRequest` and an Ed25519 or secp256k1 identity, then returns JSON of the chain transactions. `Session::mainnet` is the production session. `Session::open` is only for PocketIC and local tests with `--features test-overrides`. jco 1.44 maps HTTP through `@bytecodealliance/preview3-shim`. Node 26 or a JSPI-enabled browser is required.
-- **`charms-verifier` component** (`wasm32-wasip3`) for browsers and Node. The WIT export is `extract-and-verify-spell`. It takes JSON of a `Tx` and returns CBOR of the verified spell. Default features verify released v0 to v15 Groth16 proofs and compile the Litecoin scrypt header-chain checker. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove. Use this component when you only need to read a spell. It is much smaller than the proving component.
+- **CLI component** (`charms-cli`, `wasm32-wasip3`, `--features component`). `wasi:cli/run` is the command. `spell prove` opens a `teevm-wasi-p3` session and calls the `charms` library. PEM parsing stays in `charms-cli`. teeVM sessions accept Ed25519 and secp256k1.
+- **`charms` component** (`wasm32-wasip3`, `--features component`). The WIT exports are `prove` and `extract-and-verify-spell`. `prove` takes JSON of a `ProveRequest` and an Ed25519 or secp256k1 identity, then returns JSON of the chain transactions. `extract-and-verify-spell` takes JSON of a `Tx` and returns CBOR of the verified spell. `Session::mainnet` is the production session. `Session::open` is only for PocketIC and local tests with `--features test-overrides`. jco 1.44 maps HTTP through `@bytecodealliance/preview3-shim`. Node 26 or a JSPI-enabled browser is required.
+- **`charms-verifier` component** (`wasm32-wasip3`) for browsers and Node. The WIT export is `extract-and-verify-spell`. It takes JSON of a `Tx` and returns CBOR of the verified spell. Default features verify released v0 to v15 Groth16 proofs and compile the Litecoin scrypt header-chain checker. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove. Use this component when you only need to read a spell. It is much smaller than the `charms` component.
 
 Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal. Apps and teeVM guests stay `wasm32-wasip1`.
 
@@ -97,8 +97,8 @@ Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as a
 
 The root Cargo workspace has these crates:
 
-- **charms** (root): client library and the `wasm32-wasip3` proving component. Builds spells, calls teeVM through `teevm-wasi-p3`, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions. The WIT export is `prove`.
-- **charms-cli**: the `charms` command line as a `wasm32-wasip3` component, plus the `bin/charms` wrapper.
+- **charms** (root): client library (`cdylib` + `rlib`) and the `wasm32-wasip3` component. Builds spells, calls teeVM through `teevm-wasi-p3`, and builds Bitcoin, Litecoin, Cardano, and Ethereum transactions. The WIT exports are `prove` and `extract-and-verify-spell`. The `teevm` feature is the session transport. The `component` feature adds the WIT exports.
+- **charms-cli**: the `charms` command line as a library (`cdylib` + `rlib`) and `wasm32-wasip3` component, plus the `bin/charms` wrapper.
 - **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
 - **charms-client**: Multi-chain transaction handling and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check, and the frozen verification keys for v0 through v15. Optional features:
   - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. `charms-client` and `charms-verifier` enable it by default. Pass `--no-default-features` to leave it out.

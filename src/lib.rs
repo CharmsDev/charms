@@ -12,6 +12,8 @@ pub mod ethereum_raw;
 /// v16 Scrolls Taproot scripts.
 pub mod script;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+mod component;
+#[cfg(all(feature = "teevm", target_os = "wasi", target_env = "p3"))]
 /// teeVM session transport for the proving component and the CLI.
 pub mod session;
 /// Spell proving, validation, and request types.

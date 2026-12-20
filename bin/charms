@@ -81,14 +81,14 @@ find_component() {
     fi
     profile=$(basename -- "$here")
     target=$(dirname -- "$here")
-    cargo_component="$target/wasm32-wasip3/$profile/examples/charms.wasm"
+    cargo_component="$target/wasm32-wasip3/$profile/charms_cli.wasm"
     if [ -f "$cargo_component" ]; then
         printf '%s\n' "$cargo_component"
         return 0
     fi
     repo=$(CDPATH= cd -- "$here/.." && pwd)
     for profile in debug release; do
-        cargo_component="$repo/target/wasm32-wasip3/$profile/examples/charms.wasm"
+        cargo_component="$repo/target/wasm32-wasip3/$profile/charms_cli.wasm"
         if [ -f "$cargo_component" ]; then
             printf '%s\n' "$cargo_component"
             return 0
@@ -96,7 +96,7 @@ find_component() {
     done
     die "the charms component was not found next to $here/charms.
 Build it with:
-  cargo build --target wasm32-wasip3 -p charms-cli --features component --example charms
+  cargo build --target wasm32-wasip3 -p charms-cli --features component
 or set CHARMS_COMPONENT to that file"
 }
 
