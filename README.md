@@ -64,7 +64,7 @@ const spellCbor = await api.extractAndVerifySpell(txJson);
 
 Callers that only read a spell should use `charms-verifier`. That component is much smaller.
 
-Install the same CLI to `~/.cargo/bin` with the test profile:
+Install the same CLI as a user-local app with the test profile. The command is `~/.local/bin/charms`. Put `~/.local/bin` on `PATH`.
 
 ```sh
 just install

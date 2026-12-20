@@ -4,7 +4,7 @@ Build, test, and repository layout for Charms. People and coding agents use this
 
 ## Build Commands
 
-`just` with no recipe prints the list. `just test` runs the root workspace, charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the `wasm32-wasip3` component with the test profile, then installs the `charms` shell wrapper, helper scripts, app template, and `charms.wasm` to `~/.cargo/bin`. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
+`just` with no recipe prints the list. `just test` runs the root workspace, charms-client, charms-teevm, and doctests. `just test-all` runs every CI suite. `just test-pocket` runs the PocketIC suite. It uses `TEEVM_WASM` and `TEEVM_LEDGER_WASM`, or the wasm files under `$TEEVM_DIR`, which defaults to `$HOME/teevm`. `just install` builds the `wasm32-wasip3` component with the test profile. It installs the `charms` shell wrapper, helper scripts, app template, and `charms.wasm` under `${XDG_DATA_HOME:-$HOME/.local/share}/charms`. It links `~/.local/bin/charms` to that wrapper. `just uninstall` removes that install. `just build-all` builds every release artifact in this repository. The Rust runner is `cargo nextest run` when `cargo-nextest` is on `PATH`, and `cargo test` otherwise. Override it with `just test-runner='cargo test' test` or `CARGO_TEST_RUNNER`.
 
 ```bash
 # Run the workspace tests. `cargo test` builds the host library and the `charms` binary.
@@ -30,11 +30,15 @@ wasmtime run -S cli,http,p3 --dir . target/wasm32-wasip3/debug/charms_cli.wasm s
 cargo build --locked --target wasm32-wasip3 --features component
 
 # Install the CLI locally. Uses the test profile (`opt-level = 3`, LTO off).
-# Writes `~/.cargo/bin/charms`, helper scripts, the app template, and `charms.wasm`.
-# Put `~/.cargo/bin` on `PATH`. Wasmtime 51 must be on `PATH`.
+# Writes the wrapper, helper scripts, the app template, and `charms.wasm` to
+# `${XDG_DATA_HOME:-~/.local/share}/charms`. `XDG_DATA_HOME` is used only when
+# it is set and absolute. Links `~/.local/bin/charms` to that wrapper.
+# Removes leftover Charms files from `~/.cargo/bin`.
+# Put `~/.local/bin` on `PATH`. Wasmtime 51 must be on `PATH`.
 # `WASMTIME` selects another Wasmtime binary.
 just install
 charms --help
+# just uninstall
 
 # Build every release artifact. Needs the Rust wasm targets, clang 23, Aiken, and Foundry.
 # Does not deploy canisters or contracts. Does not build teeVM.
@@ -86,7 +90,7 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 The `charms` crate builds for these targets:
 
-- **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments, and forwards `CHARMS_*` and `RUST_LOG`. `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `~/.cargo/bin`. `just stage-cli` writes the same files to `target/debug`.
+- **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments, and forwards `CHARMS_*` and `RUST_LOG`. `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `${XDG_DATA_HOME:-$HOME/.local/share}/charms` and links `~/.local/bin/charms` to the wrapper. `just stage-cli` writes the same files to `target/debug`.
 - **CLI component** (`charms-cli`, `wasm32-wasip3`, `--features component`). `wasi:cli/run` is the command. `spell prove` opens a `teevm-wasi-p3` session and calls the `charms` library. PEM parsing stays in `charms-cli`. teeVM sessions accept Ed25519 and secp256k1.
 - **`charms` component** (`wasm32-wasip3`, `--features component`). The WIT exports are `prove` and `extract-and-verify-spell`. `prove` takes JSON of a `ProveRequest` and an Ed25519 or secp256k1 identity, then returns JSON of the chain transactions. `extract-and-verify-spell` takes JSON of a `Tx` and returns CBOR of the verified spell. `Session::mainnet` is the production session. `Session::open` is only for PocketIC and local tests with `--features test-overrides`. jco 1.44 maps HTTP through `@bytecodealliance/preview3-shim`. Node 26 or a JSPI-enabled browser is required.
 - **`charms-verifier` component** (`wasm32-wasip3`) for browsers and Node. The WIT export is `extract-and-verify-spell`. It takes JSON of a `Tx` and returns CBOR of the verified spell. Default features verify released v0 to v15 Groth16 proofs and compile the Litecoin scrypt header-chain checker. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove. Use this component when you only need to read a spell. It is much smaller than the `charms` component.
@@ -211,7 +215,7 @@ Main commands in `charms-cli/src/cli/`. The `charms` wrapper runs every command.
 - `CHARMS_ICP_IDENTITY` - ICP identity PEM for `spell prove`. teeVM refuses the anonymous principal.
 - `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the `charms` wrapper runs.
 - `WASMTIME` - Wasmtime binary that the `charms` wrapper starts. The default is `wasmtime` on `PATH`.
-- `just install` copies the test-profile component to `~/.cargo/bin/charms.wasm`. The installed wrapper loads that file when `CHARMS_COMPONENT` is unset.
+- `just install` copies the test-profile component to `${XDG_DATA_HOME:-$HOME/.local/share}/charms/charms.wasm`. The installed wrapper loads that file when `CHARMS_COMPONENT` is unset.
 
 ## Testing
 
