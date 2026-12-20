@@ -23,7 +23,7 @@ Scrolls canisters and the other workspace crates depend on the `rlib`.
 
 ```sh
 rustup target add wasm32-wasip3
-cargo build --release --locked --target wasm32-wasip3 -p charms-verifier
+cargo build --release --locked --target wasm32-wasip3 -p charms-verifier --features component
 ```
 
 The component is `target/wasm32-wasip3/release/charms_verifier.wasm`. The WIT export is `extract-and-verify-spell`. `tx-json` is JSON of a Charms `Tx`. The result is CBOR of the verified `NormalizedSpell`.

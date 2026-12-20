@@ -17,7 +17,7 @@ cargo test <test_name>
 cargo test --locked -p charms-client
 
 # Build the charms-verifier component. jco transpile is in charms-verifier/README.md.
-cargo build --locked --target wasm32-wasip3 -p charms-verifier
+cargo build --locked --target wasm32-wasip3 -p charms-verifier --features component
 
 # Build the charms CLI component. WASI stays at 0.3.0.
 # .cargo/config.toml points secp256k1-sys at clang-23.

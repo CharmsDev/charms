@@ -1,9 +1,9 @@
 //! Extract a spell from a chain transaction and verify it.
 //!
 //! [`extract_and_verify_spell`] uses the [`SPELL_VK`] and pins compiled into this build.
-//! The `wasm32-wasip3` component exports the same check as `extract-and-verify-spell`.
-//! Default features verify released v0 to v15 Groth16 proofs. They also compile
-//! the Litecoin scrypt header-chain checker. Build with `--no-default-features`
+//! The `wasm32-wasip3` component, built with `--features component`, exports the same check as
+//! `extract-and-verify-spell`. Default features verify released v0 to v15 Groth16 proofs. They also
+//! compile the Litecoin scrypt header-chain checker. Build with `--no-default-features`
 //! to leave those checks out.
 //! This crate does not prove spells.
 
@@ -16,7 +16,7 @@ pub use charms_client::{
 };
 pub use charms_teevm::pins::V16DeploymentPins;
 
-#[cfg(all(target_os = "wasi", target_env = "p3"))]
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 mod component;
 
 include!(concat!(env!("OUT_DIR"), "/pins.rs"));
