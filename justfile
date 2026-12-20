@@ -113,7 +113,12 @@ test-pocket:
 # wasm32-wasip3 CLI component.
 [group: 'build']
 build-component:
-    cargo build --locked --profile=test --target wasm32-wasip3 --no-default-features --features component --example charms
+    cargo build --locked --profile=test --target wasm32-wasip3 -p charms-cli --features component --example charms
+
+# wasm32-wasip3 proving component.
+[group: 'build']
+build-prove:
+    cargo build --locked --profile=test --target wasm32-wasip3 --features component --example prove
 
 # wasm32-wasip3 verifier component.
 [group: 'build']
@@ -160,7 +165,8 @@ build-guests:
 [group: 'build']
 build-all:
     cargo build --locked --release --workspace
-    cargo build --locked --release --target wasm32-wasip3 --no-default-features --features component --example charms
+    cargo build --locked --release --target wasm32-wasip3 -p charms-cli --features component --example charms
+    cargo build --locked --release --target wasm32-wasip3 --features component --example prove
     sh -eu -c 'target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)[\"target_directory\"])"); mkdir -p "$target_dir/release"; install -m 755 bin/charms "$target_dir/release/charms"; install -m 755 bin/charms-app-new "$target_dir/release/charms-app-new"; install -m 755 bin/charms-app-build "$target_dir/release/charms-app-build"; install -m 755 bin/charms-package-name "$target_dir/release/charms-package-name"; rm -rf "$target_dir/release/charms-app-template"; cp -R app-template "$target_dir/release/charms-app-template"; install -m 644 "$target_dir/wasm32-wasip3/release/examples/charms.wasm" "$target_dir/release/charms.wasm"'
     cargo build --locked --release --target wasm32-wasip3 -p charms-verifier --features component
     charms-spell-checker/build-guests.sh

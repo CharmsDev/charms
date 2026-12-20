@@ -1,0 +1,25 @@
+package charms:charms@16.0.0;
+
+/// Identity and request types for spell proving.
+interface types {
+    /// Caller identity used to sign IC HTTP requests.
+    variant identity {
+        /// 32-byte Ed25519 seed, RFC 8032.
+        ed25519(list<u8>),
+        /// 32-byte secp256k1 secret key.
+        secp256k1(list<u8>),
+    }
+}
+
+/// Prove a spell on teeVM and return the hosting chain's transactions.
+interface api {
+    use types.{identity};
+
+    /// `request-json` is JSON of a `ProveRequest`. Returns JSON of the chain transactions.
+    prove: async func(request-json: string, identity: identity) -> result<string, string>;
+}
+
+/// Proving component. Verification-only callers should use `charms-verifier`.
+world charms {
+    export api;
+}

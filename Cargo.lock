@@ -63,7 +63,7 @@ dependencies = [
  "c-kzg",
  "derive_more",
  "either",
- "k256",
+ "k256 0.13.4",
  "once_cell",
  "rand 0.8.8",
  "secp256k1 0.30.0",
@@ -244,7 +244,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
  "itoa",
- "k256",
+ "k256 0.13.4",
  "keccak-asm",
  "proptest",
  "rand 0.9.5",
@@ -332,7 +332,7 @@ dependencies = [
  "auto_impl",
  "either",
  "elliptic-curve 0.13.8",
- "k256",
+ "k256 0.13.4",
  "thiserror 2.0.21",
 ]
 
@@ -347,7 +347,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "async-trait",
- "k256",
+ "k256 0.13.4",
  "rand 0.8.8",
  "thiserror 2.0.21",
 ]
@@ -1583,32 +1583,17 @@ dependencies = [
  "base58ck",
  "bech32 0.11.1",
  "bitcoin",
- "bytes",
- "candid",
  "charms-app-runner",
  "charms-client",
  "charms-data",
  "charms-teevm",
  "charms-verifier",
- "clap",
- "clap_complete",
  "cml-chain",
  "cml-core",
- "ed25519-dalek",
- "flate2",
+ "ed25519-dalek 2.2.0",
  "getrandom 0.4.4",
  "hex",
  "hex-literal 1.1.0",
- "hpke",
- "http",
- "http-body-util",
- "ic-agent",
- "ic-certification",
- "ic-transport-types",
- "ic-verify-bls-signature",
- "k256",
- "p256 0.13.2",
- "pallas-addresses 1.5.2",
  "pallas-codec 1.5.2",
  "pallas-crypto 1.5.2",
  "proptest",
@@ -1616,19 +1601,16 @@ dependencies = [
  "rand_chacha 0.10.0",
  "secp256k1 0.29.100",
  "serde",
- "serde_bytes",
- "serde_cbor",
  "serde_json",
  "serde_with",
  "serde_yaml",
  "sha2 0.10.9",
+ "teevm-core",
+ "teevm-wasi-p3",
  "tempfile",
  "tokio",
- "toml 1.2.3+spec-1.1.0",
  "tracing",
- "tracing-forest",
- "tracing-subscriber",
- "wasip3",
+ "wit-bindgen 0.64.1",
 ]
 
 [[package]]
@@ -1641,6 +1623,44 @@ dependencies = [
  "secp256k1 0.29.100",
  "sha2 0.10.9",
  "wasmi",
+]
+
+[[package]]
+name = "charms-cli"
+version = "16.0.0"
+dependencies = [
+ "anyhow",
+ "bitcoin",
+ "candid",
+ "charms",
+ "charms-app-runner",
+ "charms-client",
+ "charms-data",
+ "charms-teevm",
+ "charms-verifier",
+ "clap",
+ "clap_complete",
+ "cml-core",
+ "ed25519-dalek 2.2.0",
+ "flate2",
+ "hex",
+ "k256 0.13.4",
+ "pallas-addresses 1.5.2",
+ "pallas-crypto 1.5.2",
+ "secp256k1 0.29.100",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "teevm-wasi-p3",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "tracing-forest",
+ "tracing-subscriber",
+ "wasip3",
 ]
 
 [[package]]
@@ -1661,7 +1681,7 @@ dependencies = [
  "ciborium",
  "cml-chain",
  "cml-core",
- "ed25519-dalek",
+ "ed25519-dalek 2.2.0",
  "enum_dispatch",
  "hex",
  "hex-literal 1.1.0",
@@ -2215,6 +2235,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
+ "digest 0.11.3",
  "fiat-crypto 0.3.0",
  "rustc_version 0.4.1",
  "subtle",
@@ -2490,6 +2511,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.3",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
  "zeroize",
@@ -2548,10 +2570,24 @@ dependencies = [
  "der 0.7.10",
  "digest 0.10.7",
  "elliptic-curve 0.13.8",
- "rfc6979",
+ "rfc6979 0.4.0",
  "serdect",
- "signature",
+ "signature 2.2.0",
  "spki",
+]
+
+[[package]]
+name = "ecdsa"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
+dependencies = [
+ "der 0.8.3",
+ "digest 0.11.3",
+ "elliptic-curve 0.14.3",
+ "rfc6979 0.6.0",
+ "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -2562,7 +2598,16 @@ checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
  "pkcs8",
  "serde",
- "signature",
+ "signature 2.2.0",
+]
+
+[[package]]
+name = "ed25519"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
+dependencies = [
+ "signature 3.0.0",
 ]
 
 [[package]]
@@ -2596,12 +2641,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek 4.1.3",
- "ed25519",
+ "ed25519 2.2.3",
  "merlin",
  "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+dependencies = [
+ "curve25519-dalek 5.1.0",
+ "ed25519 3.0.0",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -3439,7 +3497,7 @@ dependencies = [
  "bytes",
  "cached",
  "candid",
- "ecdsa",
+ "ecdsa 0.16.9",
  "ed25519-consensus",
  "elliptic-curve 0.13.8",
  "futures-util",
@@ -3449,13 +3507,13 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "ic-certification",
+ "ic-certification 3.2.0",
  "ic-ed25519",
- "ic-transport-types",
+ "ic-transport-types 0.49.3",
  "ic-verify-bls-signature",
  "ic_principal",
  "js-sys",
- "k256",
+ "k256 0.13.4",
  "leb128",
  "p256 0.13.2",
  "pem",
@@ -3481,6 +3539,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-cbor"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cfcf3cb34a46ab32e44e75cff6ef7a6cd700591d410e387a2d8017f84fa78a9"
+dependencies = [
+ "candid",
+ "ic-certification 4.0.2",
+ "leb128",
+ "nom",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ic-certificate-verification"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1797a370e10a798e95525b10f28ebd97fadf314e8993ad370bbb7987d0f5c562"
+dependencies = [
+ "candid",
+ "ic-cbor",
+ "ic-certification 4.0.2",
+ "ic-verify-bls-signature",
+ "leb128",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ic-certification"
 version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3493,13 +3579,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-certification"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2b78aeb3eb512ff3c467f0aa33f356f2aa14e03b19a0d4c0f24574ec20320db"
+dependencies = [
+ "hex",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "ic-dummy-getrandom-for-wasm"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e16d0dde1892f34bc07df75d68137abdecef8effb819c5b1003ee31654a81b9e"
+dependencies = [
+ "getrandom 0.2.17",
+]
+
+[[package]]
 name = "ic-ed25519"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ad3d86f2e35cb99ae7497b3e4fa92ad751a8e8978f0680d37b86dd51ef91714"
 dependencies = [
  "curve25519-dalek 4.1.3",
- "ed25519-dalek",
+ "ed25519-dalek 2.2.0",
  "hex-literal 0.4.1",
  "hkdf 0.12.4",
  "ic_principal",
@@ -3517,13 +3622,31 @@ checksum = "dfaa92cecba48dcd4ef3b626847bb1f54f0d90fb2f1471755141d385f8ffc42c"
 dependencies = [
  "candid",
  "hex",
- "ic-certification",
+ "ic-certification 3.2.0",
  "leb128",
  "serde",
  "serde_bytes",
  "serde_cbor",
  "serde_repr",
  "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ic-transport-types"
+version = "0.51.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3dfb9c181aa3f29fd56e065553e19767f849b9e0e76021f727d0839dcec8cb6d"
+dependencies = [
+ "candid",
+ "hex",
+ "ic-certification 3.2.0",
+ "leb128",
+ "serde",
+ "serde_bytes",
+ "serde_cbor_2",
+ "serde_repr",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 
@@ -3972,12 +4095,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
 dependencies = [
  "cfg-if",
- "ecdsa",
+ "ecdsa 0.16.9",
  "elliptic-curve 0.13.8",
  "once_cell",
  "serdect",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
+]
+
+[[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
+ "primeorder 0.14.0",
+ "sha2 0.11.3",
+ "signature 3.0.0",
+ "wnaf",
 ]
 
 [[package]]
@@ -4282,6 +4420,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4336,6 +4480,16 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
+]
 
 [[package]]
 name = "noop_proc_macro"
@@ -4557,7 +4711,7 @@ version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
 dependencies = [
- "ecdsa",
+ "ecdsa 0.16.9",
  "elliptic-curve 0.13.8",
  "primeorder 0.13.6",
  "sha2 0.10.9",
@@ -4686,7 +4840,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b689c575aeaead17982be274c081ca27c9fea8975cfd7adbb8a78d6a8d07f32b"
 dependencies = [
  "cryptoxide 0.4.4",
- "ed25519-dalek",
+ "ed25519-dalek 2.2.0",
  "hex",
  "pallas-codec 1.5.2",
  "rand_core 0.10.1",
@@ -5505,6 +5659,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfc6979"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
+dependencies = [
+ "crypto-bigint 0.7.12",
+ "hmac 0.13.0",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5975,6 +6139,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_cbor_2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34aec2709de9078e077090abd848e967abab63c9fb3fdb5d4799ad359d8d482c"
+dependencies = [
+ "half 2.7.1",
+ "serde",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6214,6 +6388,16 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest 0.10.7",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest 0.11.3",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -6506,6 +6690,56 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "teevm-core"
+version = "0.1.0"
+source = "git+https://github.com/teevm/teevm?rev=6ad15e995fc3ffdd7e29f072e370c011d79b770d#6ad15e995fc3ffdd7e29f072e370c011d79b770d"
+dependencies = [
+ "blake3",
+ "candid",
+ "ed25519-dalek 3.0.0",
+ "flate2",
+ "fn-dsa",
+ "hpke",
+ "ic-cbor",
+ "ic-certificate-verification",
+ "ic-certification 4.0.2",
+ "ic-dummy-getrandom-for-wasm",
+ "k256 0.14.0",
+ "ml-kem",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "teevm-wasi-p3"
+version = "0.1.0"
+source = "git+https://github.com/teevm/teevm?rev=6ad15e995fc3ffdd7e29f072e370c011d79b770d#6ad15e995fc3ffdd7e29f072e370c011d79b770d"
+dependencies = [
+ "bytes",
+ "candid",
+ "ciborium",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.4.4",
+ "http",
+ "http-body-util",
+ "ic-cbor",
+ "ic-certification 4.0.2",
+ "ic-transport-types 0.51.0",
+ "k256 0.14.0",
+ "rand_core 0.10.1",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "teevm-core",
+ "wasip3",
+ "wit-bindgen 0.64.1",
+ "zeroize",
+]
 
 [[package]]
 name = "tempfile"
@@ -7036,7 +7270,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "itertools 0.10.5",
- "k256",
+ "k256 0.13.4",
  "miette",
  "num-bigint 0.4.8",
  "num-integer",
@@ -7146,15 +7380,15 @@ dependencies = [
 
 [[package]]
 name = "wasip3"
-version = "0.9.0+wasi-0.3.0"
+version = "0.12.0+wasi-0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1d5749fdf69bb9400562eba50f8f25f5cd800ef4b74300038b6f99ae7409674"
+checksum = "eeddccb172ad3ad04b91e6ee908d1e28d9bfaaf0d8d102e6c29433ddaffe13ea"
 dependencies = [
  "bytes",
  "http",
  "http-body",
  "thiserror 2.0.21",
- "wit-bindgen 0.62.0",
+ "wit-bindgen 0.64.1",
 ]
 
 [[package]]
@@ -7557,20 +7791,12 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-bindgen"
-version = "0.62.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53cb4b5556c3a791e86838ea287782bdafa704d55b0e68b5b81a3a16b9ea5f4b"
-dependencies = [
- "bitflags",
- "futures",
-]
-
-[[package]]
-name = "wit-bindgen"
 version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e39ee55f27363e394170791f507cfad3e6168c0ac7bd14a243c08f410855b46"
 dependencies = [
+ "bitflags",
+ "futures",
  "wit-bindgen-rust-macro",
 ]
 

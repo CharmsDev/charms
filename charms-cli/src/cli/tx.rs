@@ -70,7 +70,7 @@ fn show_ethereum_spell(tx: &str, json: bool) -> Result<()> {
         };
         return show_verified_spell(&Tx::Ethereum(eth), json);
     }
-    match crate::ethereum_raw::spell_from_raw_transaction(&bytes)? {
+    match charms::ethereum_raw::spell_from_raw_transaction(&bytes)? {
         Some(spell) => cli::print_output(&spell, json)?,
         None => print_no_spell(),
     }

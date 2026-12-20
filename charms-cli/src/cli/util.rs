@@ -1,8 +1,8 @@
 //! `charms util dest`.
 
 use crate::cli::DestParams;
-use crate::spell::deployment_pins;
-use crate::tx::{bitcoin_tx::decode_litecoin_address, cardano_tx::v16_spend_address};
+use charms::spell::deployment_pins;
+use charms::tx::{bitcoin_tx::decode_litecoin_address, cardano_tx::v16_spend_address};
 use anyhow::{bail, ensure};
 use charms_client::{cardano_tx::proxy_script_hash, tx::Chain};
 use cml_core::serialization::RawBytesEncoding;

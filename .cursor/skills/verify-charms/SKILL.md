@@ -24,7 +24,7 @@ export CHARMS_VERIFY_REPO="<repository-root>"
 Launch needs `wasmtime` 51 and `clang-23` on `PATH`. It builds the component and the host program with `CARGO_TARGET_DIR` set to `<repository-root>/target`:
 
 ```bash
-cargo build --profile=test --target wasm32-wasip3 --example charms --no-default-features --features component
+cargo build --profile=test --target wasm32-wasip3 -p charms-cli --example charms --features component
 ```
 
 That profile is the one in `Cargo.toml` (`opt-level = 3`, LTO off). The component is `target/wasm32-wasip3/debug/examples/charms.wasm`. Launch copies `bin/charms`, the helper scripts, the app template, and the component into `target/debug/`. The recorded program is `target/debug/charms`. Launch ignores `CHARMS_BIN`. Launch is finished when the component build exits 0 and that wrapper is executable. There is no server to wait for.

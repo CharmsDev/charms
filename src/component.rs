@@ -1,20 +1,60 @@
-//! The charms CLI as one WASI 0.3.0 component.
+//! The charms proving component.
 //!
-//! `wasi:cli/run` is the command. `wasi:http/client` is how `spell prove` reaches teeVM.
-//! JavaScript hosts the same component through `jco` and `@bytecodealliance/preview3-shim`.
+//! JavaScript hosts this component through `jco` and `@bytecodealliance/preview3-shim`.
+//! Verification-only callers should use `charms-verifier`, which is much smaller.
 
-wasip3::cli::command::export!(Charms);
+wit_bindgen::generate!({
+    path: "wit",
+    world: "charms",
+});
 
-struct Charms;
+use ::charms::spell::{ProveRequest, ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
+use ::charms::session::SessionTransport;
+use exports::charms::charms::api::Guest;
+use teevm_wasi_p3::Identity;
 
-impl wasip3::exports::cli::run::Guest for Charms {
-    async fn run() -> Result<(), ()> {
-        match charms::cli::run().await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                eprintln!("Error: {error:#}");
-                Err(())
-            }
+export!(Component);
+
+/// Component guest implementation.
+pub struct Component;
+
+impl Guest for Component {
+    async fn prove(
+        request_json: String,
+        identity: crate::charms::charms::types::Identity,
+    ) -> Result<String, String> {
+        prove_json(&request_json, identity)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+async fn prove_json(
+    request_json: &str,
+    identity: crate::charms::charms::types::Identity,
+) -> anyhow::Result<String> {
+    let request: ProveRequest = serde_json::from_str(request_json)?;
+    let identity = convert_identity(identity)?;
+    let pins = deployment_pins()?;
+    let transport = SessionTransport::mainnet(identity)?;
+    let prover = ProveSpellTxImpl::new(TeeVmSpellProver::new(transport, pins));
+    let txs = ::charms::prove(&prover, request).await?;
+    Ok(serde_json::to_string(&txs)?)
+}
+
+fn convert_identity(identity: crate::charms::charms::types::Identity) -> anyhow::Result<Identity> {
+    match identity {
+        crate::charms::charms::types::Identity::Ed25519(seed) => {
+            let seed: [u8; 32] = seed
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("ed25519 key must be 32 bytes"))?;
+            Ok(Identity::ed25519(seed))
+        }
+        crate::charms::charms::types::Identity::Secp256k1(secret) => {
+            let secret: [u8; 32] = secret
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("secp256k1 key must be 32 bytes"))?;
+            Identity::secp256k1(secret).map_err(|e| anyhow::anyhow!("{e}"))
         }
     }
 }

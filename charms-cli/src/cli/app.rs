@@ -106,13 +106,13 @@ fn target_dir_path(start: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> 
         } else {
             std::env::current_dir().ok()?.join(path)
         };
-        let path = crate::utils::resolve_user_path(&path);
+        let path = charms::utils::resolve_user_path(&path);
         if path.as_os_str().is_empty() || path == Path::new("/") {
             return None;
         }
         return Some(path);
     }
-    let root = find_workspace_root(&crate::utils::resolve_user_path(start)).ok()?;
+    let root = find_workspace_root(&charms::utils::resolve_user_path(start)).ok()?;
     let target = root.join("target");
     if target.as_os_str().is_empty() || target == Path::new("/") {
         None
@@ -216,7 +216,7 @@ fn resolve_app_vk(path: Option<PathBuf>, pubkey: Option<PathBuf>) -> Result<B32>
         }
         None => match path {
             Some(path) => {
-                let binary = fs::read(crate::utils::open_path(&path))?;
+                let binary = fs::read(charms::utils::open_path(&path))?;
                 Ok(B32(Sha256::digest(&binary).into()))
             }
             None => app_vk_from_key_or_wasm(&default_app_key_path()),
@@ -235,7 +235,7 @@ fn app_vk_from_key_or_wasm(key_path: &Path) -> Result<B32> {
         Path::new(&bin_path).exists(),
         "wasm binary not found at {bin_path}; run `charms app build` first or pass a path"
     );
-    let binary = fs::read(crate::utils::open_path(Path::new(&bin_path)))?;
+    let binary = fs::read(charms::utils::open_path(Path::new(&bin_path)))?;
     Ok(B32(Sha256::digest(&binary).into()))
 }
 
@@ -254,7 +254,7 @@ pub fn binaries_by_vk(
     let binaries: BTreeMap<B32, Vec<u8>> = app_bins
         .iter()
         .map(|path| {
-            let binary = std::fs::read(crate::utils::open_path(path))?;
+            let binary = std::fs::read(charms::utils::open_path(path))?;
             let vk = app_runner.vk(&binary);
             Ok((vk, binary))
         })
@@ -290,7 +290,7 @@ pub fn keygen() -> Result<()> {
 fn generate_app_keypair() -> Result<AppKeypair> {
     let secp = Secp256k1::new();
     let (secret_key, public_key_bytes) = loop {
-        let seed: [u8; 32] = crate::utils::random_bytes()?;
+        let seed: [u8; 32] = charms::utils::random_bytes()?;
         let Ok(sk) = SecretKey::from_slice(&seed) else {
             continue;
         };
@@ -336,7 +336,7 @@ pub fn sign(key: PathBuf, bin: Option<PathBuf>, out: Option<PathBuf>) -> Result<
     let (vk, app_sig) = sign_wasm_at(&key, &wasm_path)?;
     match out {
         Some(p) => {
-            let dest = crate::utils::open_path(&p);
+            let dest = charms::utils::open_path(&p);
             if p.extension()
                 .is_some_and(|ext| ext == "yaml" || ext == "yml")
             {
@@ -366,7 +366,7 @@ pub fn verify(bin: Option<PathBuf>, sig: Option<PathBuf>) -> Result<()> {
 }
 
 fn verify_wasm_at(wasm_path: &Path, sig_path: &Path) -> Result<()> {
-    let binary = fs::read(crate::utils::open_path(wasm_path))
+    let binary = fs::read(charms::utils::open_path(wasm_path))
         .with_context(|| format!("failed to read wasm binary: {}", wasm_path.display()))?;
     let binary_hash: [u8; 32] = Sha256::digest(&binary).into();
     let msg = Message::from_digest(binary_hash);
@@ -408,14 +408,14 @@ fn sign_wasm_at(key_path: &Path, wasm_path: &Path) -> Result<(B32, AppSignature)
     let (keypair, vk) = load_keypair(&secp, key_path)?;
     let (xonly_pk, _parity) = keypair.x_only_public_key();
 
-    let binary = fs::read(crate::utils::open_path(wasm_path))
+    let binary = fs::read(charms::utils::open_path(wasm_path))
         .with_context(|| format!("failed to read wasm binary: {}", wasm_path.display()))?;
     let binary_hash: [u8; 32] = Sha256::digest(&binary).into();
     let msg = Message::from_digest(binary_hash);
 
     // BIP-340 recommends fresh auxiliary randomness for each signature to defend
     // against fault attacks; pull 32 bytes from the OS.
-    let aux_rand: [u8; 32] = crate::utils::random_bytes()?;
+    let aux_rand: [u8; 32] = charms::utils::random_bytes()?;
     let signature = secp.sign_schnorr_with_aux_rand(&msg, &keypair, &aux_rand);
 
     let app_sig = AppSignature {
@@ -439,7 +439,7 @@ fn write_app_signatures(path: &Path, entries: &[(B32, AppSignature)]) -> Result<
 }
 
 fn read_app_keypair(path: &Path) -> Result<AppKeypair> {
-    let s = fs::read_to_string(crate::utils::open_path(path))
+    let s = fs::read_to_string(charms::utils::open_path(path))
         .with_context(|| format!("failed to read keypair file: {}", path.display()))?;
     serde_json::from_str(&s)
         .with_context(|| format!("failed to parse keypair JSON: {}", path.display()))
@@ -486,7 +486,7 @@ fn load_keypair<C: secp256k1::Signing>(secp: &Secp256k1<C>, path: &Path) -> Resu
 /// Raw binary input is rejected to avoid ambiguity (a 32-byte file could plausibly be a
 /// raw key, a hex string of a 16-byte key, or truncated text).
 fn read_public_key(path: &Path) -> Result<[u8; 32]> {
-    let s = fs::read_to_string(crate::utils::open_path(path))
+    let s = fs::read_to_string(charms::utils::open_path(path))
         .with_context(|| format!("failed to read public key file: {}", path.display()))?;
     let s = s.trim();
     let pk_hex = if s.starts_with('{') {
@@ -502,7 +502,7 @@ fn read_public_key(path: &Path) -> Result<[u8; 32]> {
 }
 
 fn read_signature_entries(path: &Path) -> Result<BTreeMap<B32, AppSignature>> {
-    let bytes = fs::read(crate::utils::open_path(path))
+    let bytes = fs::read(charms::utils::open_path(path))
         .with_context(|| format!("failed to read signature file: {}", path.display()))?;
     if path.extension().is_some_and(|ext| ext == "json") {
         let app_sig: AppSignature = serde_json::from_slice(&bytes)
@@ -538,7 +538,10 @@ mod tests {
 
     #[test]
     fn find_workspace_root_from_member() -> Result<()> {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let member = repo_root.join("charms-data");
         assert_eq!(find_workspace_root(&member)?, repo_root);
         Ok(())
@@ -546,14 +549,20 @@ mod tests {
 
     #[test]
     fn find_workspace_root_from_root() -> Result<()> {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
         assert_eq!(find_workspace_root(&repo_root)?, repo_root);
         Ok(())
     }
 
     #[test]
     fn relative_path_to_workspace_root() -> Result<()> {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let member = repo_root.join("charms-data");
         assert_eq!(relative_path(&member, &repo_root)?, PathBuf::from(".."));
         Ok(())

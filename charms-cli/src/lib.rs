@@ -1,0 +1,12 @@
+//! Command-line types and dispatch for the `charms` program.
+
+#![warn(missing_docs)]
+
+/// Command-line types and dispatch for the `charms` program.
+pub mod cli;
+mod logger;
+/// PEM identities and the teeVM session used by `spell prove`.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub mod teevm_session;
+
+pub use cli::run;

@@ -96,7 +96,7 @@ find_component() {
     done
     die "the charms component was not found next to $here/charms.
 Build it with:
-  cargo build --target wasm32-wasip3 --no-default-features --features component --example charms
+  cargo build --target wasm32-wasip3 -p charms-cli --features component --example charms
 or set CHARMS_COMPONENT to that file"
 }
 

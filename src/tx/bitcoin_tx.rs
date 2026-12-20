@@ -63,12 +63,16 @@ const LITECOIN_CHAINS: [LitecoinChainParams; 3] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LitecoinAddress {
-    pub(crate) script_pubkey: ScriptBuf,
-    pub(crate) networks: Vec<&'static str>,
+/// A decoded Litecoin address.
+pub struct LitecoinAddress {
+    /// Script pubkey of the address.
+    pub script_pubkey: ScriptBuf,
+    /// Networks this address encoding is valid on.
+    pub networks: Vec<&'static str>,
 }
 
-pub(crate) fn decode_litecoin_address(address: &str) -> anyhow::Result<LitecoinAddress> {
+/// Decode a Litecoin address to its script pubkey.
+pub fn decode_litecoin_address(address: &str) -> anyhow::Result<LitecoinAddress> {
     if let Ok((hrp, version, program)) = bech32::segwit::decode(address) {
         return litecoin_witness_address(hrp, version, program);
     }
@@ -234,7 +238,8 @@ pub(crate) fn bitcoin_network(
         .find(|&network| address.is_valid_for_network(network))
 }
 
-pub(crate) fn spell_op_return(spell_data: &[u8]) -> anyhow::Result<ScriptBuf> {
+/// `OP_RETURN "spell" <spell_data>`.
+pub fn spell_op_return(spell_data: &[u8]) -> anyhow::Result<ScriptBuf> {
     let spell_marker = PushBytesBuf::try_from(SPELL_MARKER.to_vec())
         .map_err(|_| anyhow!("failed to create spell marker"))?;
     let spell_payload = PushBytesBuf::try_from(spell_data.to_vec())

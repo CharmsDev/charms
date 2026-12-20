@@ -70,7 +70,13 @@ jobs:
           node charms-verifier/test/extractAndVerifySpell.node.mjs /tmp/charms-verifier
 
       - name: Build the charms CLI component for wasm32-wasip3
-        run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+        run: cargo build --locked --target wasm32-wasip3 -p charms-cli --features component --example charms
+
+      - name: Build the charms proving component for wasm32-wasip3
+        run: cargo build --locked --target wasm32-wasip3 --features component --example prove
+
+      - name: Transpile the charms proving component with jco
+        run: npx --yes @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/examples/prove.wasm -o /tmp/charms-prove --name charms-prove
 
       - name: Install Wasmtime 51.0.2
         run: |
