@@ -14,7 +14,7 @@ use charms_teevm::{
     SignatureScheme, crypto::verify_falcon_1024, pins::V16DeploymentPins,
     types::PublicKeyAttestation,
 };
-#[cfg(any(feature = "component", test))]
+#[cfg(any(feature = "teevm", test))]
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,8 +79,8 @@ pub trait MaybeSync {}
 #[cfg(target_family = "wasm")]
 impl<T: ?Sized> MaybeSync for T {}
 
-/// The teeVM calls a Charms client makes. The host client implements it over `ic-agent`.
-/// `teevm_wasi::WasiTeeVmClient` implements it over `wasi:http`.
+/// The teeVM calls a Charms client makes. Tests use a fake transport.
+/// The WASI component implements it with `teevm-wasi-p3`.
 pub trait TeeVmTransport: MaybeSend + MaybeSync {
     /// teeVM `public_keys` for `vk` and `signing_nonce`.
     fn public_keys(
@@ -102,7 +102,7 @@ pub trait TeeVmTransport: MaybeSend + MaybeSync {
 }
 
 /// A ChaCha20 RNG seeded from the platform's randomness.
-#[cfg(any(feature = "component", test))]
+#[cfg(any(feature = "teevm", test))]
 pub fn seeded_rng() -> anyhow::Result<ChaCha20Rng> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow!("no platform randomness: {e}"))?;
@@ -345,8 +345,10 @@ pub fn verify_bip340(pubkey: &[u8; 32], digest: &[u8; 32], signature: &[u8; 64])
 
 /// A fixed `signing_nonce` and committed output the transport expects, with the signatures it
 /// returns.
-#[cfg(test)]
-pub(crate) mod test_transport {
+#[cfg(any(test, feature = "test-helpers"))]
+/// Fake teeVM transport used by host tests.
+#[allow(missing_docs)]
+pub mod test_transport {
     use super::*;
     use bitcoin::secp256k1::{Keypair, rand::SeedableRng, rand::rngs::StdRng};
     use charms_teevm::crypto::{

@@ -7,21 +7,20 @@
 
 #![warn(missing_docs)]
 
-#[cfg(feature = "cli")]
-/// Command-line types and dispatch for the `charms` program.
-pub mod cli;
 /// Raw Ethereum transactions and the inverse of a Charms `transact` call.
 pub mod ethereum_raw;
 /// v16 Scrolls Taproot scripts.
 pub mod script;
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+mod component;
+#[cfg(all(feature = "teevm", target_os = "wasi", target_env = "p3"))]
+/// teeVM session transport for the proving component and the CLI.
+pub mod session;
 /// Spell proving, validation, and request types.
 pub mod spell;
-#[cfg(any(feature = "component", test))]
-/// teeVM over `wasi:http`, including PEM identities and IC certificates.
-pub mod teevm_wasi;
 /// Chain transaction builders and spell extraction.
 pub mod tx;
-/// Path mapping used by the CLI and the WASI component.
+/// Path mapping used by the CLI and the WASI components.
 pub mod utils;
 
 use crate::spell::{ProveRequest, ProveSpellTxImpl, TeeVmTransport};

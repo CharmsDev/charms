@@ -1,8 +1,7 @@
 //! CLI check that a transaction without a spell reports that no spell was found.
 
 use std::{
-    io::{Read, Write},
-    net::TcpListener,
+    io::Write,
     path::PathBuf,
     process::{Command, Output, Stdio},
 };
@@ -18,14 +17,14 @@ fn component() -> PathBuf {
     let target = std::env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
-    target.join("wasm32-wasip3/debug/examples/charms.wasm")
+    target.join("wasm32-wasip3/debug/charms_cli.wasm")
 }
 
 fn wasmtime(args: &[&str]) -> Command {
     let component = component();
     assert!(
         component.is_file(),
-        "missing {}: cargo build --target wasm32-wasip3 --no-default-features --features component --example charms",
+        "missing {}: cargo build --target wasm32-wasip3 -p charms-cli --features component",
         component.display()
     );
     let wasmtime = std::env::var("WASMTIME").unwrap_or_else(|_| "wasmtime".to_string());
@@ -63,7 +62,7 @@ fn charms(args: &[&str]) -> Command {
     let component = component();
     assert!(
         component.is_file(),
-        "missing {}: cargo build --target wasm32-wasip3 --no-default-features --features component --example charms",
+        "missing {}: cargo build --target wasm32-wasip3 -p charms-cli --features component",
         component.display()
     );
     let mut cmd = Command::new(wrapper());
@@ -152,9 +151,9 @@ fn charm_token_transfer() -> String {
 }
 
 /// The CLI is the wasip3 component, not a Cargo bin. `cargo test --workspace` skips this.
-/// CI builds the example, then runs `cargo test --test show_spell_absent -- --ignored`.
+/// CI builds the CLI component, then runs `cargo test --test show_spell_absent -- --ignored`.
 #[test]
-#[ignore = "needs target/wasm32-wasip3/debug/examples/charms.wasm"]
+#[ignore = "needs target/wasm32-wasip3/debug/charms_cli.wasm"]
 fn a_charm_token_transfer_matches_a_bitcoin_transaction_with_no_spell() {
     let transfer = charm_token_transfer();
     for json in [false, true] {
@@ -187,7 +186,7 @@ fn a_charm_token_transfer_matches_a_bitcoin_transaction_with_no_spell() {
 }
 
 /// The CLI is the wasip3 component. `cargo test --workspace` skips these.
-/// CI builds the example, then runs `cargo test --test show_spell_absent -- --ignored`.
+/// CI builds the CLI component, then runs `cargo test --test show_spell_absent -- --ignored`.
 #[test]
 #[ignore = "needs the wasip3 component"]
 fn a_piped_spell_is_read_from_stdin() {
@@ -209,50 +208,3 @@ fn a_piped_spell_is_read_from_stdin() {
     assert!(!err.to_ascii_lowercase().contains("no such file"), "{err}");
 }
 
-#[test]
-#[ignore = "needs the wasip3 component"]
-fn the_component_posts_cbor_over_wasi_http() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let server = std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        let (mut sock, _) = loop {
-            match listener.accept() {
-                Ok(conn) => break conn,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    // The debug component is large, so CI can spend most of this
-                    // window loading it before the HTTP client connects.
-                    if start.elapsed() > std::time::Duration::from_secs(60) {
-                        return String::from("timed out waiting for the component");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => return format!("accept failed: {error}"),
-            }
-        };
-        sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        let mut buf = vec![0; 8192];
-        let n = sock.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]).to_string();
-        let _ =
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        req
-    });
-    let url = format!("http://127.0.0.1:{port}/probe");
-    let out = wasmtime(&["util", "http-probe", "--url", &url])
-        .output()
-        .unwrap();
-    let req = server.join().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("200 "), "{stdout}");
-    let req_lower = req.to_ascii_lowercase();
-    assert!(req_lower.contains("post "), "{req}");
-    assert!(req_lower.contains("application/cbor"), "{req}");
-}

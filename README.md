@@ -36,16 +36,33 @@ Beams between chains need the source transaction to be final. A dedicated finali
 certifies this for each chain: proof-of-work headers for Bitcoin and Litecoin, Mithril certificates for Cardano, and the
 beacon chain for Ethereum. The spell checker verifies the canister's Ed25519 signature.
 
-The `charms` CLI is one WASI 0.3.0 component (`wasm32-wasip3`) plus a POSIX shell wrapper. Wasmtime 51 runs the component. jco 1.44 hosts the same file in JavaScript, and `wasi:http` is how `spell prove` reaches teeVM. `charms-verifier` is a separate WASI 0.3.0 component for reading a spell. It is much smaller than the proving component. Apps and teeVM guests stay `wasm32-wasip1`.
+The `charms` CLI is the `charms-cli` WASI component plus a POSIX shell wrapper. Wasmtime 51 runs the component. The `charms` component exposes two WIT methods, `prove` and `extract-and-verify-spell`, and calls teeVM through `teevm-wasi-p3`. `extract-and-verify-spell` takes JSON of a transaction and returns CBOR of the verified spell. jco 1.44 hosts these components in JavaScript. Node 26 or a JSPI-enabled browser is required. `charms-verifier` is a separate WASI component for reading a spell. It is much smaller than the `charms` component. Apps and teeVM guests stay `wasm32-wasip1`.
 
 ## Get Started
 
 Build the CLI (Rust 1.100.1, clang 23, Wasmtime 51; see `BUILD.md`). The `charms` wrapper starts Wasmtime. `app new` and `app build` run as shell scripts. `app keygen` and `teevm keygen` print key JSON from the component, and the wrapper writes the file with mode `0600`.
 
 ```sh
-cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+cargo build --locked --target wasm32-wasip3 -p charms-cli --features component
 ./bin/charms --help
 ```
+
+Build the `charms` component for proving and for extracting a spell:
+
+```sh
+cargo build --locked --target wasm32-wasip3 --features component
+npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms.wasm -o dist/charms --name charms
+```
+
+```js
+import { api } from "./dist/charms/charms.js";
+import { readFileSync } from "node:fs";
+
+const txJson = readFileSync("charms-verifier/test/bitcoin-tx.json", "utf8");
+const spellCbor = await api.extractAndVerifySpell(txJson);
+```
+
+Callers that only read a spell should use `charms-verifier`. That component is much smaller.
 
 Install the same CLI to `~/.cargo/bin` with the test profile:
 

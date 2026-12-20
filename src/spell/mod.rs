@@ -2,6 +2,9 @@
 pub mod prove;
 /// Prove a request on teeVM and build the hosting chain's transaction.
 pub mod prove_spell_tx;
+#[cfg(any(test, feature = "test-helpers"))]
+/// Helpers shared by charms and charms-cli host tests.
+pub mod test_support;
 mod validate;
 
 pub use charms_client::request;

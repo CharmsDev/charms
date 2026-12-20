@@ -1,0 +1,245 @@
+//! ICP identity PEM parsing and the teeVM session `spell prove` uses.
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use anyhow::Context;
+#[cfg(any(
+    test,
+    all(feature = "component", target_os = "wasi", target_env = "p3")
+))]
+use anyhow::anyhow;
+use anyhow::bail;
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+use candid::Principal;
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use charms::session::SessionTransport;
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use charms::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+use charms_teevm::pins::V16DeploymentPins;
+use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+use teevm_wasi_p3::Config;
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use teevm_wasi_p3::Identity;
+
+/// An ICP identity read from a PEM file: secp256k1 (`dfx` default) or Ed25519.
+#[derive(Debug)]
+pub enum PemIdentity {
+    /// Ed25519 identity.
+    Ed25519([u8; 32]),
+    /// secp256k1 identity. This is the `dfx` default.
+    Secp256k1([u8; 32]),
+}
+
+impl PemIdentity {
+    /// Reads SEC1 `EC PRIVATE KEY` (with or without `dfx`'s `EC PARAMETERS`) or PKCS#8
+    /// `PRIVATE KEY` PEM.
+    ///
+    /// teeVM WASI sessions accept Ed25519 and secp256k1. A P-256 PEM is rejected.
+    pub fn from_pem(pem: &str) -> anyhow::Result<Self> {
+        if let Some(block) = pem_block(pem, "EC PRIVATE KEY") {
+            if let Ok(key) = k256::SecretKey::from_sec1_pem(block) {
+                return Ok(Self::Secp256k1(key.to_bytes().into()));
+            }
+            bail!("not a secp256k1 EC PRIVATE KEY; P-256 identities are not supported");
+        }
+        if let Some(block) = pem_block(pem, "PRIVATE KEY") {
+            if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_pem(block) {
+                return Ok(Self::Ed25519(key.to_bytes()));
+            }
+            if let Ok(key) = k256::SecretKey::from_pkcs8_pem(block) {
+                return Ok(Self::Secp256k1(key.to_bytes().into()));
+            }
+            bail!("not a secp256k1 or Ed25519 PRIVATE KEY; P-256 identities are not supported");
+        }
+        bail!("not a secp256k1 or Ed25519 PEM identity")
+    }
+
+    /// The teeVM session identity for this key.
+    #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+    pub fn identity(&self) -> anyhow::Result<Identity> {
+        match self {
+            Self::Ed25519(seed) => Ok(Identity::ed25519(*seed)),
+            Self::Secp256k1(secret) => Identity::secp256k1(*secret).map_err(|e| anyhow!("{e}")),
+        }
+    }
+}
+
+/// A prover calling teeVM as `identity`.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn prover(identity: Identity) -> anyhow::Result<ProveSpellTxImpl<SessionTransport>> {
+    let pins = deployment_pins()?;
+    let transport = SessionTransport::mainnet(identity)?;
+    Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
+        transport, pins,
+    )))
+}
+
+/// A prover for PocketIC or another network.
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+pub fn prover_open(config: Config) -> anyhow::Result<ProveSpellTxImpl<SessionTransport>> {
+    let pins = pins_for_canister(deployment_pins()?, &config.canister_id)?;
+    let transport = SessionTransport::open(config)?;
+    Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
+        transport, pins,
+    )))
+}
+
+/// Deployment pins whose teeVM canister is `canister_id`.
+///
+/// Attestation checks bind replies to [`V16DeploymentPins::teevm_canister_id`]. A test
+/// session that talks to another canister must verify under that same principal.
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+pub fn pins_for_canister(
+    mut pins: V16DeploymentPins,
+    canister_id: &str,
+) -> anyhow::Result<V16DeploymentPins> {
+    let canister = Principal::from_text(canister_id)
+        .map_err(|e| anyhow!("teeVM canister {canister_id} is not a principal: {e}"))?;
+    pins.teevm_canister_id = Some(canister.as_slice().to_vec());
+    Ok(pins)
+}
+
+/// Builds a `Session::open` config for `canister_id`.
+///
+/// `CHARMS_IC_URL` defaults to `https://ic0.app`. `CHARMS_TEVM_LEDGER` defaults to the
+/// mainnet credit ledger. An empty `CHARMS_IC_ROOT_KEY` uses the mainnet root key.
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+pub fn test_config(identity: Identity, canister_id: String) -> anyhow::Result<Config> {
+    let url = std::env::var("CHARMS_IC_URL").unwrap_or_else(|_| "https://ic0.app".into());
+    let ledger_id = std::env::var("CHARMS_TEVM_LEDGER")
+        .unwrap_or_else(|_| "thdmq-qqaaa-aaaay-aae4a-cai".into());
+    let root_key = match std::env::var("CHARMS_IC_ROOT_KEY") {
+        Ok(hex) if !hex.is_empty() => hex::decode(hex.trim_start_matches("0x"))
+            .map_err(|e| anyhow!("CHARMS_IC_ROOT_KEY is not hex: {e}"))?,
+        _ => Vec::new(),
+    };
+    Ok(Config {
+        url,
+        canister_id,
+        ledger_id,
+        identity,
+        root_key,
+    })
+}
+
+fn pem_block<'a>(pem: &'a str, label: &str) -> Option<&'a str> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin)?;
+    let rest = &pem[start..];
+    let stop = rest.find(&end)? + end.len();
+    Some(&rest[..stop])
+}
+
+/// Reads `path` and returns the session identity.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn identity_from_pem_file(path: &std::path::Path) -> anyhow::Result<Identity> {
+    let pem = std::fs::read_to_string(charms::utils::open_path(path))
+        .with_context(|| format!("reading ICP identity {}", path.display()))?;
+    PemIdentity::from_pem(&pem)
+        .map_err(|e| anyhow!("{}: {e}", path.display()))?
+        .identity()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candid::Principal;
+    use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+    use k256::pkcs8::LineEnding;
+
+    fn ed25519_pem() -> String {
+        ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    fn secp256k1_pem() -> String {
+        let key = k256::SecretKey::from_slice(&[7; 32]).unwrap();
+        format!(
+            "-----BEGIN EC PARAMETERS-----\nBgUrgQQACg==\n-----END EC PARAMETERS-----\n{}",
+            key.to_sec1_pem(LineEnding::LF).unwrap().as_str()
+        )
+    }
+
+    fn secp256k1_pkcs8_pem() -> String {
+        k256::SecretKey::from_slice(&[7; 32])
+            .unwrap()
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    fn p256_pem() -> String {
+        p256::SecretKey::from_slice(&[7; 32])
+            .unwrap()
+            .to_sec1_pem(LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    fn p256_pkcs8_pem() -> String {
+        p256::SecretKey::from_slice(&[7; 32])
+            .unwrap()
+            .to_pkcs8_pem(LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn pem_parser_accepts_ed25519_and_dfx_secp256k1() {
+        assert!(matches!(
+            PemIdentity::from_pem(&ed25519_pem()).unwrap(),
+            PemIdentity::Ed25519(_)
+        ));
+        assert!(matches!(
+            PemIdentity::from_pem(&secp256k1_pem()).unwrap(),
+            PemIdentity::Secp256k1(_)
+        ));
+        assert!(matches!(
+            PemIdentity::from_pem(&secp256k1_pkcs8_pem()).unwrap(),
+            PemIdentity::Secp256k1(_)
+        ));
+    }
+
+    #[test]
+    fn pem_parser_rejects_p256_and_unsupported_keys() {
+        for pem in [p256_pem(), p256_pkcs8_pem()] {
+            let err = PemIdentity::from_pem(&pem).unwrap_err().to_string();
+            assert!(err.contains("P-256"), "{err}");
+        }
+        assert_eq!(
+            PemIdentity::from_pem("").err().unwrap().to_string(),
+            "not a secp256k1 or Ed25519 PEM identity"
+        );
+        let err =
+            PemIdentity::from_pem("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("not a secp256k1 or Ed25519"), "{err}");
+    }
+
+    #[test]
+    fn test_canister_replaces_the_production_pin() {
+        let pins = pins_for_canister(V16DeploymentPins::default(), "aaaaa-aa").unwrap();
+        assert_eq!(
+            pins.teevm_canister_id(),
+            Principal::from_text("aaaaa-aa").unwrap().as_slice()
+        );
+        assert_ne!(
+            pins.teevm_canister_id(),
+            V16DeploymentPins::default().teevm_canister_id()
+        );
+    }
+}

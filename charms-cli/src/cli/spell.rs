@@ -1,25 +1,19 @@
 //! `charms spell check`, `spell prove`, and `spell vk`.
 
 #[cfg(feature = "component")]
-use crate::spell::{ProveSpellTxImpl, prove::IC_URL};
+use charms::spell::ProveSpellTxImpl;
 use crate::{
     cli,
     cli::{Output, SpellCheckParams, SpellProveParams, TeeVmParams},
-    ethereum_raw::Eip1559Fee,
-    spell::{
-        NormalizedSpell, ProveRequest, adjust_coin_contents, deployment_pins,
-        ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
-        ensure_no_orphan_versioned_apps, ensure_versioned_apps_have_signatures, from_strings,
-        host_prev_spells, read_private_inputs,
-    },
+};
+use charms::ethereum_raw::Eip1559Fee;
+use charms::spell::{
+    NormalizedSpell, ProveRequest, adjust_coin_contents, deployment_pins,
+    ensure_all_prev_txs_are_present, ensure_exact_app_binaries, ensure_no_orphan_versioned_apps,
+    ensure_versioned_apps_have_signatures, from_strings, host_prev_spells, read_private_inputs,
 };
 #[cfg(feature = "component")]
-use crate::{
-    spell::TeeVmSpellProver,
-    teevm_wasi::{IC_ROOT_KEY, PemIdentity, WasiHttp, WasiTeeVmClient},
-};
-#[cfg(feature = "component")]
-use anyhow::anyhow;
+use charms::session::SessionTransport;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "component")]
 use candid::Principal;
@@ -72,7 +66,7 @@ fn read_spell(path: &std::path::Path) -> Result<Vec<u8>> {
             .context("reading the spell from stdin")?;
         return Ok(bytes);
     }
-    std::fs::read(crate::utils::open_path(path))
+    std::fs::read(charms::utils::open_path(path))
         .with_context(|| format!("reading {}", path.display()))
 }
 
@@ -319,22 +313,22 @@ impl TeeVmParams {
             .transpose()
     }
 
-    /// A prover calling teeVM over `wasi:http` as `--identity`.
-    pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<WasiTeeVmClient<WasiHttp>>> {
-        let path = self.identity_path()?;
-        let pem = std::fs::read_to_string(crate::utils::open_path(path))
-            .with_context(|| format!("reading ICP identity {}", path.display()))?;
-        let identity =
-            PemIdentity::from_pem(&pem).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-        let mut pins = deployment_pins()?;
-        let canister = (self.canister_override()?)
-            .unwrap_or_else(|| Principal::from_slice(pins.teevm_canister_id()));
-        pins.teevm_canister_id = Some(canister.as_slice().to_vec());
-        let transport =
-            WasiTeeVmClient::new(WasiHttp, IC_URL, identity, canister, IC_ROOT_KEY.to_vec());
-        Ok(ProveSpellTxImpl::new(TeeVmSpellProver::new(
-            transport, pins,
-        )))
+    /// A prover calling teeVM as `--identity`.
+    pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<SessionTransport>> {
+        let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
+        if let Some(canister) = self.canister_override()? {
+            #[cfg(feature = "test-overrides")]
+            {
+                let config = crate::teevm_session::test_config(identity, canister.to_text())?;
+                return crate::teevm_session::prover_open(config);
+            }
+            #[cfg(not(feature = "test-overrides"))]
+            {
+                let _ = canister;
+                bail!("--teevm-canister needs a test-overrides build");
+            }
+        }
+        crate::teevm_session::prover(identity)
     }
 }
 
@@ -553,7 +547,7 @@ fn format_ethereum_txs(txs: &[Tx], fee: Option<&Eip1559Fee>) -> Result<String> {
     let Tx::Ethereum(record) = &txs[0] else {
         bail!("--tx-format unsigned-tx is an Ethereum encoding");
     };
-    let raw = crate::ethereum_raw::unsigned_transact_eip1559(record, fee)?;
+    let raw = charms::ethereum_raw::unsigned_transact_eip1559(record, fee)?;
     Ok(format!("0x{}", hex::encode(raw)))
 }
 
@@ -647,13 +641,11 @@ fn parse_fixed<const N: usize>(text: &str) -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        spell::{
-            prove::test_transport::{falcon_keypair, pins},
-            prove_spell_tx::tests::{ethereum_hosted, prove_spell_tx, request},
-        },
-        tx::bitcoin_tx::{spell_op_return, tx_input},
+    use charms::spell::{
+        prove::test_transport::{falcon_keypair, pins},
+        test_support::{ethereum_hosted, prove_spell_tx, request},
     };
+    use charms::tx::bitcoin_tx::{spell_op_return, tx_input};
     use bitcoin::{
         Amount, ScriptBuf, TxOut, WPubkeyHash,
         hashes::Hash,

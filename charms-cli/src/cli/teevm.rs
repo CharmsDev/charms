@@ -47,7 +47,7 @@ pub fn keygen() -> Result<()> {
 }
 
 fn generate_developer_key() -> Result<DeveloperKey> {
-    let (secret_key, public_key) = keygen_falcon_1024(&mut crate::utils::os_rng()?);
+    let (secret_key, public_key) = keygen_falcon_1024(&mut charms::utils::os_rng()?);
     Ok(DeveloperKey {
         scheme: SignatureScheme::Fn_Dsa_1024_V0_4_0,
         public_key: hex::encode(&public_key),
@@ -126,7 +126,7 @@ pub fn sign_deploy(
                 version,
                 &wasm_module,
                 previous_hash,
-                &mut crate::utils::os_rng()?,
+                &mut charms::utils::os_rng()?,
             )?;
             (signed.vk(), Some(signed))
         }
@@ -144,7 +144,7 @@ pub fn sign_deploy(
          that relays it to teeVM by inter-canister call",
         encoded.len()
     );
-    fs::write(crate::utils::open_path(out), encoded)
+    fs::write(charms::utils::open_path(out), encoded)
         .with_context(|| format!("failed to write {}", out.display()))?;
     Ok(vk)
 }
@@ -161,7 +161,7 @@ fn smaller_encoding(wasm_module: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 fn read_wasm(path: &Path) -> Result<Vec<u8>> {
-    let wasm = fs::read(crate::utils::open_path(path))
+    let wasm = fs::read(charms::utils::open_path(path))
         .with_context(|| format!("failed to read {}", path.display()))?;
     ensure!(
         wasm.starts_with(WASM_MAGIC),
@@ -173,7 +173,7 @@ fn read_wasm(path: &Path) -> Result<Vec<u8>> {
 
 fn read_key(path: &Path) -> Result<DeveloperKey> {
     let key: DeveloperKey = serde_json::from_slice(
-        &fs::read(crate::utils::open_path(path))
+        &fs::read(charms::utils::open_path(path))
             .with_context(|| format!("failed to read {}", path.display()))?,
     )
     .with_context(|| format!("{} is not a teeVM developer key", path.display()))?;
@@ -187,7 +187,7 @@ fn read_key(path: &Path) -> Result<DeveloperKey> {
 
 /// A developer key file or a hex Falcon-1024 public key.
 fn read_public_key(path: &Path) -> Result<Vec<u8>> {
-    let text = fs::read_to_string(crate::utils::open_path(path))
+    let text = fs::read_to_string(charms::utils::open_path(path))
         .with_context(|| format!("failed to read {}", path.display()))?;
     let hex_key = match serde_json::from_str::<DeveloperKey>(&text) {
         Ok(key) => key.public_key,

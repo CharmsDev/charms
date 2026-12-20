@@ -13,10 +13,7 @@ pub mod util;
 
 #[cfg(feature = "component")]
 use crate::cli::spell::Prove;
-use crate::{
-    cli::spell::{Check, SpellCli},
-    utils,
-};
+use crate::cli::spell::{Check, SpellCli};
 use anyhow::bail;
 use charms_app_runner::AppRunner;
 use charms_client::tx::Chain;
@@ -26,12 +23,13 @@ use clap_complete::{Shell, generate};
 use serde::Serialize;
 use std::{io, path::PathBuf};
 
-/// Why a build without the `native` feature cannot run a command.
-const NEEDS_ICP: &str = "spell prove calls teeVM from the wasip3 charms component; \
+/// Why a host build cannot finish `spell prove`.
+const NEEDS_ICP: &str = "spell prove calls teeVM from the wasip3 charms CLI component; \
                          run that component under Wasmtime 51 or jco";
 
 #[derive(Parser)]
 #[command(
+    name = "charms",
     author,
     version,
     about,
@@ -47,13 +45,14 @@ pub struct Cli {
 /// How to reach teeVM.
 #[derive(Args, Clone, Debug, Default)]
 pub struct TeeVmParams {
-    /// ICP identity PEM file (secp256k1, Ed25519 or P-256) that calls teeVM. teeVM refuses the
+    /// ICP identity PEM file (secp256k1 or Ed25519) that calls teeVM. teeVM refuses the
     /// anonymous principal.
     #[arg(long, env = "CHARMS_ICP_IDENTITY")]
     identity: Option<PathBuf>,
 
-    /// teeVM canister ID. Defaults to the pinned canister (`tacke-5iaaa-aaaay-aae4q-cai` in
-    /// production).
+    /// teeVM canister ID. Production builds refuse this flag. A `test-overrides` build opens
+    /// `Session::open` for the given canister. Defaults to the pinned canister
+    /// (`tacke-5iaaa-aaaay-aae4q-cai` in production).
     #[arg(long)]
     teevm_canister: Option<String>,
 }
@@ -621,56 +620,31 @@ pub enum UtilCommands {
     /// Prints the hex-encoded destination bytes to stdout.
     Dest(#[command(flatten)] DestParams),
 
-    /// POST one CBOR body through the component HTTP client.
-    #[command(hide = true)]
-    HttpProbe {
-        /// Absolute `http://` or `https://` URL.
-        #[arg(long)]
-        url: String,
-    },
 }
 
 fn parse() -> Cli {
-    utils::logger::setup_logger();
+    crate::logger::setup_logger();
     Cli::parse()
 }
 
 /// Parses argv and runs the selected command. `spell prove` calls teeVM.
-#[cfg(feature = "component")]
 pub async fn run() -> anyhow::Result<()> {
     match parse().command {
         Commands::Spell {
             command: SpellCommands::Prove(params),
-        } => spell_cli().prove(params).await,
-        Commands::Util {
-            command: UtilCommands::HttpProbe { url },
-        } => probe_http(&url).await,
-        command => run_offline(command),
-    }
-}
-
-#[cfg(all(feature = "component", target_os = "wasi"))]
-async fn probe_http(url: &str) -> anyhow::Result<()> {
-    let (status, body) = crate::teevm_wasi::post_cbor(url, b"probe".to_vec()).await?;
-    println!("{status} {}", String::from_utf8_lossy(&body));
-    Ok(())
-}
-
-#[cfg(all(feature = "component", not(target_os = "wasi")))]
-async fn probe_http(_url: &str) -> anyhow::Result<()> {
-    bail!("the HTTP probe runs in the wasip3 component")
-}
-
-/// Parses argv and runs the selected command. `spell prove` needs the wasip3 component.
-#[cfg(not(feature = "component"))]
-pub fn run() -> anyhow::Result<()> {
-    match parse().command {
-        Commands::Spell {
-            command: SpellCommands::Prove(params),
-        } => match spell_cli().prove_offline(params)? {
-            Some(_) => bail!(NEEDS_ICP),
-            None => Ok(()),
-        },
+        } => {
+            #[cfg(feature = "component")]
+            {
+                spell_cli().prove(params).await
+            }
+            #[cfg(not(feature = "component"))]
+            {
+                match spell_cli().prove_offline(params)? {
+                    Some(_) => bail!(NEEDS_ICP),
+                    None => Ok(()),
+                }
+            }
+        }
         command => run_offline(command),
     }
 }
@@ -737,9 +711,6 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
         Commands::Completions { shell } => generate_completions(shell),
         Commands::Util { command } => match command {
             UtilCommands::Dest(params) => util::dest(params),
-            UtilCommands::HttpProbe { .. } => {
-                bail!("the HTTP probe runs in the wasip3 component")
-            }
         },
     }
 }
@@ -1205,7 +1176,7 @@ app_public_inputs: {}
         let printed = ethereum_placeholder_json(&params).unwrap();
         assert!(printed.starts_with("0x02"), "{printed}");
         let raw = hex::decode(printed.trim_start_matches("0x")).unwrap();
-        let shown = crate::ethereum_raw::spell_from_raw_transaction(&raw)
+        let shown = charms::ethereum_raw::spell_from_raw_transaction(&raw)
             .unwrap()
             .unwrap();
         let record_params = ethereum_prove_params(&[]);
@@ -1271,7 +1242,7 @@ app_public_inputs: {}
 
     #[test]
     fn ethereum_show_spell_accepts_raw_mainnet_transactions() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ethereum");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/ethereum");
         for hash in [
             "0x82439d38cb7a87912ab4da6016fa9b2b8598020ff9121ebf388056cc8ae6a7af",
             "0xf9bf737f435fea4a2c8d3337b7dfc94040ac986800bf8a1c9ddbdf754ee86ce5",

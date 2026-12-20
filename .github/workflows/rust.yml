@@ -70,7 +70,21 @@ jobs:
           node charms-verifier/test/extractAndVerifySpell.node.mjs /tmp/charms-verifier
 
       - name: Build the charms CLI component for wasm32-wasip3
-        run: cargo build --locked --target wasm32-wasip3 --no-default-features --features component --example charms
+        run: cargo build --locked --target wasm32-wasip3 -p charms-cli --features component
+
+      - name: Build the charms CLI test-overrides component
+        run: cargo build --locked --target wasm32-wasip3 -p charms-cli --features test-overrides
+
+      - name: Build the charms proving component for wasm32-wasip3
+        run: cargo build --locked --target wasm32-wasip3 --features component
+
+      - name: Transpile the charms proving component with jco
+        run: npx --yes @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms.wasm -o /tmp/charms-prove --name charms-prove
+
+      - name: Smoke-check the prove and verify JavaScript exports
+        run: |
+          npm install --prefix /tmp/charms-prove @bytecodealliance/preview3-shim@0.15.1
+          node test/prove.node.mjs /tmp/charms-prove
 
       - name: Install Wasmtime 51.0.2
         run: |
@@ -88,7 +102,7 @@ jobs:
       - name: The charms wrapper runs the component
         run: |
           chmod 755 bin/charms bin/charms-app-new bin/charms-app-build bin/charms-package-name
-          CHARMS_COMPONENT=target/wasm32-wasip3/debug/examples/charms.wasm bin/charms --version
+          CHARMS_COMPONENT=target/wasm32-wasip3/debug/charms_cli.wasm bin/charms --version
 
   scrolls:
     runs-on: ubuntu-latest
