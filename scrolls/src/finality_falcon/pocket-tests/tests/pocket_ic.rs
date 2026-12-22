@@ -19,7 +19,10 @@ use bls12_381::{
 use candid::{CandidType, Deserialize, Principal, decode_one, encode_args, encode_one};
 use charms_client::{
     ethereum_tx::finality_message as ethereum_finality_message,
-    finality::{bitcoin_finality_message, litecoin_finality_message, verify_falcon_finality},
+    finality::{
+        bitcoin_finality_message, cardano_finality_message, litecoin_finality_message,
+        verify_falcon_finality,
+    },
 };
 use helios_consensus_core::{
     consensus_spec::MainnetConsensusSpec,
@@ -335,6 +338,64 @@ fn load_or_build_wasm(env_var: &str, pkg: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", wasm_path.display()))
 }
 
+fn build_cardano_test_override_wasm(genesis_vk_hex: &str) -> Vec<u8> {
+    if let Ok(raw) = std::env::var("FINALITY_CARDANO_TEST_WASM") {
+        let candidate = PathBuf::from(&raw);
+        let path = if candidate.is_absolute() || candidate.exists() {
+            candidate
+        } else {
+            repo_root().join(candidate)
+        };
+        return std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read FINALITY_CARDANO_TEST_WASM={raw}: {e}"));
+    }
+
+    let scrolls_dir = repo_root().join("scrolls");
+    let target_dir = scrolls_dir.join("target/pocket-cardano-test-overrides");
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--manifest-path",
+        ])
+        .arg(scrolls_dir.join("Cargo.toml"))
+        .args([
+            "-p",
+            "finality_cardano",
+            "--features",
+            "test-overrides",
+            "--locked",
+            "--target-dir",
+        ])
+        .arg(&target_dir)
+        .env("FINALITY_CARDANO_TEST_GENESIS_VK", genesis_vk_hex)
+        .status()
+        .expect("failed to invoke cargo build for finality_cardano test-overrides");
+    assert!(
+        status.success(),
+        "cargo build for finality_cardano --features test-overrides failed with {status}"
+    );
+    let wasm_path = target_dir.join("wasm32-unknown-unknown/release/finality_cardano.wasm");
+    std::fs::read(&wasm_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", wasm_path.display()))
+}
+
+#[derive(serde::Deserialize)]
+struct CardanoCertifyFixture {
+    genesis_vk: String,
+    tx_hex: String,
+    tx_body_hash: String,
+    certificates: Vec<String>,
+    transactions_proof: String,
+}
+
+fn cardano_certify_fixture() -> CardanoCertifyFixture {
+    serde_json::from_str(include_str!("../testdata/cardano_certify_fixture.json"))
+        .expect("valid cardano_certify_fixture.json")
+}
+
 fn cycles_forwarder_wasm() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     WASM.get_or_init(|| {
@@ -416,27 +477,26 @@ impl TestEnv {
     }
 
     fn install(&self, kind: FinalityCanister) -> Principal {
+        self.install_wasm(kind.wasm(), kind.init_arg(VETKD_KEY_NAME))
+    }
+
+    fn install_wasm(&self, wasm: &[u8], init_arg: Vec<u8>) -> Principal {
         let id = self
             .pic
             .create_canister_on_subnet(Some(self.controller), None, self.subnet);
         self.pic.add_cycles(id, INITIAL_CANISTER_CYCLES);
-        self.pic.install_canister(
-            id,
-            kind.wasm().to_vec(),
-            kind.init_arg(VETKD_KEY_NAME),
-            Some(self.controller),
-        );
+        self.pic
+            .install_canister(id, wasm.to_vec(), init_arg, Some(self.controller));
         id
     }
 
     fn upgrade(&self, id: Principal, kind: FinalityCanister) {
+        self.upgrade_wasm(id, kind.wasm(), kind.upgrade_arg());
+    }
+
+    fn upgrade_wasm(&self, id: Principal, wasm: &[u8], upgrade_arg: Vec<u8>) {
         self.pic
-            .upgrade_canister(
-                id,
-                kind.wasm().to_vec(),
-                kind.upgrade_arg(),
-                Some(self.controller),
-            )
+            .upgrade_canister(id, wasm.to_vec(), upgrade_arg, Some(self.controller))
             .expect("upgrade_canister succeeds");
     }
 
@@ -1290,12 +1350,13 @@ fn finality_bitcoin_certify_final_pricing_and_heap_cache() {
     assert!(err.contains("5000000000"), "unexpected error: {err}");
     assert_eq!(refunded, POW_CERTIFY_FEE - 1);
 
-    // Invalid work (4 extending headers instead of 6) -> rejected with 100% refund.
+    // Invalid work (4 extending headers instead of 6) -> exact 5B verification fee is charged
+    // before running PoW verification, and excess cycles are refunded.
     let mut weak_proof = proof.clone();
     weak_proof.headers.truncate(4);
     let (res, refunded) = env.certify_pow(id, &weak_proof, 15_000_000_000);
     assert_eq!(res.unwrap_err(), "Input error: insufficient work");
-    assert_eq!(refunded, 15_000_000_000);
+    assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
     // Valid mainnet 7-block proof with excess cycles -> exact 5B fee charged, excess refunded.
     let attached = 12_345_678_901u128;
@@ -1367,12 +1428,13 @@ fn finality_litecoin_certify_final_pricing_and_heap_cache() {
     assert!(err.contains("5000000000"), "unexpected error: {err}");
     assert_eq!(refunded, POW_CERTIFY_FEE - 1);
 
-    // 5 total blocks (4 extending headers) -> rejected with 100% refund.
+    // 5 total blocks (4 extending headers) -> exact 5B verification fee is charged before
+    // running scrypt verification, and excess cycles are refunded.
     let mut weak_proof = proof.clone();
     weak_proof.headers.pop();
     let (res, refunded) = env.certify_pow(id, &weak_proof, 15_000_000_000);
     assert_eq!(res.unwrap_err(), "Input error: insufficient work");
-    assert_eq!(refunded, 15_000_000_000);
+    assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
     // Valid mainnet 6-block proof with excess cycles -> exact 5B fee charged, excess refunded.
     let attached = 9_000_000_000u128;
@@ -1466,12 +1528,102 @@ fn finality_cardano_cycle_pricing_and_mainnet_genesis_verification() {
     assert!(err.contains("15000000000"), "unexpected error: {err}");
     assert_eq!(refunded, two_cert_fee - 1);
 
-    // Invalid/unverified transaction proof with sufficient cycles -> rejected with 100% refund
-    // (cycles are accepted only after Mithril verification succeeds).
+    // Invalid/unverified transaction proof with sufficient cycles -> exact 5B verification fee
+    // is charged before running Mithril verification, and excess cycles are refunded.
     let proof_zero = cardano_minimal_proof(Vec::new());
     let (res, refunded) = env.certify_cardano(id, &proof_zero, 10_000_000_000);
     assert!(res.unwrap_err().starts_with("Input error: "));
-    assert_eq!(refunded, 10_000_000_000);
+    assert_eq!(refunded, 10_000_000_000 - CARDANO_BASE_FEE);
+}
+
+#[test]
+fn finality_cardano_certify_final_signing_and_heap_cache() {
+    let fixture = cardano_certify_fixture();
+    // Build before starting PocketIC so the PocketIC server never idles out during compilation.
+    let wasm = build_cardano_test_override_wasm(&fixture.genesis_vk);
+    let env = TestEnv::new();
+    let id = env.install_wasm(&wasm, FinalityCanister::Cardano.init_arg(VETKD_KEY_NAME));
+    env.provision_secret(id, &[0xca; 32], [0x03; 32]);
+    let pk = env
+        .query_public_key(id, FinalityCanister::Cardano, Principal::anonymous())
+        .expect("vkey succeeds");
+    assert_eq!(pk.len(), PUBLIC_KEY_LEN);
+
+    let expected_hash: [u8; 32] = from_hex(&fixture.tx_body_hash)
+        .try_into()
+        .expect("32-byte tx_body_hash");
+    let expected_msg = cardano_finality_message(&expected_hash);
+    let full_proof = CardanoFinalityProof {
+        tx: from_hex(&fixture.tx_hex),
+        certificates: fixture.certificates.clone(),
+        transactions_proof: fixture.transactions_proof.clone(),
+    };
+
+    // Valid 4-certificate Mithril chain + Merkle tx proof -> exact 5B + 4*5B = 25B charged,
+    // excess refunded, and Falcon-1024 signature verifies under vkey.
+    let four_cert_fee = CARDANO_BASE_FEE + 4 * CARDANO_PER_CERT_FEE;
+    let attached = four_cert_fee + 5_000_000_000;
+    let (res1, refunded1) = env.certify_cardano(id, &full_proof, attached);
+    let cert1 = res1.expect("valid cardano Mithril proof certifies");
+    assert_eq!(cert1.tx_body_hash, expected_hash.to_vec());
+    assert_eq!(cert1.signature.len(), SIGNATURE_LEN);
+    assert_eq!(refunded1, attached - four_cert_fee);
+    assert!(verify_falcon_finality(
+        Some(&pk),
+        &expected_msg,
+        &cert1.signature
+    ));
+    assert!(!verify_falcon_finality(
+        Some(&pk),
+        &cardano_finality_message(&[0x99; 32]),
+        &cert1.signature
+    ));
+    assert!(!verify_falcon_finality(
+        Some(&pk),
+        &bitcoin_finality_message(&expected_hash, 104),
+        &cert1.signature
+    ));
+
+    // Second certify_final reuses the verified certificate chain (n=0 -> 5B fee) and proves the
+    // heap-cached keypair: distinct valid Falcon signature AND positive canister cycle delta.
+    let cached_chain_proof = CardanoFinalityProof {
+        tx: from_hex(&fixture.tx_hex),
+        certificates: Vec::new(),
+        transactions_proof: fixture.transactions_proof.clone(),
+    };
+    let balance_before = env.pic.cycle_balance(id);
+    let (res2, refunded2) = env.certify_cardano(id, &cached_chain_proof, CARDANO_BASE_FEE);
+    let cert2 = res2.expect("second cardano certify_final succeeds");
+    let balance_after = env.pic.cycle_balance(id);
+    assert_eq!(refunded2, 0);
+    assert_eq!(cert2.tx_body_hash, expected_hash.to_vec());
+    assert_eq!(cert2.signature.len(), SIGNATURE_LEN);
+    assert_ne!(cert2.signature, cert1.signature);
+    assert!(verify_falcon_finality(
+        Some(&pk),
+        &expected_msg,
+        &cert2.signature
+    ));
+    let delta = balance_after as i128 - balance_before as i128;
+    assert!(
+        balance_after > balance_before,
+        "cached-key certify_final must increase canister cycle balance (before={balance_before}, after={balance_after}, delta={delta})"
+    );
+    eprintln!(
+        "[finality_cardano] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
+    );
+
+    // Upgrading clears heap state; lazy re-derivation restores the exact same Falcon keypair.
+    env.upgrade_wasm(id, &wasm, FinalityCanister::Cardano.upgrade_arg());
+    let cert3 = retry_if_deriving(four_cert_fee, || {
+        env.certify_cardano(id, &full_proof, four_cert_fee)
+    });
+    assert_eq!(cert3.tx_body_hash, expected_hash.to_vec());
+    assert!(verify_falcon_finality(
+        Some(&pk),
+        &expected_msg,
+        &cert3.signature
+    ));
 }
 
 #[test]

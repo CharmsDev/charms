@@ -8,6 +8,9 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+test-overrides = []
+
 [dependencies]
 anyhow = { version = "1.0.105" }
 candid = { version = "0.10.42" }

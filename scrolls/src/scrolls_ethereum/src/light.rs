@@ -75,6 +75,9 @@ pub(crate) struct CurrentSignatures {
     pub entries: Vec<StoredSignature>,
 }
 
+/// Maximum number of Falcon-1024 signatures cached per finalized beacon header.
+pub const MAX_CACHED_SIGNATURES: usize = 256;
+
 /// Signatures issued for the current finalized beacon header.
 ///
 /// Records whose headers disagree stay in `pending` until [`SignatureCache::retain_current`]
@@ -94,6 +97,13 @@ impl SignatureCache {
             by_tx: BTreeMap::new(),
             pending: Vec::new(),
         }
+    }
+
+    fn insert_bounded(&mut self, eth_tx_id: [u8; 32], signature: Vec<u8>) {
+        if !self.by_tx.contains_key(&eth_tx_id) && self.by_tx.len() >= MAX_CACHED_SIGNATURES {
+            self.by_tx.pop_first();
+        }
+        self.by_tx.insert(eth_tx_id, signature);
     }
 
     /// Number of signatures stored for the current header.
@@ -127,9 +137,10 @@ impl SignatureCache {
             self.by_tx.clear();
             self.header = Some(header);
         }
-        for record in self.pending.drain(..) {
+        let pending = std::mem::take(&mut self.pending);
+        for record in pending {
             if record.header == header {
-                self.by_tx.insert(record.eth_tx_id, record.signature);
+                self.insert_bounded(record.eth_tx_id, record.signature);
             }
         }
     }
@@ -145,7 +156,7 @@ impl SignatureCache {
     ) {
         self.retain_current(Some(*current));
         if signed_header == current {
-            self.by_tx.insert(eth_tx_id, signature);
+            self.insert_bounded(eth_tx_id, signature);
         }
     }
 
@@ -177,15 +188,15 @@ impl SignatureCache {
         let Some(exported) = exported else {
             return Self::empty();
         };
-        let mut by_tx = BTreeMap::new();
-        for entry in exported.entries {
-            by_tx.insert(entry.eth_tx_id, entry.signature);
-        }
-        Self {
+        let mut cache = Self {
             header: Some(exported.header),
-            by_tx,
+            by_tx: BTreeMap::new(),
             pending: Vec::new(),
+        };
+        for entry in exported.entries {
+            cache.insert_bounded(entry.eth_tx_id, entry.signature);
         }
+        cache
     }
 
     fn from_records(records: Vec<SignatureRecord>) -> Self {

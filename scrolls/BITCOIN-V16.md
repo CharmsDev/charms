@@ -198,16 +198,28 @@ The four finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_
 
 **AMD SEV-SNP confidential subnet assumption.** Deploy every finality canister onto an AMD SEV-SNP confidential subnet, such as the teeVM confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` (`re2t4-...`). On a confidential subnet, node operators cannot read canister Wasm heap or stable memory to extract `S` or the cached Falcon-1024 secret key. Without a confidential subnet, the post-quantum hedge reduces to the classical vetKD trust assumption.
 
-Deploy `finality_bitcoin`, `finality_litecoin`, and `finality_cardano` onto the confidential subnet. If `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) is already on a confidential subnet, upgrade it in place to its hedged Falcon-1024 wasm. Otherwise, deploy a fresh `scrolls_ethereum` canister onto the confidential subnet. The spell checker compiles all four public keys in permanently, so never delete these canisters.
+Deploy `finality_bitcoin`, `finality_litecoin`, and `finality_cardano` onto the confidential subnet by creating each canister with `--subnet "$CONFIDENTIAL_SUBNET"`. If `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) is already on the confidential subnet, upgrade it in place to its hedged Falcon-1024 wasm. Otherwise, create a fresh `scrolls_ethereum` canister with `--subnet "$CONFIDENTIAL_SUBNET"` and install it there. The spell checker compiles all four public keys in permanently, so never delete these canisters.
 
 ```bash
+export CONFIDENTIAL_SUBNET=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
 cd scrolls
 for canister in finality_bitcoin finality_litecoin finality_cardano; do
-	icp deploy "$canister" -e ic --cycles <creation cycles>
+	icp canister create "$canister" -e ic --subnet "$CONFIDENTIAL_SUBNET" --cycles <creation cycles>
+	icp deploy "$canister" --no-create -e ic
 done
+# If zvhx6-yyaaa-aaaak-qzlra-cai is already on $CONFIDENTIAL_SUBNET, upgrade it in place;
+# otherwise create a fresh canister on $CONFIDENTIAL_SUBNET first.
 icp deploy scrolls_ethereum --mode upgrade --no-create -e ic
+
+# Verify every finality canister is hosted on the confidential subnet before provisioning S.
+for canister in finality_bitcoin finality_litecoin finality_cardano scrolls_ethereum; do
+	icp canister status "$canister" -e ic
+	icp canister metadata "$canister" subnet -e ic
+done
 cd ..
 ```
+
+Confirm each canister's subnet matches `$CONFIDENTIAL_SUBNET` (`re2t4-...`) before provisioning `S`. Do not provision `S` into a canister on a non-confidential subnet.
 
 All four canisters expose teeVM's `provisioning_key`, `provision`, and `hedge_status` Candid interface. Provision each canister's own write-once hedge secret `S` before querying its public key:
 

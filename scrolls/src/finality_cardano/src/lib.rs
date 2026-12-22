@@ -47,9 +47,25 @@ struct FinalityCert {
     signature: Vec<u8>,
 }
 
+#[cfg(not(feature = "test-overrides"))]
+fn genesis_vk() -> [u8; 32] {
+    MITHRIL_GENESIS_VK
+}
+
+#[cfg(feature = "test-overrides")]
+fn genesis_vk() -> [u8; 32] {
+    match option_env!("FINALITY_CARDANO_TEST_GENESIS_VK") {
+        Some(hex_vk) => hex::decode(hex_vk)
+            .expect("FINALITY_CARDANO_TEST_GENESIS_VK must be valid hex")
+            .try_into()
+            .expect("FINALITY_CARDANO_TEST_GENESIS_VK must be 32 bytes"),
+        None => MITHRIL_GENESIS_VK,
+    }
+}
+
 thread_local! {
     static CHAIN: RefCell<VerifiedChain> =
-        RefCell::new(VerifiedChain::new(MITHRIL_GENESIS_VK, MITHRIL_NETWORK));
+        RefCell::new(VerifiedChain::new(genesis_vk(), MITHRIL_NETWORK));
     static SIGNER: Rc<FinalitySigner> = Rc::new(FinalitySigner::new());
 }
 
@@ -138,11 +154,10 @@ fn is_verified(certificate_hash: String) -> bool {
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
     check_proof_bounds(&proof).map_err(input_error)?;
     signer().require_signing_ready(&StableHedgeStore)?;
-    check_certify_cycles_available(proof.certificates.len())?;
+    charge_certify_cycles(proof.certificates.len())?;
     let tx_body_hash = CHAIN
         .with_borrow_mut(|chain| verify_final(chain, &proof))
         .map_err(input_error)?;
-    accept_certify_cycles(proof.certificates.len())?;
     certify(tx_body_hash).await
 }
 
@@ -245,13 +260,10 @@ fn charge_verify_cycles(cert_count: usize) -> Result<(), String> {
 }
 
 #[cfg(not(test))]
-fn check_certify_cycles_available(cert_count: usize) -> Result<(), String> {
-    check_cycles_available(verify_cycles_required(cert_count), "certification")
-}
-
-#[cfg(not(test))]
-fn accept_certify_cycles(cert_count: usize) -> Result<(), String> {
-    accept_cycles(verify_cycles_required(cert_count), "certification")
+fn charge_certify_cycles(cert_count: usize) -> Result<(), String> {
+    let required = verify_cycles_required(cert_count);
+    check_cycles_available(required, "certification")?;
+    accept_cycles(required, "certification")
 }
 
 #[cfg(not(test))]
@@ -268,12 +280,7 @@ fn charge_verify_cycles(_cert_count: usize) -> Result<(), String> {
 }
 
 #[cfg(test)]
-fn check_certify_cycles_available(_cert_count: usize) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(test)]
-fn accept_certify_cycles(_cert_count: usize) -> Result<(), String> {
+fn charge_certify_cycles(_cert_count: usize) -> Result<(), String> {
     Ok(())
 }
 

@@ -114,10 +114,9 @@ fn hedge_status() -> HedgeStatusResult {
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
     check_bounds(&proof).map_err(|e| format!("Input error: {e}"))?;
     signer().require_signing_ready(&StableHedgeStore)?;
-    check_certify_cycles_available()?;
+    charge_certify_cycles()?;
     let (message, block_height) = finality_message(&proof, litecoin_finality_work())
         .map_err(|e| format!("Input error: {e}"))?;
-    accept_certify_cycles()?;
     let signature = sign(&message).await?;
     Ok(FinalityCert {
         block_height,
@@ -185,18 +184,13 @@ fn finality_message(proof: &FinalityProof, min_work: Work) -> anyhow::Result<([u
 }
 
 #[cfg(not(test))]
-fn check_certify_cycles_available() -> Result<(), String> {
+fn charge_certify_cycles() -> Result<(), String> {
     let available = ic_cdk::api::msg_cycles_available();
     if available < VERIFY_CYCLES_FEE {
         return Err(format!(
             "Input error: certification requires {VERIFY_CYCLES_FEE} cycles, attached {available}"
         ));
     }
-    Ok(())
-}
-
-#[cfg(not(test))]
-fn accept_certify_cycles() -> Result<(), String> {
     if ic_cdk::api::msg_cycles_accept(VERIFY_CYCLES_FEE) < VERIFY_CYCLES_FEE {
         return Err("Input error: could not accept cycles for certification".into());
     }
@@ -212,12 +206,7 @@ async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-fn check_certify_cycles_available() -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(test)]
-fn accept_certify_cycles() -> Result<(), String> {
+fn charge_certify_cycles() -> Result<(), String> {
     Ok(())
 }
 

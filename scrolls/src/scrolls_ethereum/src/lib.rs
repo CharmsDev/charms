@@ -235,7 +235,7 @@ async fn certify_final(
     {
         return Err("Input error: at most one light client update".into());
     }
-    FinalitySigner::require_ready(&stable::EthHedgeStore)?;
+    signer().require_signing_ready(&stable::EthHedgeStore)?;
     admit_fetches(proofs.is_some())?;
     let supplied_update = proofs
         .as_ref()

@@ -220,10 +220,8 @@ pub(crate) fn flush(
         write_chain(&after.chain, mem)?;
     }
     flush_store(before.store.as_ref(), after.store.as_ref(), mem)?;
-    let before_sigs = encode_signatures(&before.signatures)?;
-    let after_sigs = encode_signatures(&after.signatures)?;
-    if before_sigs != after_sigs {
-        write_slot(mem, Slot::Signatures, &after_sigs)?;
+    if before.signatures != after.signatures {
+        write_signatures(&after.signatures, mem)?;
     }
     Ok(())
 }
@@ -1190,17 +1188,51 @@ mod tests {
     }
 
     #[test]
+    fn signature_cache_caps_entries_and_bounds_stable_slot() {
+        let mut memory = VecMemory::new();
+        save_all(&bare(), &mut memory).unwrap();
+        let base = memory.byte_size();
+        let header = [4u8; 32];
+        let mut cache = SignatureCache::empty();
+        for i in 0..(crate::light::MAX_CACHED_SIGNATURES as u32 + 100) {
+            let mut tx = [0u8; 32];
+            tx[..4].copy_from_slice(&i.to_be_bytes());
+            cache.remember(&header, &header, tx, vec![9; SIGNATURE_LEN]);
+            write_signatures(&cache, &mut memory).unwrap();
+        }
+        assert_eq!(cache.len(), crate::light::MAX_CACHED_SIGNATURES);
+        let max_slot = 36 + (crate::light::MAX_CACHED_SIGNATURES * SIGNATURE_ENTRY_LEN) as u64;
+        assert_eq!(memory.byte_size(), base + max_slot);
+        let loaded = load(&memory).unwrap().into_persisted();
+        assert_eq!(loaded.signatures.len(), crate::light::MAX_CACHED_SIGNATURES);
+        let oldest = [0u8; 32];
+        assert!(loaded.signatures.get(&oldest, &header).is_none());
+        let mut newest = [0u8; 32];
+        let last_id = crate::light::MAX_CACHED_SIGNATURES as u32 + 99;
+        newest[..4].copy_from_slice(&last_id.to_be_bytes());
+        assert_eq!(
+            loaded.signatures.get(&newest, &header).unwrap(),
+            vec![9; SIGNATURE_LEN]
+        );
+    }
+
+    #[test]
     fn legacy_snapshot_over_two_mib_migrates() {
         let header = [6u8; 32];
         let mut signatures = SignatureCache::empty();
-        for i in 0..1_000u32 {
+        for i in 0..crate::light::MAX_CACHED_SIGNATURES as u32 {
             let mut tx = [0u8; 32];
             tx[..4].copy_from_slice(&i.to_le_bytes());
             signatures.remember(&header, &header, tx, vec![7; SIGNATURE_LEN]);
         }
         let mut state = bare();
         state.signatures = signatures;
-        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut bytes = serde_json::to_vec(&state).unwrap();
+        if bytes.len() < 2_500_000 {
+            let pad = 2_500_000 - bytes.len();
+            state.chain.beacon_api.push_str(&"a".repeat(pad));
+            bytes = serde_json::to_vec(&state).unwrap();
+        }
         assert!(
             bytes.len() > 2 * 1024 * 1024,
             "snapshot was {} bytes",
@@ -1213,7 +1245,7 @@ mod tests {
         let loaded = load(&memory).unwrap();
         assert!(loaded.is_legacy());
         let loaded = loaded.into_persisted();
-        assert_eq!(loaded.signatures.len(), 1_000);
+        assert_eq!(loaded.signatures.len(), crate::light::MAX_CACHED_SIGNATURES);
         let mut first = [0u8; 32];
         first[..4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
@@ -1223,6 +1255,9 @@ mod tests {
         save_all(&loaded, &mut memory).unwrap();
         let again = load(&memory).unwrap();
         assert!(!again.is_legacy());
-        assert_eq!(again.into_persisted().signatures.len(), 1_000);
+        assert_eq!(
+            again.into_persisted().signatures.len(),
+            crate::light::MAX_CACHED_SIGNATURES
+        );
     }
 }
