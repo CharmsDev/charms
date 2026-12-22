@@ -111,6 +111,7 @@ jobs:
           cache-workspaces: |
             scrolls
             scrolls/src/charms_blobs/pocket-tests
+            scrolls/src/finality_falcon/pocket-tests
           target: wasm32-unknown-unknown
           # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
@@ -119,7 +120,7 @@ jobs:
       - name: Test charms_metadata, charms_blobs, scrolls_ethereum, and the finality canisters
         run: >-
           cargo test --locked --manifest-path scrolls/Cargo.toml
-          -p charms_metadata -p charms_blobs -p scrolls_ethereum
+          -p charms_metadata -p charms_blobs -p finality_falcon -p scrolls_ethereum
           -p finality_bitcoin -p finality_litecoin -p finality_cardano
 
       # dfx 0.30.1's Rust builder runs this command from the scrolls workspace
@@ -146,7 +147,15 @@ jobs:
         run: >-
           cargo build --target wasm32-unknown-unknown --release
           --manifest-path scrolls/Cargo.toml
-          -p finality_bitcoin -p finality_litecoin -p finality_cardano --locked
+          -p finality_bitcoin -p finality_litecoin -p finality_cardano -p scrolls_ethereum --locked
+
+      - name: Run finality_falcon PocketIC integration tests
+        env:
+          FINALITY_BITCOIN_WASM: scrolls/target/wasm32-unknown-unknown/release/finality_bitcoin.wasm
+          FINALITY_LITECOIN_WASM: scrolls/target/wasm32-unknown-unknown/release/finality_litecoin.wasm
+          FINALITY_CARDANO_WASM: scrolls/target/wasm32-unknown-unknown/release/finality_cardano.wasm
+          SCROLLS_ETHEREUM_WASM: scrolls/target/wasm32-unknown-unknown/release/scrolls_ethereum.wasm
+        run: cargo test --locked --manifest-path scrolls/src/finality_falcon/pocket-tests/Cargo.toml
 
   cardano:
     runs-on: ubuntu-latest
