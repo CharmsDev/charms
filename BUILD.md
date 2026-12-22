@@ -132,7 +132,7 @@ Other directories:
   - `finality_cardano` verifies a Mithril certificate chain back to the pinned `MITHRIL_GENESIS_VK` and `MITHRIL_NETWORK = "mainnet"`, Merkle inclusion of the transaction, and a depth of at least 180 blocks. It signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)`.
   - `finality_pow` is a library. It holds the Merkle inclusion and header-chain work checks that `finality_bitcoin` and `finality_litecoin` share.
   - `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) signs legacy token metadata with threshold ECDSA, key `key_1`, derivation path `["scrolls", "metadata"]`. `sign_metadata` signs `CharmsMetadata(appKey, version, metadataHash)`, and `version` is the Bitcoin block time.
-  - `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) certifies Ethereum beam finality with a beacon light client.
+  - `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`) certifies Ethereum beam finality with a beacon light client.
   - The pre-v16 canisters `scrolls_bitcoin_v15` (`rpgc6-oqaaa-aaaak-qy3uq-cai`, crate `scrolls_bitcoin`), `scrolls_bitcoin_v14` (`lmbwh-3qaaa-aaaak-qunha-cai`), `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`), and `scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) hold keys for pre-v16 outputs. Do not delete or upgrade them.
 - **test-vectors/**: Deterministic CBOR and public-values vectors shared by Rust, Wasm, the guests, and Solidity.
 - **teevm-pocket-tests/**: Standalone crate that runs the v16 guests and the Cardano stub on teeVM in PocketIC. The tests need `TEEVM_WASM` and `TEEVM_LEDGER_WASM`.

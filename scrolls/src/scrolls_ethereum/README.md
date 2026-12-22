@@ -26,7 +26,7 @@ On `post_upgrade`, if `S` is already provisioned, a zero-delay warmup timer re-d
 - `certify_final` refuses to sign while `S` is unset (accepting 0 cycles). Cache hits for the current finalized beacon header return the cached 1,280-byte signature at 0 signing cycles; cache misses charge a flat `5_000_000_000` cycles for local cached-key signing (plus HTTP outcall cycle cost when the caller omits `proofs`).
 - Controller-only light-client maintenance: `reset_checkpoint` and `set_ws_period`.
 
-The mainnet canister id is `zvhx6-yyaaa-aaaak-qzlra-cai`.
+The mainnet canister id is `j2w4j-gqaaa-aaaay-aagia-cai`.
 
 ```sh
 cargo test --locked --manifest-path scrolls/Cargo.toml -p scrolls_ethereum

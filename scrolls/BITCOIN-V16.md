@@ -19,7 +19,7 @@ Three rules apply to every step.
   | `scrolls_litecoin` | `ya3wx-vqaaa-aaaak-qzmja-cai` |
   | `scrolls_cardano` | `tty7k-waaaa-aaaak-qvngq-cai` |
 
-  `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) also stays on its current wasm. `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) upgrades to hedged Falcon-1024 finality signing for v16, or deploys as a fresh canister onto an AMD SEV-SNP confidential subnet if `zvhx6-yyaaa-aaaak-qzlra-cai` is not already on one.
+  `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) also stays on its current wasm. `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`, hosted on the AMD SEV-SNP confidential subnet `re2t4-...`) upgrades to hedged Falcon-1024 finality signing for v16.
 - **Commit no secret.** Keep the teeVM hedge secret `S`, the five developer keys, the deploy identity, and the Ethereum admin key offline. Each finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_cardano`, and `scrolls_ethereum`) also has its own write-once hedge secret `S`. Keep two offline backups of every secret, and never commit or log one. The pins file holds public values only.
 - **Guess no key.** Every pin comes from a command output in this runbook. An unset pin compiles to a sentinel that fails closed. The immutable spell checker can never be replaced, so a wrong or missing pin in step 6 breaks protocol version 16 for good.
 
@@ -198,7 +198,7 @@ The four finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_
 
 **AMD SEV-SNP confidential subnet assumption.** Deploy every finality canister onto an AMD SEV-SNP confidential subnet, such as the teeVM confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` (`re2t4-...`). On a confidential subnet, node operators cannot read canister Wasm heap or stable memory to extract `S` or the cached Falcon-1024 secret key. Without a confidential subnet, the post-quantum hedge reduces to the classical vetKD trust assumption.
 
-Deploy `finality_bitcoin`, `finality_litecoin`, and `finality_cardano` onto the confidential subnet by creating each canister with `--subnet "$CONFIDENTIAL_SUBNET"`. If `scrolls_ethereum` (`zvhx6-yyaaa-aaaak-qzlra-cai`) is already on the confidential subnet, upgrade it in place to its hedged Falcon-1024 wasm. Otherwise, create a fresh `scrolls_ethereum` canister with `--subnet "$CONFIDENTIAL_SUBNET"` and install it there. The spell checker compiles all four public keys in permanently, so never delete these canisters.
+Deploy `finality_bitcoin`, `finality_litecoin`, and `finality_cardano` onto the confidential subnet by creating each canister with `--subnet "$CONFIDENTIAL_SUBNET"`, and upgrade `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`, already hosted on `$CONFIDENTIAL_SUBNET`) in place to its hedged Falcon-1024 wasm. The spell checker compiles all four public keys in permanently, so never delete these canisters.
 
 ```bash
 export CONFIDENTIAL_SUBNET=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
@@ -207,8 +207,7 @@ for canister in finality_bitcoin finality_litecoin finality_cardano; do
 	icp canister create "$canister" -e ic --subnet "$CONFIDENTIAL_SUBNET" --cycles <creation cycles>
 	icp deploy "$canister" --no-create -e ic
 done
-# If zvhx6-yyaaa-aaaak-qzlra-cai is already on $CONFIDENTIAL_SUBNET, upgrade it in place;
-# otherwise create a fresh canister on $CONFIDENTIAL_SUBNET first.
+# scrolls_ethereum (j2w4j-gqaaa-aaaay-aagia-cai) is hosted on $CONFIDENTIAL_SUBNET; upgrade it in place.
 icp deploy scrolls_ethereum --mode upgrade --no-create -e ic
 
 # Verify every finality canister is hosted on the confidential subnet before provisioning S.
