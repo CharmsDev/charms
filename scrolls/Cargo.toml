@@ -5,6 +5,7 @@ members = [
     "src/scrolls_cardano",
     "src/scrolls_ethereum",
     "src/charms_metadata",
+    "src/charms_blobs",
     "src/finality_pow",
     "src/finality_bitcoin",
     "src/finality_litecoin",

@@ -43,6 +43,13 @@ canisters:
         package: charms_metadata
         candid: src/charms_metadata/charms_metadata.did
 
+  - name: charms_blobs
+    recipe:
+      type: "@dfinity/rust@v3.2.0"
+      configuration:
+        package: charms_blobs
+        candid: src/charms_blobs/charms_blobs.did
+
   - name: finality_bitcoin
     recipe:
       type: "@dfinity/rust@v3.2.0"

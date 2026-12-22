@@ -1,0 +1,19 @@
+[package]
+name = "charms_blobs"
+readme = "README.md"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+blake3 = "1.8.9"
+candid = "0.10.42"
+hex = "0.4.3"
+ic-cdk = "0.20.4"
+ic-http-certification = "4.0.2"
+ic-stable-structures = "0.7.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"

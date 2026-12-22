@@ -1,0 +1,178 @@
+// Runtime configuration for blob size limits and cycle pricing.
+type Config = record {
+  // Maximum accepted blob size in bytes.
+  max_blob_bytes : nat32;
+  // Flat cycles fee charged on every `put`, including duplicates.
+  base_fee_cycles : nat;
+  // Cycles charged per byte when storing a new blob.
+  cycles_per_byte : nat;
+};
+// Error returned by `set_config` and config initialization.
+type ConfigError = variant {
+  // Caller is not a controller of this canister.
+  Unauthorized;
+  // `max_blob_bytes` cannot be zero.
+  InvalidMaxBlobBytes;
+};
+// Partial configuration update applied on `init`, `post_upgrade`, or `set_config`.
+type ConfigUpdate = record {
+  // Replacement maximum blob size in bytes.
+  max_blob_bytes : opt nat32;
+  // Replacement flat base fee in cycles.
+  base_fee_cycles : opt nat;
+  // Replacement per-byte storage fee in cycles.
+  cycles_per_byte : opt nat;
+};
+// A Candid-encodable representation of an HTTP request. This struct is used by
+// the `http_request` method of the HTTP Gateway Protocol's Candid interface.
+// 
+// # Examples
+// 
+// ```
+// use ic_http_certification::{HttpRequest, Method};
+// 
+// let request = HttpRequest::builder()
+// .with_method(Method::GET)
+// .with_url("/")
+// .with_headers(vec![("X-Custom-Foo".into(), "Bar".into())])
+// .with_body(&[1, 2, 3])
+// .with_certificate_version(2)
+// .build();
+// 
+// assert_eq!(request.method(), Method::GET);
+// assert_eq!(request.url(), "/");
+// assert_eq!(request.headers(), &[("X-Custom-Foo".into(), "Bar".into())]);
+// assert_eq!(request.body(), &[1, 2, 3]);
+// assert_eq!(request.certificate_version(), Some(2));
+// ```
+// 
+// # Helpers
+// 
+// There are also a number of convenience methods for quickly creating an [HttpRequest] with
+// commonly used HTTP methods:
+// 
+// - [GET](HttpRequest::get)
+// - [POST](HttpRequest::post)
+// - [PUT](HttpRequest::put)
+// - [PATCH](HttpRequest::patch)
+// - [DELETE](HttpRequest::delete)
+// 
+// ```
+// use ic_http_certification::HttpRequest;
+// 
+// let request = HttpRequest::get("/").build();
+// 
+// assert_eq!(request.method(), "GET");
+// assert_eq!(request.url(), "/");
+// ```
+type HttpRequest = record {
+  // HTTP request URL.
+  url : text;
+  // HTTP request method.
+  method : text;
+  // HTTP request body as an array of bytes.
+  body : blob;
+  // HTTP request headers.
+  headers : vec record { text; text };
+  // The max response verification version to use in the response's
+  // certificate.
+  certificate_version : opt nat16;
+};
+// A Candid-encodable representation of an HTTP response. This struct is used
+// by the `http_request` method of the HTTP Gateway Protocol's Candid interface.
+// 
+// # Examples
+// 
+// ```
+// use ic_http_certification::{HttpResponse, StatusCode};
+// 
+// let response = HttpResponse::builder()
+// .with_status_code(StatusCode::OK)
+// .with_headers(vec![("Content-Type".into(), "text/plain".into())])
+// .with_body(b"Hello, World!")
+// .with_upgrade(false)
+// .build();
+// 
+// assert_eq!(response.status_code(), StatusCode::OK);
+// assert_eq!(response.headers(), &[("Content-Type".into(), "text/plain".into())]);
+// assert_eq!(response.body(), b"Hello, World!");
+// assert_eq!(response.upgrade(), Some(false));
+// ```
+// 
+// # Helpers
+// 
+// There are also a number of convenience methods for quickly creating an [HttpResponse] with
+// commonly used HTTP status codes:
+// 
+// - [OK](HttpResponse::ok)
+// - [CREATED](HttpResponse::created)
+// - [NO_CONTENT](HttpResponse::no_content)
+// - [MOVED_PERMANENTLY](HttpResponse::moved_permanently)
+// - [TEMPORARY_REDIRECT](HttpResponse::temporary_redirect)
+// - [BAD_REQUEST](HttpResponse::bad_request)
+// - [UNAUTHORIZED](HttpResponse::unauthorized)
+// - [FORBIDDEN](HttpResponse::forbidden)
+// - [NOT_FOUND](HttpResponse::not_found)
+// - [METHOD_NOT_ALLOWED](HttpResponse::method_not_allowed)
+// - [TOO_MANY_REQUESTS](HttpResponse::too_many_requests)
+// - [INTERNAL_SERVER_ERROR](HttpResponse::internal_server_error)
+// 
+// ```
+// use ic_http_certification::{HttpResponse, StatusCode};
+// 
+// let response = HttpResponse::ok(b"Hello, World!", vec![("Content-Type".into(), "text/plain".into())]).build();
+// 
+// assert_eq!(response.status_code(), StatusCode::OK);
+// assert_eq!(response.headers(), &[("Content-Type".into(), "text/plain".into())]);
+// assert_eq!(response.body(), b"Hello, World!");
+// ```
+type HttpResponse = record {
+  // HTTP response body as an array of bytes.
+  body : blob;
+  // HTTP response headers.
+  headers : vec record { text; text };
+  // Whether the corresponding HTTP request should be upgraded to an update
+  // call.
+  upgrade : opt bool;
+  // HTTP response status code.
+  status_code : nat16;
+};
+// Error returned by `put`.
+type PutError = variant {
+  // Fee calculation overflowed `u128`.
+  FeeOverflow;
+  // Fewer cycles were attached or accepted than required for this `put`.
+  InsufficientCycles : record {
+    // Cycles available or accepted from the call.
+    available : nat;
+    // Cycles required to process the `put`.
+    required : nat;
+  };
+  // Submitted blob was empty.
+  EmptyBlob;
+  // Submitted blob exceeded the configured maximum size.
+  BlobTooLarge : record {
+    // Submitted blob length in bytes.
+    size : nat64;
+    // Configured maximum blob size in bytes.
+    max_bytes : nat64;
+  };
+};
+type Result = variant { Ok : blob; Err : PutError };
+type Result_1 = variant { Ok : Config; Err : ConfigError };
+// Aggregate storage statistics for the canister.
+type Stats = record {
+  // Total payload bytes across all stored blobs.
+  total_bytes : nat64;
+  // Number of distinct blobs stored.
+  blob_count : nat64;
+};
+service : (opt ConfigUpdate) -> {
+  get : (blob) -> (opt blob) query;
+  get_config : () -> (Config) query;
+  has : (blob) -> (bool) query;
+  http_request : (HttpRequest) -> (HttpResponse) query;
+  put : (blob) -> (Result);
+  set_config : (ConfigUpdate) -> (Result_1);
+  stats : () -> (Stats) query;
+}
