@@ -1,0 +1,31 @@
+[package]
+name = "finality-falcon-pocket-tests"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Standalone workspace so `scrolls/Cargo.toml`'s `[patch.crates-io]` stubs do not affect PocketIC.
+[workspace]
+
+[dev-dependencies]
+alloy = { version = "1.8.3", default-features = false, features = ["consensus", "rlp"] }
+alloy-rlp = "0.3.17"
+alloy-trie = "0.9.9"
+bitcoin = "0.32"
+bls12_381 = { version = "0.8.0", features = ["experimental"] }
+candid = "0.10.42"
+charms-client = { version = "16.0.0", path = "../../../../charms-client", default-features = false }
+ethereum_ssz = "0.9"
+helios-consensus-core = { path = "../../../vendor/helios-consensus-core" }
+hex = "0.4.3"
+pocket-ic = "16.1.0"
+rand_chacha = "0.10.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+sha2_v9 = { package = "sha2", version = "0.9" }
+ssz_types = "0.11"
+teevm-hedge = { git = "https://github.com/teevm/teevm", rev = "2408393934f52e299b3ca7322f0547d5686fcd6b", features = ["falcon", "canister"] }
+tree_hash = "0.10.0"
+wat = "1.264.0"
