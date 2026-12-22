@@ -72,6 +72,7 @@ impl DevKey {
 pub struct DevKeys {
     pub scrolls_bitcoin: DevKey,
     pub scrolls_litecoin: DevKey,
+    pub scrolls_dogecoin: DevKey,
     pub cardano: DevKey,
     pub eth_verifier: DevKey,
     pub metadata: DevKey,
@@ -82,6 +83,7 @@ pub struct Guests {
     pub spell_checker: Vec<u8>,
     pub scrolls_bitcoin: Vec<u8>,
     pub scrolls_litecoin: Vec<u8>,
+    pub scrolls_dogecoin: Vec<u8>,
     pub cardano_stub: Vec<u8>,
     pub cardano: Vec<u8>,
     pub eth_verifier: Vec<u8>,
@@ -158,6 +160,7 @@ impl World {
         let dev = DevKeys {
             scrolls_bitcoin: DevKey::generate(101),
             scrolls_litecoin: DevKey::generate(102),
+            scrolls_dogecoin: DevKey::generate(108),
             cardano: DevKey::generate(103),
             eth_verifier: DevKey::generate(104),
             metadata: DevKey::generate(105),
@@ -187,6 +190,7 @@ impl World {
             teevm_canister_id: Some(canister_id.as_slice().to_vec()),
             scrolls_bitcoin_vk: Some(dev.scrolls_bitcoin.vk()),
             scrolls_litecoin_vk: Some(dev.scrolls_litecoin.vk()),
+            scrolls_dogecoin_vk: Some(dev.scrolls_dogecoin.vk()),
             cardano_vk: Some(cardano_vk),
             cardano_vkey: Some(cardano_vkey),
             cardano_vkey_hash: Some(cardano_vkey_hash),
@@ -227,6 +231,7 @@ impl World {
         let guests = Guests {
             scrolls_bitcoin: build("charms-scrolls-bitcoin-guest"),
             scrolls_litecoin: build("charms-scrolls-litecoin-guest"),
+            scrolls_dogecoin: build("charms-scrolls-dogecoin-guest"),
             cardano: build("charms-cardano-guest"),
             eth_verifier: build("charms-eth-verifier-guest"),
             metadata: build("charms-metadata-guest"),
@@ -241,6 +246,7 @@ impl World {
         for (key, wasm) in [
             (&dev.scrolls_bitcoin, &guests.scrolls_bitcoin),
             (&dev.scrolls_litecoin, &guests.scrolls_litecoin),
+            (&dev.scrolls_dogecoin, &guests.scrolls_dogecoin),
             (&dev.eth_verifier, &guests.eth_verifier),
             (&dev.metadata, &guests.metadata),
         ] {

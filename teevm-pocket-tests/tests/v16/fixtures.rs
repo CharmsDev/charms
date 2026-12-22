@@ -14,7 +14,7 @@ use bitcoin::{
 use charms_client::{
     NormalizedCharms, NormalizedSpell,
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
-    bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
+    bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER},
     ethereum_tx::ETHEREUM_FINALITY as ETHEREUM_FINALITY_PIN,
     tx::{Tx, extract_spell_for_display},
 };
@@ -268,6 +268,10 @@ pub fn ltc(tx: Transaction) -> Tx {
     Tx::from(LitecoinTx::new(tx))
 }
 
+pub fn doge(tx: Transaction) -> Tx {
+    Tx::from(DogecoinTx::new(tx))
+}
+
 /// The spell `tx` (wrapped by `host`) commits to, with inputs and coins filled from `tx`.
 pub fn committed(tx: Transaction, host: fn(Transaction) -> Tx) -> NormalizedSpell {
     extract_spell_for_display(&host(tx)).unwrap()
@@ -293,4 +297,8 @@ pub const DOGECOIN_FINALITY: u8 = 0x45;
 
 pub fn schnorr() -> BTreeSet<teevm_core::SignatureScheme> {
     BTreeSet::from([teevm_core::SignatureScheme::Schnorr_Secp256k1])
+}
+
+pub fn ecdsa() -> BTreeSet<teevm_core::SignatureScheme> {
+    BTreeSet::from([teevm_core::SignatureScheme::Ecdsa_Secp256k1])
 }

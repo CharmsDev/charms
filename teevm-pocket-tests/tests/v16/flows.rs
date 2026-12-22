@@ -8,7 +8,7 @@ use std::{
 };
 
 use bitcoin::{
-    Transaction, TxOut,
+    CompressedPublicKey, Transaction, TxOut,
     consensus::encode::serialize,
     hashes::Hash,
     key::XOnlyPublicKey,
@@ -24,8 +24,9 @@ use charms_client::{
     },
     finality::{FinalityCert, bitcoin_finality_message},
     scrolls::{
-        ScrollsSpendInput, coinbase_utxo_id, scrolls_p2tr_script_pubkey, scrolls_signing_nonce,
-        scrolls_signing_nonce_from_creating_tx, scrolls_tapscript_sighash, scrolls_witness,
+        ScrollsPubkey, ScrollsSpendInput, coinbase_utxo_id, scrolls_p2pkh_script_pubkey,
+        scrolls_p2pkh_script_sig, scrolls_p2tr_script_pubkey, scrolls_signing_nonce,
+        scrolls_signing_nonce_from_creating_tx, scrolls_witness,
     },
     tx::{EnchantedTx, Tx, to_serialized_pv},
     utxo_id_hash,
@@ -55,10 +56,12 @@ use crate::{
 pub const SPELL_CHECKER: &str = "charms-spell-checker";
 pub const SCROLLS_BITCOIN: &str = "charms-scrolls-bitcoin-guest";
 pub const SCROLLS_LITECOIN: &str = "charms-scrolls-litecoin-guest";
+pub const SCROLLS_DOGECOIN: &str = "charms-scrolls-dogecoin-guest";
 pub const CARDANO: &str = "charms-cardano-guest";
 pub const ETH_VERIFIER: &str = "charms-eth-verifier-guest";
 pub const METADATA: &str = "charms-metadata-guest";
 pub const SCHNORR: SignatureScheme = SignatureScheme::Schnorr_Secp256k1;
+pub const ECDSA: SignatureScheme = SignatureScheme::Ecdsa_Secp256k1;
 
 pub struct Measurement {
     pub guest: &'static str,
@@ -76,7 +79,7 @@ pub struct Proven {
 /// A Scrolls input of a spending transaction and the guest run that signed it.
 pub struct ScrollsInput {
     pub creating_tx: Transaction,
-    pub pubkey: XOnlyPublicKey,
+    pub pubkey: ScrollsPubkey,
     pub signing_nonce: [u8; 32],
     pub sighash: [u8; 32],
     pub stdin: Vec<u8>,
@@ -134,6 +137,8 @@ pub struct Flows {
     pub litecoin_creation: Proven,
     /// Spends `litecoin_creation`:1 and a coinbase Scrolls output, signed by `SCROLLS_LITECOIN_VK`.
     pub litecoin_spend: ScrollsSpend,
+    pub dogecoin_creation: Proven,
+    pub dogecoin_spend: ScrollsSpend,
     /// Transfers `beam_source`:1 with no app binaries, so only a verified v16 proof admits it.
     pub transfer: Proven,
     pub cardano: CardanoFlow,
@@ -159,6 +164,22 @@ pub fn scrolls_key(
     (XOnlyPublicKey::from_slice(&key).unwrap(), attestation)
 }
 
+pub fn scrolls_ecdsa_key(
+    w: &World,
+    teevm: &TeeVm,
+    scrolls_vk: &[u8; 32],
+    signing_nonce: &[u8; 32],
+) -> (
+    CompressedPublicKey,
+    charms_client::attestation::PublicKeyAttestation,
+) {
+    let (key, attestation) = w.attested_key(teevm, scrolls_vk, signing_nonce, ECDSA);
+    let ScrollsPubkey::Ecdsa(pk) = ScrollsPubkey::from_bytes(ECDSA, &key).unwrap() else {
+        unreachable!("ECDSA scheme yields an Ecdsa ScrollsPubkey")
+    };
+    (pk, attestation)
+}
+
 /// The base prover input: `SPELL_VK`, the accept-all app binary, and the v16 key attestation.
 pub fn prover_input(w: &World, spell: NormalizedSpell, prev_txs: Vec<Tx>) -> SpellProverInput {
     SpellProverInput {
@@ -178,7 +199,7 @@ pub fn scrolls_stdin(
     index: usize,
     prevouts: &[TxOut],
     creating_tx: &Transaction,
-    pubkey: &XOnlyPublicKey,
+    pubkey: &ScrollsPubkey,
 ) -> Vec<u8> {
     util::write(&ScrollsSpendInput {
         spending_tx: serialize(spend),
@@ -187,7 +208,7 @@ pub fn scrolls_stdin(
         prevouts: (prevouts.iter())
             .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
             .collect(),
-        scrolls_pubkey: pubkey.serialize(),
+        scrolls_pubkey: pubkey.to_bytes(),
         spell: None,
     })
     .unwrap()
@@ -213,6 +234,21 @@ pub fn consensus_verify(
         Some(&spent),
         index,
         bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT | bitcoinconsensus::VERIFY_TAPROOT,
+    )
+}
+
+pub fn consensus_verify_legacy(
+    tx: &Transaction,
+    index: usize,
+    prevouts: &[TxOut],
+) -> Result<(), bitcoinconsensus::Error> {
+    bitcoinconsensus::verify_with_flags(
+        prevouts[index].script_pubkey.as_bytes(),
+        prevouts[index].value.to_sat(),
+        &serialize(tx),
+        None,
+        index,
+        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
     )
 }
 
@@ -366,8 +402,8 @@ impl Flows {
             &scrolls_bitcoin_vk,
             proven,
             vec![
-                (kitchen_sink.tx.clone(), scroll_key),
-                (btc_coinbase, coinbase_btc_key),
+                (kitchen_sink.tx.clone(), ScrollsPubkey::Schnorr(scroll_key)),
+                (btc_coinbase, ScrollsPubkey::Schnorr(coinbase_btc_key)),
             ],
         );
 
@@ -413,8 +449,60 @@ impl Flows {
             &scrolls_litecoin_vk,
             proven,
             vec![
-                (litecoin_creation.tx.clone(), litecoin_key),
-                (ltc_coinbase, coinbase_ltc_key),
+                (litecoin_creation.tx.clone(), ScrollsPubkey::Schnorr(litecoin_key)),
+                (ltc_coinbase, ScrollsPubkey::Schnorr(coinbase_ltc_key)),
+            ],
+        );
+
+        let scrolls_dogecoin_vk = w.dev.scrolls_dogecoin.vk();
+        let dogecoin_funding = funding(0xd0);
+        let dogecoin_first = utxo(&dogecoin_funding, 0);
+        let (dogecoin_key, dogecoin_attestation) = scrolls_ecdsa_key(
+            w,
+            &teevm,
+            &scrolls_dogecoin_vk,
+            &scrolls_signing_nonce(&dogecoin_first, 1),
+        );
+        let mut carried = spell_of(&[vec![], vec![(scroll_app(), Data::from(&"state"))]]);
+        carried.tx.scrolls = Some(BTreeSet::from([1]));
+        let tx = bitcoin_tx(
+            vec![spending(&dogecoin_first)],
+            vec![plain(1000), paying(1000, scrolls_p2pkh_script_pubkey(&dogecoin_key))],
+        );
+        let dogecoin_creation = flows.prove("Dogecoin Scrolls output", tx, &carried, doge, |spell| {
+            SpellProverInput {
+                scroll_attestations: Some(BTreeMap::from([(1, dogecoin_attestation)])),
+                ..prover_input(w, spell, vec![doge(dogecoin_funding.clone())])
+            }
+        });
+
+        let (coinbase_doge_key, _) =
+            scrolls_ecdsa_key(w, &teevm, &scrolls_dogecoin_vk, &coinbase_nonce);
+        let doge_coinbase = bitcoin_tx(
+            vec![coinbase_input(COINBASE_HEIGHT)],
+            vec![paying(5000, scrolls_p2pkh_script_pubkey(&coinbase_doge_key))],
+        );
+        let spend = bitcoin_tx(
+            vec![
+                spending(&utxo(&dogecoin_creation.tx, 1)),
+                spending(&utxo(&doge_coinbase, 0)),
+            ],
+            vec![plain(5500)],
+        );
+        let proven = flows.prove("Dogecoin Scrolls spend", spend, &scroll_burn_spell(1), doge, |spell| {
+            prover_input(
+                w,
+                spell,
+                vec![doge(dogecoin_creation.tx.clone()), doge(doge_coinbase.clone())],
+            )
+        });
+        let dogecoin_spend = flows.authorize_scrolls(
+            SCROLLS_DOGECOIN,
+            &scrolls_dogecoin_vk,
+            proven,
+            vec![
+                (dogecoin_creation.tx.clone(), ScrollsPubkey::Ecdsa(dogecoin_key)),
+                (doge_coinbase, ScrollsPubkey::Ecdsa(coinbase_doge_key)),
             ],
         );
 
@@ -438,6 +526,8 @@ impl Flows {
             bitcoin_spend,
             litecoin_creation,
             litecoin_spend,
+            dogecoin_creation,
+            dogecoin_spend,
             transfer,
             cardano,
             ethereum,
@@ -487,7 +577,7 @@ impl Recorder<'_> {
         guest: &'static str,
         guest_vk: &[u8; 32],
         proven: Proven,
-        creators: Vec<(Transaction, XOnlyPublicKey)>,
+        creators: Vec<(Transaction, ScrollsPubkey)>,
     ) -> ScrollsSpend {
         let prevouts: Vec<TxOut> = (proven.tx.input.iter())
             .zip(&creators)
@@ -500,25 +590,33 @@ impl Recorder<'_> {
         for (index, (creating_tx, pubkey)) in creators.into_iter().enumerate() {
             let vout = proven.tx.input[index].previous_output.vout;
             let signing_nonce = scrolls_signing_nonce_from_creating_tx(&creating_tx, vout).unwrap();
-            let sighash = scrolls_tapscript_sighash(&proven.tx, index, &prevouts, &pubkey).unwrap();
+            let scheme = pubkey.scheme();
+            let sighash = pubkey.sighash(&proven.tx, index, &prevouts).unwrap();
             let stdin = scrolls_stdin(&proven.tx, index, &prevouts, &creating_tx, &pubkey);
             let run = self.teevm.run(
                 self.w.user,
                 guest_vk,
                 &stdin,
-                schnorr(),
+                BTreeSet::from([scheme]),
                 signing_nonce,
                 Some(sighash.to_vec()),
             );
             let committed = &(run.result.as_ref()).unwrap_or_else(|e| panic!("{guest}: {e:?}")).committed;
             assert_eq!(committed.as_slice(), sighash);
-            let signature = signature_bytes::<64>(&run, SCHNORR);
+            let signature = signature_bytes::<64>(&run, scheme);
             let creator = match creating_tx.is_coinbase() {
                 true => "coinbase",
                 false => "spell",
             };
             self.record(guest, &format!("spend of a {creator}-created Scrolls output"), &run);
-            signed.input[index].witness = scrolls_witness(&signature, &pubkey);
+            match pubkey {
+                ScrollsPubkey::Schnorr(pk) => {
+                    signed.input[index].witness = scrolls_witness(&signature, &pk);
+                }
+                ScrollsPubkey::Ecdsa(pk) => {
+                    signed.input[index].script_sig = scrolls_p2pkh_script_sig(&signature, &pk).unwrap();
+                }
+            }
             inputs.push(ScrollsInput {
                 creating_tx,
                 pubkey,

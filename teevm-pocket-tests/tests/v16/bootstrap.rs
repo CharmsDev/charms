@@ -43,6 +43,7 @@ fn every_module_has_its_own_vk() {
         w.spell_vk,
         w.dev.scrolls_bitcoin.vk(),
         w.dev.scrolls_litecoin.vk(),
+        w.dev.scrolls_dogecoin.vk(),
         w.dev.cardano.vk(),
         w.dev.eth_verifier.vk(),
         w.dev.metadata.vk(),
@@ -51,6 +52,7 @@ fn every_module_has_its_own_vk() {
     let dev_keys = [
         &w.dev.scrolls_bitcoin.public,
         &w.dev.scrolls_litecoin.public,
+        &w.dev.scrolls_dogecoin.public,
         &w.dev.cardano.public,
         &w.dev.eth_verifier.public,
         &w.dev.metadata.public,
