@@ -283,8 +283,7 @@ impl<C: UtxoChain> UtxoTx<C> {
                     "spell OP_RETURN payload too short ({} bytes)",
                     payload.len()
                 );
-                util::read_exact(payload)
-                    .map_err(|e| anyhow!("could not parse spell and proof: {e}"))
+                decode_inline_op_return_spell(marker, payload)
             }
             _ => bail!("expected at most one spell OP_RETURN output"),
         }
@@ -513,6 +512,20 @@ fn op_return_marker_and_payload(out: &TxOut) -> anyhow::Result<(&[u8], &[u8])> {
     Ok((marker, payload))
 }
 
+fn decode_inline_op_return_spell(
+    marker: &[u8],
+    payload: &[u8],
+) -> anyhow::Result<(NormalizedSpell, Proof)> {
+    // Keep `util::read` for legacy `b"spell"` inline outputs (released v9-v15 compatibility),
+    // and enforce `util::read_exact` on the new `SPELL_MARKER` format.
+    let decoded = if marker == SPELL_MARKER {
+        util::read_exact(payload)
+    } else {
+        util::read(payload)
+    };
+    decoded.map_err(|e| anyhow!("could not parse spell and proof: {e}"))
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 /// Decode an inline `(NormalizedSpell, Proof)` pair from the single spell `OP_RETURN` output.
 ///
@@ -542,9 +555,7 @@ pub fn parse_spell_and_proof_from_op_return(
         spell_data.len()
     );
 
-    let (spell, proof): (NormalizedSpell, Proof) =
-        util::read_exact(spell_data).map_err(|e| anyhow!("could not parse spell and proof: {e}"))?;
-    Ok((spell, proof))
+    decode_inline_op_return_spell(marker, spell_data)
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -1439,6 +1450,34 @@ mod tests {
                 .is_err()
         );
         assert!(wrapped.spell_for_display().is_err());
+
+        // Legacy `b"spell"` inline outputs preserve v9-v15 compatibility for trailing bytes,
+        // while `SPELL_MARKER` inline outputs reject them.
+        let mut legacy_tx = wrapped.inner().clone();
+        legacy_tx.output.last_mut().unwrap().script_pubkey = ScriptBuf::builder()
+            .push_opcode(OP_RETURN)
+            .push_slice(<&PushBytes>::try_from(LEGACY_SPELL_MARKER).unwrap())
+            .push_slice(<&PushBytes>::try_from(wrapped.spell_bytes().unwrap()).unwrap())
+            .into_script();
+        assert!(
+            BitcoinTx::Simple(legacy_tx.clone())
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_ok()
+        );
+        assert!(parse_spell_and_proof_from_op_return(&legacy_tx).is_ok());
+
+        let mut diamond_inline_tx = legacy_tx;
+        diamond_inline_tx.output.last_mut().unwrap().script_pubkey = ScriptBuf::builder()
+            .push_opcode(OP_RETURN)
+            .push_slice(<&PushBytes>::try_from(SPELL_MARKER).unwrap())
+            .push_slice(<&PushBytes>::try_from(wrapped.spell_bytes().unwrap()).unwrap())
+            .into_script();
+        assert!(
+            BitcoinTx::Simple(diamond_inline_tx.clone())
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(parse_spell_and_proof_from_op_return(&diamond_inline_tx).is_err());
     }
 
     #[test]
