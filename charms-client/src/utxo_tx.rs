@@ -207,7 +207,8 @@ impl<C: UtxoChain> UtxoTx<C> {
             .filter(is_spell_op_return)
             .collect();
         if op_returns.len() == 1
-            && let Ok(payload) = op_return_payload(op_returns[0])
+            && let Ok((marker, payload)) = op_return_marker_and_payload(op_returns[0])
+            && marker == SPELL_MARKER
             && payload.len() == SPELL_COMMITMENT_LEN
         {
             let spell_bytes = self.spell_bytes().ok_or_else(|| {
@@ -257,7 +258,7 @@ impl<C: UtxoChain> UtxoTx<C> {
         allow_witness_fallback: bool,
     ) -> anyhow::Result<(NormalizedSpell, Proof)> {
         if let Some(spell_bytes) = offchain_spell {
-            return util::read(spell_bytes)
+            return util::read_exact(spell_bytes)
                 .map_err(|e| anyhow!("could not parse spell and proof: {e}"));
         }
         let tx = self.inner();
@@ -272,13 +273,18 @@ impl<C: UtxoChain> UtxoTx<C> {
                 parse_spell_and_proof_from_witness(spell_tx_in)
             }
             [only] => {
-                let payload = op_return_payload(only)?;
+                let (marker, payload) = op_return_marker_and_payload(only)?;
+                ensure!(
+                    !(marker == LEGACY_SPELL_MARKER && payload.len() == SPELL_COMMITMENT_LEN),
+                    "legacy \"spell\" OP_RETURN marker only supports inline payloads longer than {SPELL_COMMITMENT_LEN} bytes"
+                );
                 ensure!(
                     payload.len() > SPELL_COMMITMENT_LEN,
                     "spell OP_RETURN payload too short ({} bytes)",
                     payload.len()
                 );
-                util::read(payload).map_err(|e| anyhow!("could not parse spell and proof: {e}"))
+                util::read_exact(payload)
+                    .map_err(|e| anyhow!("could not parse spell and proof: {e}"))
             }
             _ => bail!("expected at most one spell OP_RETURN output"),
         }
@@ -471,10 +477,10 @@ pub fn spell_commitment_op_return(spell_cbor: &[u8]) -> ScriptBuf {
         .into_script()
 }
 
-/// Check if a transaction output is a spell `OP_RETURN`: `OP_RETURN` followed by either
-/// [`SPELL_MARKER`] or [`LEGACY_SPELL_MARKER`].
+/// Check if a transaction output is a spell `OP_RETURN`: `OP_RETURN` followed by a minimal push of
+/// either [`SPELL_MARKER`] or [`LEGACY_SPELL_MARKER`].
 fn is_spell_op_return(out: &&TxOut) -> bool {
-    let mut instructions = out.script_pubkey.instructions();
+    let mut instructions = out.script_pubkey.instructions_minimal();
     if !matches!(instructions.next(), Some(Ok(Instruction::Op(OP_RETURN)))) {
         return false;
     }
@@ -486,20 +492,25 @@ fn is_spell_op_return(out: &&TxOut) -> bool {
     }
 }
 
-fn op_return_payload(out: &TxOut) -> anyhow::Result<&[u8]> {
-    let mut instructions = out.script_pubkey.instructions();
-    instructions.next();
-    instructions.next();
-
+fn op_return_marker_and_payload(out: &TxOut) -> anyhow::Result<(&[u8], &[u8])> {
+    let mut instructions = out.script_pubkey.instructions_minimal();
+    ensure!(
+        matches!(instructions.next(), Some(Ok(Instruction::Op(OP_RETURN)))),
+        "expected OP_RETURN"
+    );
+    let marker = match instructions.next() {
+        Some(Ok(Instruction::PushBytes(push_bytes))) => push_bytes.as_bytes(),
+        _ => bail!("expected canonical spell marker push in OP_RETURN"),
+    };
     let payload = match instructions.next() {
         Some(Ok(Instruction::PushBytes(push_bytes))) => push_bytes.as_bytes(),
-        _ => bail!("expected spell data payload in OP_RETURN"),
+        _ => bail!("expected canonical spell data payload in OP_RETURN"),
     };
     ensure!(
         instructions.next().is_none(),
         "unexpected additional data in OP_RETURN"
     );
-    Ok(payload)
+    Ok((marker, payload))
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -516,10 +527,14 @@ pub fn parse_spell_and_proof_from_op_return(
         "expected exactly one spell OP_RETURN output"
     );
 
-    let spell_data = op_return_payload(op_return_outputs[0])?;
+    let (marker, spell_data) = op_return_marker_and_payload(op_return_outputs[0])?;
     ensure!(
-        spell_data.len() != SPELL_COMMITMENT_LEN,
+        !(marker == SPELL_MARKER && spell_data.len() == SPELL_COMMITMENT_LEN),
         "OP_RETURN carries a 32-byte BLAKE3 commitment; off-chain spell bytes are required"
+    );
+    ensure!(
+        !(marker == LEGACY_SPELL_MARKER && spell_data.len() == SPELL_COMMITMENT_LEN),
+        "legacy \"spell\" OP_RETURN marker only supports inline payloads longer than {SPELL_COMMITMENT_LEN} bytes"
     );
     ensure!(
         spell_data.len() > SPELL_COMMITMENT_LEN,
@@ -528,7 +543,7 @@ pub fn parse_spell_and_proof_from_op_return(
     );
 
     let (spell, proof): (NormalizedSpell, Proof) =
-        util::read(spell_data).map_err(|e| anyhow!("could not parse spell and proof: {e}"))?;
+        util::read_exact(spell_data).map_err(|e| anyhow!("could not parse spell and proof: {e}"))?;
     Ok((spell, proof))
 }
 
@@ -1392,6 +1407,164 @@ mod tests {
         let extended_short = DogecoinTx::extended(short_tx, Some(vec![1; 31]), None);
         assert!(
             extended_short
+                .virtual_spell_with_pins(&SPELL_VK, &next, &pins)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn trailing_bytes_in_offchain_spell_with_matching_commitment_are_rejected() {
+        let carried = token_spell(99);
+        let (base_tx, mut padded_cbor, _) =
+            proven_v16_commitment_tx(vec![spending([0xc1; 32], 0)], 1, &SPELL_VK, &carried);
+        padded_cbor.extend_from_slice(&[0xde, 0xad]);
+
+        let mut tx = base_tx;
+        tx.output.last_mut().unwrap().script_pubkey = spell_commitment_op_return(&padded_cbor);
+        assert_eq!(tx.output.last().unwrap().script_pubkey.len(), 39);
+
+        let pins = test_falcon::pins();
+        let wrapped = BitcoinTx::extended(tx, Some(padded_cbor), None);
+
+        let err = wrapped
+            .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("trailing bytes"),
+            "expected trailing bytes error, got: {err}"
+        );
+        assert!(
+            wrapped
+                .extract_and_verify_op_return_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(wrapped.spell_for_display().is_err());
+    }
+
+    #[test]
+    fn non_minimal_op_return_pushdata_is_rejected() {
+        let carried = token_spell(42);
+        let (base_tx, spell_cbor, _) =
+            proven_v16_commitment_tx(vec![spending([0xc2; 32], 0)], 1, &SPELL_VK, &carried);
+        let digest = blake3::hash(&spell_cbor);
+        let pins = test_falcon::pins();
+        let next = NormalizedSpell::default();
+
+        // Non-minimal marker push: OP_RETURN OP_PUSHDATA1 0x04 <SPELL_MARKER> 0x20 <32-byte digest>.
+        let mut non_minimal_marker = vec![OP_RETURN.to_u8(), 0x4c, SPELL_MARKER.len() as u8];
+        non_minimal_marker.extend_from_slice(SPELL_MARKER);
+        non_minimal_marker.push(SPELL_COMMITMENT_LEN as u8);
+        non_minimal_marker.extend_from_slice(digest.as_bytes());
+        let mut marker_tx = base_tx.clone();
+        marker_tx.output.last_mut().unwrap().script_pubkey =
+            ScriptBuf::from_bytes(non_minimal_marker);
+        let marker_ext = LitecoinTx::extended(marker_tx.clone(), Some(spell_cbor.clone()), None);
+        assert!(
+            marker_ext
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(
+            marker_ext
+                .virtual_spell_with_pins(&SPELL_VK, &next, &pins)
+                .is_err()
+        );
+        assert!(parse_spell_and_proof_from_op_return(&marker_tx).is_err());
+
+        // Non-minimal commitment payload push: OP_RETURN 0x04 <SPELL_MARKER> OP_PUSHDATA1 0x20 <digest>.
+        let mut non_minimal_payload = vec![OP_RETURN.to_u8(), SPELL_MARKER.len() as u8];
+        non_minimal_payload.extend_from_slice(SPELL_MARKER);
+        non_minimal_payload.extend_from_slice(&[0x4c, SPELL_COMMITMENT_LEN as u8]);
+        non_minimal_payload.extend_from_slice(digest.as_bytes());
+        let mut payload_tx = base_tx.clone();
+        payload_tx.output.last_mut().unwrap().script_pubkey =
+            ScriptBuf::from_bytes(non_minimal_payload);
+        let payload_ext = BitcoinTx::extended(payload_tx.clone(), Some(spell_cbor.clone()), None);
+        assert!(
+            payload_ext
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(
+            payload_ext
+                .virtual_spell_with_pins(&SPELL_VK, &next, &pins)
+                .is_err()
+        );
+        assert!(
+            BitcoinTx::Simple(payload_tx.clone())
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(parse_spell_and_proof_from_op_return(&payload_tx).is_err());
+
+        // Non-minimal inline payload push: OP_PUSHDATA4 for a valid inline (NormalizedSpell, Proof)
+        // CBOR payload that fits in OP_PUSHDATA2 (< 65,536 bytes).
+        let mut non_minimal_inline = vec![OP_RETURN.to_u8(), LEGACY_SPELL_MARKER.len() as u8];
+        non_minimal_inline.extend_from_slice(LEGACY_SPELL_MARKER);
+        non_minimal_inline.push(0x4e); // OP_PUSHDATA4
+        non_minimal_inline.extend_from_slice(&(spell_cbor.len() as u32).to_le_bytes());
+        non_minimal_inline.extend_from_slice(&spell_cbor);
+        let mut inline_tx = base_tx;
+        inline_tx.output.last_mut().unwrap().script_pubkey =
+            ScriptBuf::from_bytes(non_minimal_inline);
+        let err = parse_spell_and_proof_from_op_return(&inline_tx).unwrap_err();
+        assert!(
+            err.to_string().contains("expected canonical spell data payload"),
+            "expected canonical push error, got: {err}"
+        );
+        let err = LitecoinTx::Simple(inline_tx)
+            .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expected canonical spell data payload"),
+            "expected canonical push error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn legacy_spell_marker_rejects_32_byte_commitment_payload() {
+        let carried = token_spell(55);
+        let (base_tx, spell_cbor, _) =
+            proven_v16_commitment_tx(vec![spending([0xc4; 32], 0)], 1, &SPELL_VK, &carried);
+        let digest = blake3::hash(&spell_cbor);
+        let legacy_32_script = ScriptBuf::builder()
+            .push_opcode(OP_RETURN)
+            .push_slice(<&PushBytes>::try_from(LEGACY_SPELL_MARKER).unwrap())
+            .push_slice(digest.as_bytes())
+            .into_script();
+        let mut tx = base_tx;
+        tx.output.last_mut().unwrap().script_pubkey = legacy_32_script;
+
+        let pins = test_falcon::pins();
+        let next = NormalizedSpell::default();
+
+        assert!(parse_spell_and_proof_from_op_return(&tx).is_err());
+
+        let simple = BitcoinTx::Simple(tx.clone());
+        assert!(
+            simple
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(
+            simple
+                .extract_and_verify_op_return_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+
+        let extended = BitcoinTx::extended(tx, Some(spell_cbor), None);
+        assert!(
+            extended
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(
+            extended
+                .extract_and_verify_op_return_spell_with_pins(&SPELL_VK, &pins)
+                .is_err()
+        );
+        assert!(
+            extended
                 .virtual_spell_with_pins(&SPELL_VK, &next, &pins)
                 .is_err()
         );
