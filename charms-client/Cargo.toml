@@ -11,12 +11,10 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["validate", "pre-v16-groth16", "spv"]
+default = ["validate", "pre-v16-groth16"]
 validate = ["charms-app-runner/validate"]
 # Pure-Rust verification of released v0..=v15 SP1 gnark Groth16 proofs. Linked in guest builds.
 pre-v16-groth16 = ["dep:ark-bn254", "dep:ark-ff", "dep:ark-groth16"]
-# Proof-of-work header chains for finality canisters and legacy metadata.
-spv = ["dep:scrypt"]
 # Allows compiling against a custom TEEVM_ATTESTATION_KEY (PocketIC / non-mainnet builds).
 test-overrides = ["teevm-core/test-overrides"]
 # Host-test helpers for synthetic Falcon-1024 keys and runtime test attestation keys.
@@ -29,6 +27,7 @@ ark-ff = { version = "0.6.0", default-features = false, optional = true }
 ark-groth16 = { version = "0.6.0", default-features = false, optional = true }
 bincode = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
+blake3 = { workspace = true }
 # `default-features = false` lets charms-spell-checker leave `validate` off.
 charms-app-runner = { path = "../charms-app-runner", version = "16.0.0", default-features = false }
 charms-data = { path = "../charms-data", version = "16.0.0" }
@@ -41,7 +40,6 @@ hex = { workspace = true }
 hex-literal = { version = "1.1.0" }
 pallas-codec = { workspace = true }
 pallas-crypto = { workspace = true }
-scrypt = { version = "0.12.0", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_with = { version = "3.25.0", features = ["hex", "base64"] }

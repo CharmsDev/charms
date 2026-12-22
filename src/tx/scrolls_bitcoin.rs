@@ -28,7 +28,7 @@ pub fn scrolls_vk(pins: &V16DeploymentPins, chain: Chain) -> anyhow::Result<[u8;
     match chain {
         Chain::Bitcoin => pinned(pins.scrolls_bitcoin_vk, "SCROLLS_BITCOIN_VK"),
         Chain::Litecoin => pinned(pins.scrolls_litecoin_vk, "SCROLLS_LITECOIN_VK"),
-        Chain::Cardano | Chain::Ethereum => {
+        Chain::Cardano | Chain::Dogecoin | Chain::Ethereum => {
             bail!("{} has no Scrolls Taproot outputs", chain.as_ref())
         }
     }
@@ -339,7 +339,7 @@ mod tests {
         let pins = pins();
         let teevm = FakeTeeVm::new(pins.teevm_canister_id());
         let mut spell = scroll_spell(UtxoId(TxId([1; 32]), 0));
-        for chain in [Chain::Cardano, Chain::Ethereum] {
+        for chain in [Chain::Cardano, Chain::Dogecoin, Chain::Ethereum] {
             assert!(
                 fill_scroll_outputs(&teevm, &pins, &mut spell, chain)
                     .await
@@ -449,6 +449,7 @@ mod tests {
         assert_eq!(scrolls_vk(&pins, Chain::Bitcoin).unwrap(), [0x52; 32]);
         assert_eq!(scrolls_vk(&pins, Chain::Litecoin).unwrap(), [0x53; 32]);
         assert!(scrolls_vk(&pins, Chain::Cardano).is_err());
+        assert!(scrolls_vk(&pins, Chain::Dogecoin).is_err());
         let err = scrolls_vk(&V16DeploymentPins::default(), Chain::Bitcoin).unwrap_err();
         assert_eq!(err.to_string(), "SCROLLS_BITCOIN_VK is not pinned");
     }

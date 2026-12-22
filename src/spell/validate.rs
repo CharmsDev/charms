@@ -1,7 +1,7 @@
 use super::request::ProveRequest;
 use crate::tx::bitcoin_tx::{
-    bitcoin_network, ensure_litecoin_coin_dust, estimated_spell_data, litecoin_output_script_ok,
-    make_transaction,
+    bitcoin_network, dogecoin_output_script_ok, ensure_dogecoin_coin_dust,
+    ensure_litecoin_coin_dust, estimated_spell_data, litecoin_output_script_ok, make_transaction,
 };
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::Script;
@@ -194,7 +194,8 @@ pub fn ensure_all_prev_txs_are_present(
 ///
 /// - **Cardano**: each `content` is canonicalized through JSON→[`OutputContent`]→[`Data`]
 ///   round-trip.  If `content` is `None`, the default (empty) [`OutputContent`] is used.
-/// - **Bitcoin** and **Litecoin**: every `content` field **must** be `None`; otherwise an error is returned.
+/// - **Bitcoin**, **Litecoin**, **Dogecoin**, and **Ethereum**: every `content` field **must** be
+///   `None`; otherwise an error is returned.
 pub fn adjust_coin_contents(norm_spell: &mut NormalizedSpell, chain: Chain) -> anyhow::Result<()> {
     let Some(coins) = norm_spell.tx.coins.as_mut() else {
         bail!("coins must be present");
@@ -208,13 +209,14 @@ pub fn adjust_coin_contents(norm_spell: &mut NormalizedSpell, chain: Chain) -> a
 
     for (i, coin) in coins.iter_mut().enumerate() {
         match chain {
-            Chain::Bitcoin | Chain::Litecoin => {
+            Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin => {
                 ensure!(
                     coin.content.is_none(),
                     "coins[{i}].content must be None for {}",
                     match chain {
                         Chain::Bitcoin => "Bitcoin",
                         Chain::Litecoin => "Litecoin",
+                        Chain::Dogecoin => "Dogecoin",
                         _ => unreachable!(),
                     }
                 );
@@ -315,6 +317,17 @@ pub fn validate_request_structure(
             crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
         );
     }
+    if chain == Chain::Dogecoin {
+        ensure!(
+            prove_request
+                .spell
+                .tx
+                .scrolls
+                .as_ref()
+                .is_none_or(BTreeSet::is_empty),
+            "Dogecoin does not support Scrolls outputs"
+        );
+    }
     prove_request.prev_txs = charms_client::bind_prev_txs(
         &prove_request.spell,
         &prove_request.tx_ins_beamed_source_utxos,
@@ -396,9 +409,11 @@ pub fn validate_prove_request(
     )?;
 
     match chain {
-        Chain::Bitcoin | Chain::Litecoin => {
+        Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin => {
             if chain == Chain::Litecoin {
                 ensure_litecoin_coin_dust(norm_spell)?;
+            } else if chain == Chain::Dogecoin {
+                ensure_dogecoin_coin_dust(norm_spell)?;
             }
             if !coinbase_hosted {
                 ensure_hosted_tx_builds(
@@ -416,9 +431,9 @@ pub fn validate_prove_request(
     Ok(())
 }
 
-/// Builds the Bitcoin or Litecoin transaction with a placeholder proof, so a spell paying
-/// addresses of another network, or whose inputs cannot pay its outputs and fee, never reaches
-/// teeVM.
+/// Builds the Bitcoin, Litecoin, or Dogecoin transaction with a placeholder proof, so a spell
+/// paying addresses of another network, or whose inputs cannot pay its outputs and fee, never
+/// reaches teeVM.
 pub(super) fn ensure_hosted_tx_builds(
     chain: Chain,
     norm_spell: &NormalizedSpell,
@@ -435,7 +450,9 @@ pub(super) fn ensure_hosted_tx_builds(
             })?;
             Box::new(move |script| bitcoin::Address::from_script(script, network).is_ok())
         }
-        _ => Box::new(litecoin_output_script_ok),
+        Chain::Litecoin => Box::new(litecoin_output_script_ok),
+        Chain::Dogecoin => Box::new(dogecoin_output_script_ok),
+        Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
     };
     let scrolls = norm_spell.tx.scrolls.clone().unwrap_or_default();
     let mut sized = norm_spell.clone();
@@ -467,8 +484,10 @@ mod tests {
     use super::*;
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-    use charms_client::bitcoin_tx::BitcoinTx;
+    use bitcoin::{
+        Amount, OutPoint, PubkeyHash, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    };
+    use charms_client::bitcoin_tx::{BitcoinTx, DogecoinTx};
     use charms_client::cardano_tx::{CardanoTx, asset_name, policy_id};
     use charms_client::ethereum_tx::plan_native;
     use charms_client::{
@@ -507,7 +526,7 @@ mod tests {
             proof: Vec::new(),
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
             spell_vk: None,
         })
@@ -658,7 +677,7 @@ app_public_inputs: {}
             proof: Vec::new(),
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
             spell_vk: None,
         };
@@ -1105,5 +1124,75 @@ app_public_inputs: {}
         }]);
         let mut req = request(spell, vec![prev], Chain::Cardano);
         validate(&mut req).unwrap();
+    }
+
+    #[test]
+    fn dogecoin_validation_checks_scrolls_content_and_legacy_scripts() {
+        let p2pkh = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x12; 20]));
+        let mut change_payload = vec![30u8];
+        change_payload.extend_from_slice(&[0x34; 20]);
+        let doge_change = base58ck::encode_check(&change_payload);
+
+        let prev = Tx::Dogecoin(DogecoinTx::Simple(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0xdd; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000_000),
+                script_pubkey: p2pkh.clone(),
+            }],
+        }));
+
+        let make_req = |dest: Vec<u8>, content: Option<Data>, scrolls: Option<BTreeSet<u32>>| {
+            let mut spell = NormalizedSpell::default();
+            spell.tx.ins = Some(vec![UtxoId(prev.tx_id(), 0)]);
+            spell.tx.outs = vec![NormalizedCharms::new()];
+            spell.tx.coins = Some(vec![NativeOutput {
+                amount: 2_000_000,
+                dest,
+                content,
+            }]);
+            spell.tx.scrolls = scrolls;
+            let mut req = request(spell, vec![prev.clone()], Chain::Dogecoin);
+            req.change_address = doge_change.clone();
+            req
+        };
+
+        // Valid Dogecoin P2PKH spell passes.
+        validate(&mut make_req(p2pkh.to_bytes(), None, None)).unwrap();
+
+        // Non-empty scrolls rejected on Dogecoin.
+        let err = validate(&mut make_req(
+            p2pkh.to_bytes(),
+            None,
+            Some(BTreeSet::from([0])),
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("Scrolls"), "{err}");
+
+        // Non-None coin content rejected on Dogecoin.
+        let err = validate(&mut make_req(
+            p2pkh.to_bytes(),
+            Some(Data::from(&1u64)),
+            None,
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("content must be None for Dogecoin"),
+            "{err}"
+        );
+
+        // SegWit output script rejected on Dogecoin.
+        let err = validate(&mut make_req(mainnet_p2wpkh().to_bytes(), None, None)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("all output addresses must be valid for the network"),
+            "{err}"
+        );
     }
 }

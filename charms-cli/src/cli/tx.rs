@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use charms_client::{
-    bitcoin_tx::{BitcoinTx, LitecoinTx},
+    bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx},
     cardano_tx::CardanoTx,
     ethereum_tx::ENVELOPE_PREFIX,
     tx::{Chain, Tx},
@@ -22,10 +22,9 @@ pub fn tx_show_spell(params: ShowSpellParams) -> Result<()> {
     match chain {
         Chain::Bitcoin => show_verified_spell(&Tx::Bitcoin(BitcoinTx::from_hex(&tx)?), json),
         Chain::Cardano => show_verified_spell(&Tx::Cardano(CardanoTx::from_hex(&tx)?), json),
+        Chain::Dogecoin => show_verified_spell(&Tx::Dogecoin(DogecoinTx::from_hex(&tx)?), json),
         Chain::Ethereum => show_ethereum_spell(&tx, json),
-        Chain::Litecoin => {
-            show_verified_spell(&Tx::Litecoin(LitecoinTx::from_hex(&tx)?.into()), json)
-        }
+        Chain::Litecoin => show_verified_spell(&Tx::Litecoin(LitecoinTx::from_hex(&tx)?), json),
     }
 }
 

@@ -244,7 +244,7 @@ mod tests {
     use super::*;
     use crate::{
         NormalizedSpell, V0, V0_SPELL_VK, V1, V1_SPELL_VK, V2, V3, V4, V6, V7, V8, V9, V10, V11,
-        V12, V13, V14, V15, V16, bitcoin_tx, cardano_tx,
+        V12, V13, V14, V15, V16, cardano_tx,
         tx::{
             EnchantedTx, Tx, UnsupportedSpellVersion, V0_GROTH16_VK_BYTES, VerificationPins,
             spell_vk, test_falcon, to_serialized_pv, verify_spell_proof,
@@ -391,8 +391,8 @@ mod tests {
         let tx: Tx = serde_json::from_str(json).unwrap();
         let (spell, proof) = match &tx {
             Tx::Bitcoin(btc) => (
-                bitcoin_tx::spell_for_display(btc.inner()).unwrap(),
-                bitcoin_tx::parse_spell_and_proof(btc.inner()).unwrap().1,
+                btc.spell_for_display().unwrap(),
+                btc.parse_spell_and_proof().unwrap().1,
             ),
             Tx::Cardano(ada) => (
                 ada.spell_for_display().unwrap(),

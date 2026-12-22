@@ -14,9 +14,8 @@ homepage.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["pre-v16-groth16", "spv"]
+default = ["pre-v16-groth16"]
 pre-v16-groth16 = ["charms-client/pre-v16-groth16"]
-spv = ["charms-client/spv"]
 component = ["dep:wit-bindgen"]
 test-overrides = ["charms-client/test-overrides"]
 

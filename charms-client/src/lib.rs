@@ -6,8 +6,7 @@
 //! extracts and verifies the spell a [`tx::Tx`] carries.
 //!
 //! Released v0 to v15 proofs are SP1 gnark Groth16 proofs. Default features verify
-//! those proofs and check proof-of-work header chains. Build with
-//! `--no-default-features` to leave those checks out.
+//! those proofs. Build with `--no-default-features` to leave those checks out.
 
 #![warn(missing_docs)]
 
@@ -33,8 +32,6 @@ use teevm_core::SignatureScheme;
 
 /// teeVM `public_keys` attestation wire types and serde helpers.
 pub mod attestation;
-/// Bitcoin transaction encoding, spell `OP_RETURN` parsing, and Bitcoin finality certificates.
-pub mod bitcoin_tx;
 /// Cardano transaction encoding, CNT mapping, and Cardano finality certificates.
 pub mod cardano_tx;
 /// Ethereum Charms records, native transfers, placeholders, and `transact` calldata.
@@ -42,8 +39,6 @@ pub mod ethereum_tx;
 pub mod finality;
 #[cfg(feature = "pre-v16-groth16")]
 pub mod groth16_bn254;
-/// Litecoin transaction wrappers and Litecoin finality certificates.
-pub mod litecoin_tx;
 /// Charms v16 deployment pins for build-time injection.
 pub mod pins;
 /// Prove-request types used to build a spell proof and the hosting chain transaction.
@@ -53,6 +48,11 @@ pub mod scrolls;
 pub mod sorted_app_map;
 /// Chain-agnostic transaction types, verification pins, and spell-proof checks.
 pub mod tx;
+/// Unified UTXO-chain transaction encoding, `OP_RETURN` spell parsing, and Falcon-1024 finality
+/// certificates for Bitcoin, Litecoin, and Dogecoin.
+pub mod utxo_tx;
+/// Re-export of [`utxo_tx`] so `charms_client::bitcoin_tx::*` callers continue to work.
+pub use utxo_tx as bitcoin_tx;
 
 pub use tx::{VerificationPins, verify_spell_proof};
 
@@ -1212,6 +1212,7 @@ pub fn ensure_requested_chain_matches_host(
     let hosted = match host {
         Tx::Bitcoin(_) => Chain::Bitcoin,
         Tx::Cardano(_) => Chain::Cardano,
+        Tx::Dogecoin(_) => Chain::Dogecoin,
         Tx::Ethereum(_) => Chain::Ethereum,
         Tx::Litecoin(_) => Chain::Litecoin,
     };
@@ -1258,6 +1259,7 @@ fn host_scrolls(
     let scrolls_vk = match chain {
         Chain::Bitcoin => &pins.scrolls_bitcoin_vk,
         Chain::Litecoin => &pins.scrolls_litecoin_vk,
+        Chain::Dogecoin => bail!("Scrolls is not supported on dogecoin"),
         Chain::Cardano | Chain::Ethereum => return Ok(true),
     };
     ensure!(
@@ -2219,6 +2221,25 @@ app_public_inputs: {}
         let err = host_scrolls(&spell, &prev_txs, None, Some(Chain::Bitcoin), &pins).unwrap_err();
         assert!(
             err.to_string().contains("differs from the hosting chain"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dogecoin_host_matches_chain_and_rejects_scrolls() {
+        let host = Tx::Dogecoin(crate::utxo_tx::DogecoinTx::from_hex(SAMPLE_BTC_TX_HEX).unwrap());
+        let first_input = UtxoId(host.tx_id(), 0);
+        let key = scrolls_key(0x42);
+        let spell = scroll_spell(first_input, p2tr(&key));
+        let prev_txs = [host];
+
+        ensure_requested_chain_matches_host(Chain::Dogecoin, &spell, &prev_txs).unwrap();
+        assert!(ensure_requested_chain_matches_host(Chain::Bitcoin, &spell, &prev_txs).is_err());
+
+        let err = host_scrolls(&spell, &prev_txs, None, None, &attesting_pins()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Scrolls is not supported on dogecoin"),
             "{err}"
         );
     }

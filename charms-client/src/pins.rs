@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use serde_with::{hex::Hex, serde_as};
+use serde_with::{Bytes, IfIsHumanReadable, hex::Hex, serde_as};
 use teevm_core::{MAINNET_TEEVM_PRINCIPAL, SignatureScheme, public_key_len};
 
 /// Byte length of a Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key.
@@ -68,18 +68,21 @@ pub struct V16DeploymentPins {
     /// BIP-340 key that [`Self::metadata_vk`] derives. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub metadata_signer_v16_pubkey: Option<[u8; 32]>,
-    /// Ed25519 key of the Bitcoin finality canister. `None` until pinned.
-    #[serde_as(as = "Option<Hex>")]
-    pub bitcoin_finality_vkey: Option<[u8; 32]>,
-    /// Ed25519 key of the Litecoin finality canister. `None` until pinned.
-    #[serde_as(as = "Option<Hex>")]
-    pub litecoin_finality_vkey: Option<[u8; 32]>,
-    /// Ed25519 key of the Cardano finality canister. `None` until pinned.
-    #[serde_as(as = "Option<Hex>")]
-    pub cardano_finality_vkey: Option<[u8; 32]>,
-    /// Ed25519 key of the Ethereum finality canister. `None` until pinned.
-    #[serde_as(as = "Option<Hex>")]
-    pub ethereum_finality_vkey: Option<[u8; 32]>,
+    /// Falcon-1024 key of the Bitcoin finality canister. `None` until pinned.
+    #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
+    pub bitcoin_finality_vkey: Option<Vec<u8>>,
+    /// Falcon-1024 key of the Litecoin finality canister. `None` until pinned.
+    #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
+    pub litecoin_finality_vkey: Option<Vec<u8>>,
+    /// Falcon-1024 key of the Dogecoin finality canister. `None` until pinned.
+    #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
+    pub dogecoin_finality_vkey: Option<Vec<u8>>,
+    /// Falcon-1024 key of the Cardano finality canister. `None` until pinned.
+    #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
+    pub cardano_finality_vkey: Option<Vec<u8>>,
+    /// Falcon-1024 key of the Ethereum finality canister. `None` until pinned.
+    #[serde_as(as = "Option<IfIsHumanReadable<Hex, Bytes>>")]
+    pub ethereum_finality_vkey: Option<Vec<u8>>,
 }
 
 impl V16DeploymentPins {
@@ -122,14 +125,22 @@ impl V16DeploymentPins {
         {
             return Err(invalid("teevm_canister_id must be 1 to 29 principal bytes"));
         }
-        if pins
-            .v16_falcon_pubkey
-            .as_ref()
-            .is_some_and(|key| key.len() != FALCON_1024_PUBKEY_LEN)
-        {
-            return Err(invalid(format!(
-                "v16_falcon_pubkey must be {FALCON_1024_PUBKEY_LEN} bytes"
-            )));
+        for (name, key) in [
+            ("v16_falcon_pubkey", &pins.v16_falcon_pubkey),
+            ("bitcoin_finality_vkey", &pins.bitcoin_finality_vkey),
+            ("litecoin_finality_vkey", &pins.litecoin_finality_vkey),
+            ("dogecoin_finality_vkey", &pins.dogecoin_finality_vkey),
+            ("cardano_finality_vkey", &pins.cardano_finality_vkey),
+            ("ethereum_finality_vkey", &pins.ethereum_finality_vkey),
+        ] {
+            if key
+                .as_ref()
+                .is_some_and(|key| key.len() != FALCON_1024_PUBKEY_LEN)
+            {
+                return Err(invalid(format!(
+                    "{name} must be {FALCON_1024_PUBKEY_LEN} bytes"
+                )));
+            }
         }
         let vks: Vec<_> = [
             pins.spell_vk,
@@ -192,10 +203,11 @@ mod tests {
             eth_verifier_pubkey: Some([10; 32]),
             metadata_vk: Some([11; 32]),
             metadata_signer_v16_pubkey: Some([12; 32]),
-            bitcoin_finality_vkey: Some([13; 32]),
-            litecoin_finality_vkey: Some([14; 32]),
-            cardano_finality_vkey: Some([15; 32]),
-            ethereum_finality_vkey: Some([16; 32]),
+            bitcoin_finality_vkey: Some(vec![13; FALCON_1024_PUBKEY_LEN]),
+            litecoin_finality_vkey: Some(vec![14; FALCON_1024_PUBKEY_LEN]),
+            dogecoin_finality_vkey: Some(vec![15; FALCON_1024_PUBKEY_LEN]),
+            cardano_finality_vkey: Some(vec![16; FALCON_1024_PUBKEY_LEN]),
+            ethereum_finality_vkey: Some(vec![17; FALCON_1024_PUBKEY_LEN]),
         }
     }
 
@@ -223,9 +235,17 @@ mod tests {
         assert_eq!(json["teevm_canister_id"], "00000000020000070101");
         assert_eq!(json["spell_vk"], "01".repeat(32));
         assert_eq!(json["cardano_vkey_hash"], "06".repeat(28));
+        assert_eq!(
+            json["dogecoin_finality_vkey"],
+            "0f".repeat(FALCON_1024_PUBKEY_LEN)
+        );
         let pins = V16DeploymentPins::from_json(&json.to_string()).unwrap();
         assert_eq!(pins, full_pins());
         assert_eq!(pins.teevm_canister_id(), [0, 0, 0, 0, 2, 0, 0, 7, 1, 1]);
+
+        let cbor = charms_data::util::write(&pins).unwrap();
+        let decoded: V16DeploymentPins = charms_data::util::read(cbor.as_slice()).unwrap();
+        assert_eq!(decoded, pins);
     }
 
     #[test]
@@ -247,6 +267,32 @@ mod tests {
                 V16DeploymentPins::from_json(&json.to_string()).is_err(),
                 "{json}"
             );
+        }
+    }
+
+    #[test]
+    fn finality_vkeys_require_falcon_1024_length() {
+        for field in [
+            "bitcoin_finality_vkey",
+            "litecoin_finality_vkey",
+            "dogecoin_finality_vkey",
+            "cardano_finality_vkey",
+            "ethereum_finality_vkey",
+        ] {
+            let valid = json!({ field: "0a".repeat(FALCON_1024_PUBKEY_LEN) });
+            assert!(
+                V16DeploymentPins::from_json(&valid.to_string()).is_ok(),
+                "{field} valid"
+            );
+
+            for bad_len in [0, 32, FALCON_1024_PUBKEY_LEN - 1, FALCON_1024_PUBKEY_LEN + 1] {
+                let bad = json!({ field: "0a".repeat(bad_len) });
+                let err = V16DeploymentPins::from_json(&bad.to_string()).unwrap_err();
+                assert!(
+                    err.to_string().contains(field),
+                    "error for {field} (len {bad_len}) should name the field: {err}"
+                );
+            }
         }
     }
 

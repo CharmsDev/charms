@@ -530,7 +530,7 @@ mod tests {
             spell_vk: None,
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
         };
         let mut spell = NormalizedSpell::default();
