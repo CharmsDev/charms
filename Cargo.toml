@@ -23,7 +23,7 @@ members = [
     "charms-verifier",
     "charms-sdk",
 ]
-exclude = ["charms-spell-checker"]
+exclude = ["guests"]
 
 resolver = "3"
 

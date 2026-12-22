@@ -149,7 +149,7 @@ The last command prints `5` twice when the five VKs are pairwise distinct.
 The version 1 module at `CARDANO_VK` is `charms-cardano-guest-stub`, which traps on every input. It fixes the Ed25519 key that `V16_CARDANO_SCRIPT` will require, and it cannot produce a signature.
 
 ```bash
-charms-spell-checker/build-guests.sh
+guests/build-guests.sh
 cp target/teevm-guests/charms-cardano-guest-stub.wasm "$V16/wasm/cardano-v1.wasm"
 wasmtime run "$V16/wasm/cardano-v1.wasm" </dev/null && echo "stub did not trap" >&2
 
@@ -256,7 +256,7 @@ The spell checker compiles in `scrolls_bitcoin_vk`, `scrolls_litecoin_vk`, `card
 ```bash
 jq '{scrolls_bitcoin_vk, scrolls_litecoin_vk, cardano_vkey_hash, v16_cardano_script, pre_v16_burn_script_hash, bitcoin_finality_vkey, litecoin_finality_vkey, cardano_finality_vkey, ethereum_finality_vkey} | map_values(. != null)' "$CHARMS_V16_PINS_FILE"
 
-charms-spell-checker/build-guests.sh
+guests/build-guests.sh
 cp target/teevm-guests/charms-spell-checker.wasm "$V16/wasm/spell-checker.wasm"
 SPELL_VK=$(charms teevm vk --wasm "$V16/wasm/spell-checker.wasm")
 charms teevm sign-deploy --wasm "$V16/wasm/spell-checker.wasm" --out "$V16/wasm/spell-checker.deploy.bin"
@@ -283,7 +283,7 @@ pin v16_falcon_pubkey <Fn_Dsa_1024_V0_4_0 key hex>
 The production `charms-cardano-guest` embeds `V16_CARDANO_SCRIPT` and pins `(SPELL_VK, V16_FALCON_PUBKEY)`. It deploys as version 2 over the stub, so `CARDANO_VK` and `CARDANO_VKEY_HASH` do not change.
 
 ```bash
-charms-spell-checker/build-guests.sh
+guests/build-guests.sh
 cp target/teevm-guests/charms-cardano-guest.wasm "$V16/wasm/cardano-v2.wasm"
 charms teevm sign-deploy --wasm "$V16/wasm/cardano-v2.wasm" --key "$V16/keys/cardano.json" \
 	--version 2 --previous-wasm "$V16/wasm/cardano-v1.wasm" --out "$V16/wasm/cardano-v2.deploy.bin"
@@ -299,7 +299,7 @@ teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob 
 Each of these four guests pins `(SPELL_VK, V16_FALCON_PUBKEY)` and deploys directly at version 1 under its own developer key.
 
 ```bash
-charms-spell-checker/build-guests.sh
+guests/build-guests.sh
 for pair in \
 	scrolls_bitcoin:charms-scrolls-bitcoin-guest \
 	scrolls_litecoin:charms-scrolls-litecoin-guest \
@@ -371,7 +371,7 @@ cd ..
 Replace a chain guest at its existing VK to ship new code, for example to change spell extraction for a chain. Build the new module with the same `CHARMS_V16_PINS_FILE`, so it pins the same `(SPELL_VK, V16_FALCON_PUBKEY)`. The spell checker never changes during version 16.
 
 ```bash
-charms-spell-checker/build-guests.sh
+guests/build-guests.sh
 cp target/teevm-guests/<binary>.wasm "$V16/wasm/<guest>-v<N>.wasm"
 charms teevm sign-deploy --wasm "$V16/wasm/<guest>-v<N>.wasm" --key "$V16/keys/<guest>.json" \
 	--version <N> --previous-wasm "$V16/wasm/<guest>-v<N-1>.wasm" --out "$V16/wasm/<guest>-v<N>.deploy.bin"

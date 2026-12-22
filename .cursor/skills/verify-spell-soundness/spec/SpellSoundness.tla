@@ -1,7 +1,7 @@
 --------------------------- MODULE SpellSoundness ---------------------------
 (*
  * Formal model of Charms V16 core ZK spell verification:
- *   - charms-spell-checker/src/lib.rs :: run
+ *   - guests/charms-spell-checker/src/lib.rs :: run
  *   - charms-client/src/lib.rs :: is_correct, prev_spells, well_formed, to_tx,
  *       ensure_no_orphan_versioned_apps, check_input_apps_are_referenced,
  *       check_prev_versioned_apps_consistency, check_app_version_continuity,

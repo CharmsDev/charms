@@ -3,14 +3,7 @@ name: Guest artifacts
 on:
   pull_request:
     paths:
-      - 'charms-spell-checker/**'
-      - 'charms-scrolls-guest-common/**'
-      - 'charms-scrolls-bitcoin-guest/**'
-      - 'charms-scrolls-litecoin-guest/**'
-      - 'charms-scrolls-dogecoin-guest/**'
-      - 'charms-cardano-guest/**'
-      - 'charms-eth-verifier-guest/**'
-      - 'charms-metadata-guest/**'
+      - 'guests/**'
       - 'charms-client/**'
       - 'charms-data/**'
       - 'charms-app-runner/**'
@@ -51,14 +44,14 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache-workspaces: |
-            charms-spell-checker
-            charms-scrolls-guest-common
-            charms-scrolls-bitcoin-guest
-            charms-scrolls-litecoin-guest
-            charms-scrolls-dogecoin-guest
-            charms-cardano-guest
-            charms-eth-verifier-guest
-            charms-metadata-guest
+            guests/charms-spell-checker
+            guests/charms-scrolls-guest-common
+            guests/charms-scrolls-bitcoin-guest
+            guests/charms-scrolls-litecoin-guest
+            guests/charms-scrolls-dogecoin-guest
+            guests/charms-cardano-guest
+            guests/charms-eth-verifier-guest
+            guests/charms-metadata-guest
           target: wasm32-wasip1
           # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
@@ -68,18 +61,18 @@ jobs:
       - name: Test the guest crates
         run: |
           for crate in \
-            charms-spell-checker \
-            charms-scrolls-guest-common \
-            charms-scrolls-bitcoin-guest \
-            charms-scrolls-litecoin-guest \
-            charms-scrolls-dogecoin-guest \
-            charms-cardano-guest \
-            charms-eth-verifier-guest \
-            charms-metadata-guest
+            guests/charms-spell-checker \
+            guests/charms-scrolls-guest-common \
+            guests/charms-scrolls-bitcoin-guest \
+            guests/charms-scrolls-litecoin-guest \
+            guests/charms-scrolls-dogecoin-guest \
+            guests/charms-cardano-guest \
+            guests/charms-eth-verifier-guest \
+            guests/charms-metadata-guest
           do
             cargo test --locked --manifest-path "$crate/Cargo.toml"
           done
 
       # build-guests.sh fails when a module is over teeVM's 10 MiB cap.
       - name: Build the teeVM guest modules
-        run: charms-spell-checker/build-guests.sh
+        run: guests/build-guests.sh

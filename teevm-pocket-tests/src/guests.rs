@@ -56,21 +56,21 @@ impl GuestBuilder {
         Ok(path)
     }
 
-    /// Builds `bin` of the guest crate `crate_dir` for `wasm32-wasip1` the way
-    /// `charms-spell-checker/build-guests.sh` does, with `pins_file` as the only pin source.
+    /// Builds `bin` of the guest crate `crate_name` under `guests/` for `wasm32-wasip1` the way
+    /// `guests/build-guests.sh` does, with `pins_file` as the only pin source.
     /// When `attestation_key` is `Some`, compiles with `--features test-overrides` and
     /// `TEEVM_ATTESTATION_KEY` so `teevm_core::PINNED_ATTESTATION_KEY` pins PocketIC's key.
     /// `while_building` runs every few seconds until cargo exits: a PocketIC server stops once it
     /// has gone a minute without a request.
     pub fn build(
         &self,
-        crate_dir: &str,
+        crate_name: &str,
         bin: &str,
         pins_file: Option<&Path>,
         attestation_key: Option<&[u8]>,
         mut while_building: impl FnMut(),
     ) -> anyhow::Result<Vec<u8>> {
-        let dir = repo_root().join(crate_dir);
+        let dir = repo_root().join("guests").join(crate_name);
         let mut cargo = Command::new("cargo");
         cargo
             .current_dir(&dir)
@@ -90,7 +90,10 @@ impl GuestBuilder {
             cargo.args(["--features", "test-overrides"]);
             cargo.env("TEEVM_ATTESTATION_KEY", hex::encode(key));
         }
-        eprintln!("building {bin} ({crate_dir}) into {}", self.target_dir.display());
+        eprintln!(
+            "building {bin} (guests/{crate_name}) into {}",
+            self.target_dir.display()
+        );
         let mut child = cargo.spawn().context("running cargo")?;
         let status = loop {
             if let Some(status) = child.try_wait()? {

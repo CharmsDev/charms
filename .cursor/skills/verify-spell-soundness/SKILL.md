@@ -22,7 +22,7 @@ Covered files and functions:
 
 | File | Functions |
 | --- | --- |
-| `charms-spell-checker/src/lib.rs` | `run` |
+| `guests/charms-spell-checker/src/lib.rs` | `run` |
 | `charms-client/src/lib.rs` | `is_correct`, `prev_spells`, `well_formed`, `to_tx`, `ensure_no_orphan_versioned_apps`, `check_input_apps_are_referenced`, `check_prev_versioned_apps_consistency`, `check_app_version_continuity`, `collect_version_changed_apps`, `authorize_version_changes`, `beaming_txs_have_finality_proofs`, `host_scrolls`, `hosting_tx`, `scrolls_addrs_pubkey` |
 | `charms-app-runner/src/lib.rs` | `AppRunner::run_all`, `AppRunner::verify_app_binary` |
 | `charms-data/src/lib.rs` | `is_simple_transfer`, `token_amounts_balanced` |
@@ -35,7 +35,7 @@ Check both the diff since the sync commit and any uncommitted edits:
 
 ```bash
 git diff --name-only c0674c80e4a152b7d8b9a0734e73afb69bd707e5 -- \
-  charms-spell-checker/src/lib.rs \
+  guests/charms-spell-checker/src/lib.rs \
   charms-client/src/lib.rs \
   charms-client/src/bitcoin_tx.rs \
   charms-client/src/litecoin_tx.rs \
