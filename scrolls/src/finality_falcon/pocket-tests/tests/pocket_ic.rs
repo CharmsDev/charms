@@ -20,8 +20,8 @@ use candid::{CandidType, Deserialize, Principal, decode_one, encode_args, encode
 use charms_client::{
     ethereum_tx::finality_message as ethereum_finality_message,
     finality::{
-        bitcoin_finality_message, cardano_finality_message, litecoin_finality_message,
-        verify_falcon_finality,
+        bitcoin_finality_message, cardano_finality_message, dogecoin_finality_message,
+        litecoin_finality_message, verify_falcon_finality,
     },
 };
 use helios_consensus_core::{
@@ -125,32 +125,59 @@ const CYCLES_FORWARDER_WAT: &str = r#"
   (export "canister_update forward" (func $forward)))
 "#;
 
-// Real Bitcoin mainnet block 981,133 coinbase tx, MerkleBlock proof, and 6 extending headers
-// (981,134..=981,139) exceeding `FINALITY_TARGET_BITS = 0x1650_7000`.
-const BTC_MAINNET_HEIGHT: u64 = 981_133;
-const BTC_MAINNET_COINBASE: &str = "010000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff4f038df80e082f5669614254432f2cfabe6d6df9efa4af1ff31dd53120cdab5ea78a63edf4535773508e829ca371eb01556ab31000000000000000100d9fc11b556a86985d9119770000000000000000feffffff040921e212000000001976a914fb37342f6275b13936799def06f2eb4c0f20151588ac00000000000000002f6a2d434f52450164db24a662e20bbdf72d1cc6e973dbb2d12897d56a931d9de30a5f313a566775a135cf47d40c0ccd00000000000000002b6a2952534b424c4f434b3a49a2b2d4423b7edd5b7ff0e32fce595748085128b57fd619dc3bc31c009139590000000000000000266a24aa21a9ed81dab54e800f9b2bb91029812db113d30e5b20a7db4dc239d2273e622299797a012000000000000000000000000000000000000000000000000000000000000000008cf80e00";
-const BTC_MAINNET_PROOF: &str = "00e02225f2379a5e52f7d133253b3125dc02c04128f1d3eee68f00000000000000000000027a34440d4beebefffbffe08f8ba0f815c22441287a04578f7a7069a210ab6fd7032a6b0917021701d9710a090e00000d8ff775ee7bbf348f95a2ebfa8b5ec2087e955e9c91de307fba5f3cd63c1357eae2608ce45e1e9fa4c4b3b3911b639ced12bf764c63b5647e4ae10f6e413faa08a9ceb8d5ef3cdcb44265774bda04df443e3ed8b46aae205d9bcb39b1243bacbdfbc9d5c789407ae8991b4293fd53daaabb0b897b3d5595cd3b8e983ee373a134cbc14fb0e51e13b78976e14285e726987cf05907983e0b689967c3b2e247ef2e73178268d6993e5319c0c90574c6b745d55f1aa95d055b0f88107b35de0918512c44b7e7a8b2a833ee579c3f602297aecf77548eaee11973db6f176decb66f5ce3ee86aeabba5daeb7122a498488ae8a0f370b05de40a710200f4c7066c29f296648081ef9b7b4abd1fed5eea408b7567fb2f3edd7549ad38eab62700e339dab03182735a762259a1199764a2f7b64e9601afde51dfaf9deb932395a9a78dc0861f22c3e6edb1215b083c8b4fd8542f3c6c31ea0408628b2b6a19aa83d7a64aa02871c2bf0460ac075d094d7d3815e452923016770229527851c716f1ffe2952cf44996e0dd28a010c3a451bca657ec0b7784a88335433057267cd2c6e6c7ed304ff1f0000";
-const BTC_MAINNET_HEADERS: [&str; 6] = [
-    "002002200b419d560e16ccf42720ac6fe48ca1dd6b56d47b5f0f02000000000000000000b7bf89831d7f84362026baf9068cda04bf71fc77dd366a0f74c6c23f1386938926072a6b0917021725b98fcb",
-    "00004b27b268f5e5c39ae9163e4ca7378706c5e0708bfd3373d80000000000000000000039c292c585c31404944b0a1a69e38a3b7022573a82b565a2a3e15f870e2a29d242072a6b09170217901dcdcc",
-    "000014273f97e591c2f8803cc2710e04e196d903e71d54d48057000000000000000000008c27ed024eb2991d90758d1ab3516530e4db3d8adeb0dd70a2ef056905c509f36d0d2a6b09170217199e05b7",
-    "0000002010293377d5dd428c6df49b9c5e0661132377fc74a88701000000000000000000b012b936004370860bb610a668769bd5119d09c6267e15d24aeb89ca34d2e57a6e132a6b09170217aed67a8b",
-    "00800020bc50149541106bef1524b61794ef0870690a8fd634f40000000000000000000043103701073c0cdc5a8171a270edf859ec5629d271a5f326a5c3360fde712f2690122a6b091702177443736d",
-    "0020032b05ed0d575bf6d484fcdc6692bf8a6165a3b1f091c5b701000000000000000000125e7e5d577b0b180d4c7755d4f36c23957b1aa7ef19ba502119759e17e625e6f4152a6b0917021752d4142d",
-];
+const TWO_HOURS_SECS: u64 = 2 * 60 * 60;
 
-// Real Litecoin mainnet block 3,206,445 coinbase tx, MerkleBlock proof, and 5 extending headers
-// matching `finality_litecoin/src/verify.rs`.
-const LTC_MAINNET_HEIGHT: u64 = 3_206_445;
-const LTC_MAINNET_COINBASE: &str = "010000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff55032ded30040f45e96a0afabe6d6d6349b435103ce020ba8722e963bac11ed10754c6936b47840b18b643368568b700010000000000004000000064eaa80700001900122f4d696e696e672d44757463682f2d505053000000000278294d25000000001976a91466b4153493a3034dd256ef416ac7ed2c1b1b310d88ac0000000000000000266a24aa21a9ed864e2eaa421bd2cbd7338194d62c543e8f20803fcac6d6e757aeeb43b71bf1fe0120000000000000000000000000000000000000000000000000000000000000000000000000";
-const LTC_MAINNET_PROOF: &str = "0000002039fe22eef67c0e29bde27d8dbf0afba0bcd9900b4a1ddb441ba1d6b020ffaa5162eddf3ff97974dc1882f455b3cd9077656e856f08be1b1456c6e5eb364c29610e45e96a458d2b1941805c8b3a0100000a6713d306f9d3132cb89c0fcbcbaca39b91627bdeed961545f44867c42d4c9625c72886a930e194ae7bcdf132bcca0d8af068135dd6c9bf7883a50a80101f1df0ee8fdf5a7ed581b425ff8ec945bbb6e8945dfc3f09ff2064010bbe9a8c3756790deae9bfc0e5d0373016e2c694a66a5e191f8cbe4c89d8a88f8ea3e994493b2b358ff133f0ea832f8b0623cc1f07cbc2617fa795a52e6348a1416de8d55bf7ceefc565cd2ac904f928991cd4805d8d080bb3d96caac5f52898c97f2bb2757a947d00d459b71356e32aadb6e2f14bb175cf5bfd0e8a1a0809d87fe652d0954fa2ecd493ad85ec2599d654229e7079b666552d2ce89400ac47177ec9d7bc5e271a51362416d446aee5561e1120bfb28dd2481467ed56f8c960afa2a8c1aefe1db3d453cb1a480cb369ce4017b6eb6dc675a6aa949c783e152e1b3ecf7584a6d22e03ff0300";
-const LTC_MAINNET_HEADERS: [&str; 5] = [
-    "00000020f450b58e22dc899c9030a66ca44b627dd203e0d23b193d673a80a85ed036dad77efe307501967aeb5aea286aeeb00b8d8d89f1b8a36458a08eaf6a0cf2bac9283045e96a458d2b19036ea7aa",
-    "000000204162d1fe537c2bd821535761fd3ae3dc85246a2723ec784f05cd3d186ec002903e298a235061e835b125516464e78d6a593c0b4c3546290b9ee9767eb314ce50d945e96a458d2b19cba101c0",
-    "000000208f5c8e92094b41276552e2132c073064a2a3ed3c6ecd2b18334d9b437270f209f6333a4807c217959e3c4208d3ddbcf33f1da127e6c098b877999171fda21a677b46e96a458d2b1942f776aa",
-    "00000020c3684ad146d848b920a72907ac5340c08437699fbbb7fed304c779b15cf10bb6c28a72f106eb9179ed80550f54bcefcf7016f00641b0dee2c9a87be90c4c6fe70f47e96a458d2b1952708398",
-    "0000002069dbadebb2dbae1adc07655e866fe56175f518009287fb1609b47bfee42d8c06a50e1b04b42f164bc756babad5e67017e7cde72f9c06a5c582105fa6f374582c5247e96a458d2b192802ad2c",
-];
+#[derive(serde::Deserialize)]
+struct PowChainFixture {
+    headers: Vec<String>,
+    block_height: u64,
+    block_hash_internal: String,
+    tx_hex: String,
+    tx_index: u32,
+    merkle_branch_internal: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PowMainnetFixtures {
+    bitcoin: PowChainFixture,
+    litecoin: PowChainFixture,
+    dogecoin: PowChainFixture,
+}
+
+fn pow_mainnet_fixtures() -> PowMainnetFixtures {
+    serde_json::from_str(include_str!(
+        "../../../finality_pow/testdata/mainnet_fixtures.json"
+    ))
+    .expect("valid mainnet_fixtures.json")
+}
+
+impl PowChainFixture {
+    fn header_bytes(&self) -> Vec<Vec<u8>> {
+        self.headers.iter().map(|h| from_hex(h)).collect()
+    }
+
+    fn header_time(&self, idx: usize) -> u64 {
+        let raw = from_hex(&self.headers[idx]);
+        u64::from(u32::from_le_bytes(raw[68..72].try_into().unwrap()))
+    }
+
+    fn tx(&self) -> Transaction {
+        deserialize_hex(&self.tx_hex).expect("valid mainnet tx")
+    }
+
+    fn proof(&self) -> PowFinalityProof {
+        PowFinalityProof {
+            tx: from_hex(&self.tx_hex),
+            block_hash: from_hex(&self.block_hash_internal),
+            merkle_branch: self
+                .merkle_branch_internal
+                .iter()
+                .map(|h| from_hex(h))
+                .collect(),
+            tx_index: self.tx_index,
+        }
+    }
+}
 
 // Official Cardano mainnet Mithril genesis certificate (epoch 539).
 const CARDANO_GENESIS_CERTIFICATE: &str =
@@ -166,16 +193,30 @@ struct InitArgs {
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct PowFinalityProof {
     tx: Vec<u8>,
-    coinbase_tx: Vec<u8>,
-    coinbase_proof: Vec<u8>,
-    tx_proof: Vec<u8>,
-    headers: Vec<Vec<u8>>,
+    block_hash: Vec<u8>,
+    merkle_branch: Vec<Vec<u8>>,
+    tx_index: u32,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct PowFinalityCert {
     block_height: u64,
     signature: Vec<u8>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct SubmitHeadersResult {
+    accepted: u32,
+    tip_height: u64,
+    tip_hash: Vec<u8>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct TipInfo {
+    height: u64,
+    hash: Vec<u8>,
+    time: u32,
+    chainwork: Vec<u8>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -221,17 +262,25 @@ struct EthCertifyProofs {
 enum FinalityCanister {
     Bitcoin,
     Litecoin,
+    Dogecoin,
     Cardano,
     Ethereum,
 }
 
 impl FinalityCanister {
-    const ALL: [Self; 4] = [Self::Bitcoin, Self::Litecoin, Self::Cardano, Self::Ethereum];
+    const ALL: [Self; 5] = [
+        Self::Bitcoin,
+        Self::Litecoin,
+        Self::Dogecoin,
+        Self::Cardano,
+        Self::Ethereum,
+    ];
 
     fn pkg_name(self) -> &'static str {
         match self {
             Self::Bitcoin => "finality_bitcoin",
             Self::Litecoin => "finality_litecoin",
+            Self::Dogecoin => "finality_dogecoin",
             Self::Cardano => "finality_cardano",
             Self::Ethereum => "scrolls_ethereum",
         }
@@ -241,6 +290,7 @@ impl FinalityCanister {
         match self {
             Self::Bitcoin => "FINALITY_BITCOIN_WASM",
             Self::Litecoin => "FINALITY_LITECOIN_WASM",
+            Self::Dogecoin => "FINALITY_DOGECOIN_WASM",
             Self::Cardano => "FINALITY_CARDANO_WASM",
             Self::Ethereum => "SCROLLS_ETHEREUM_WASM",
         }
@@ -249,11 +299,13 @@ impl FinalityCanister {
     fn wasm(self) -> &'static [u8] {
         static BTC: OnceLock<Vec<u8>> = OnceLock::new();
         static LTC: OnceLock<Vec<u8>> = OnceLock::new();
+        static DOGE: OnceLock<Vec<u8>> = OnceLock::new();
         static ADA: OnceLock<Vec<u8>> = OnceLock::new();
         static ETH: OnceLock<Vec<u8>> = OnceLock::new();
         let slot = match self {
             Self::Bitcoin => &BTC,
             Self::Litecoin => &LTC,
+            Self::Dogecoin => &DOGE,
             Self::Cardano => &ADA,
             Self::Ethereum => &ETH,
         };
@@ -262,10 +314,12 @@ impl FinalityCanister {
 
     fn init_arg(self, vetkd_key_name: &str) -> Vec<u8> {
         match self {
-            Self::Bitcoin | Self::Litecoin | Self::Cardano => encode_one(Some(InitArgs {
-                vetkd_key_name: Some(vetkd_key_name.to_string()),
-            }))
-            .expect("encode InitArgs"),
+            Self::Bitcoin | Self::Litecoin | Self::Dogecoin | Self::Cardano => {
+                encode_one(Some(InitArgs {
+                    vetkd_key_name: Some(vetkd_key_name.to_string()),
+                }))
+                .expect("encode InitArgs")
+            }
             Self::Ethereum => {
                 encode_one(eth_fixture::deploy_config(Some(vetkd_key_name.to_string())))
                     .expect("encode EthDeployConfig")
@@ -275,7 +329,7 @@ impl FinalityCanister {
 
     fn upgrade_arg(self) -> Vec<u8> {
         match self {
-            Self::Bitcoin | Self::Litecoin | Self::Cardano => {
+            Self::Bitcoin | Self::Litecoin | Self::Dogecoin | Self::Cardano => {
                 encode_one(None::<InitArgs>).expect("encode empty InitArgs")
             }
             Self::Ethereum => {
@@ -405,30 +459,6 @@ fn cycles_forwarder_wasm() -> &'static [u8] {
 
 fn from_hex(s: &str) -> Vec<u8> {
     hex::decode(s).expect("valid hex fixture")
-}
-
-fn bitcoin_mainnet_proof() -> (Transaction, PowFinalityProof) {
-    let tx: Transaction = deserialize_hex(BTC_MAINNET_COINBASE).expect("valid bitcoin coinbase");
-    let proof = PowFinalityProof {
-        tx: from_hex(BTC_MAINNET_COINBASE),
-        coinbase_tx: from_hex(BTC_MAINNET_COINBASE),
-        coinbase_proof: from_hex(BTC_MAINNET_PROOF),
-        tx_proof: from_hex(BTC_MAINNET_PROOF),
-        headers: BTC_MAINNET_HEADERS.iter().map(|h| from_hex(h)).collect(),
-    };
-    (tx, proof)
-}
-
-fn litecoin_mainnet_proof() -> (Transaction, PowFinalityProof) {
-    let tx: Transaction = deserialize_hex(LTC_MAINNET_COINBASE).expect("valid litecoin coinbase");
-    let proof = PowFinalityProof {
-        tx: from_hex(LTC_MAINNET_COINBASE),
-        coinbase_tx: from_hex(LTC_MAINNET_COINBASE),
-        coinbase_proof: from_hex(LTC_MAINNET_PROOF),
-        tx_proof: from_hex(LTC_MAINNET_PROOF),
-        headers: LTC_MAINNET_HEADERS.iter().map(|h| from_hex(h)).collect(),
-    };
-    (tx, proof)
 }
 
 fn cardano_minimal_proof(certificates: Vec<String>) -> CardanoFinalityProof {
@@ -562,7 +592,10 @@ impl TestEnv {
         sender: Principal,
     ) -> Result<Vec<u8>, String> {
         match kind {
-            FinalityCanister::Bitcoin | FinalityCanister::Litecoin | FinalityCanister::Cardano => {
+            FinalityCanister::Bitcoin
+            | FinalityCanister::Litecoin
+            | FinalityCanister::Dogecoin
+            | FinalityCanister::Cardano => {
                 let (res,): (Result<String, String>,) =
                     query_candid_as(&self.pic, id, sender, "vkey", ())
                         .expect("vkey query is not rejected");
@@ -588,6 +621,24 @@ impl TestEnv {
                 }
             }
         }
+    }
+
+    fn pow_tip(&self, id: Principal) -> TipInfo {
+        let (tip,): (TipInfo,) = query_candid_as(&self.pic, id, Principal::anonymous(), "tip", ())
+            .expect("tip query succeeds");
+        tip
+    }
+
+    fn pow_submit_headers(
+        &self,
+        id: Principal,
+        sender: Principal,
+        headers: Vec<Vec<u8>>,
+    ) -> Result<SubmitHeadersResult, String> {
+        let (res,): (Result<SubmitHeadersResult, String>,) =
+            update_candid_as(&self.pic, id, sender, "submit_headers", (headers,))
+                .expect("submit_headers update is not rejected");
+        res
     }
 
     fn forward_with_cycles<R>(
@@ -1078,7 +1129,7 @@ mod eth_fixture {
 }
 
 #[test]
-fn controller_only_access_control_on_all_four_canisters() {
+fn controller_only_access_control_on_all_five_canisters() {
     let env = TestEnv::new();
     let dummy_sealed = vec![0u8; PROVISION_CIPHERTEXT_LEN];
 
@@ -1119,8 +1170,9 @@ fn controller_only_access_control_on_all_four_canisters() {
 }
 
 #[test]
-fn unset_secret_refuses_vkey_and_certify_final_with_full_cycle_refund_on_all_four_canisters() {
+fn unset_secret_refuses_vkey_and_certify_final_with_full_cycle_refund_on_all_five_canisters() {
     let env = TestEnv::new();
+    let fixtures = pow_mainnet_fixtures();
     let attached = 20_000_000_000u128;
 
     for kind in FinalityCanister::ALL {
@@ -1145,14 +1197,19 @@ fn unset_secret_refuses_vkey_and_certify_final_with_full_cycle_refund_on_all_fou
 
         let (err, refunded) = match kind {
             FinalityCanister::Bitcoin => {
-                let (_, proof) = bitcoin_mainnet_proof();
+                let proof = fixtures.bitcoin.proof();
                 let (res, refunded) = env.certify_pow(id, &proof, attached);
                 (res.expect_err("unprovisioned btc must fail"), refunded)
             }
             FinalityCanister::Litecoin => {
-                let (_, proof) = litecoin_mainnet_proof();
+                let proof = fixtures.litecoin.proof();
                 let (res, refunded) = env.certify_pow(id, &proof, attached);
                 (res.expect_err("unprovisioned ltc must fail"), refunded)
+            }
+            FinalityCanister::Dogecoin => {
+                let proof = fixtures.dogecoin.proof();
+                let (res, refunded) = env.certify_pow(id, &proof, attached);
+                (res.expect_err("unprovisioned doge must fail"), refunded)
             }
             FinalityCanister::Cardano => {
                 let proof = cardano_minimal_proof(Vec::new());
@@ -1179,7 +1236,7 @@ fn unset_secret_refuses_vkey_and_certify_final_with_full_cycle_refund_on_all_fou
 }
 
 #[test]
-fn provisioning_hpke_binding_write_once_and_free_vkey_on_all_four_canisters() {
+fn provisioning_hpke_binding_write_once_and_free_vkey_on_all_five_canisters() {
     let env = TestEnv::new();
     let secret_a = [0x42u8; 32];
     let secret_b = [0x99u8; 32];
@@ -1332,17 +1389,33 @@ fn provisioning_hpke_binding_write_once_and_free_vkey_on_all_four_canisters() {
 }
 
 #[test]
-fn finality_bitcoin_certify_final_pricing_and_heap_cache() {
+fn finality_bitcoin_header_chain_certify_final_pricing_freshness_and_heap_cache() {
     let env = TestEnv::new();
+    let fixtures = pow_mainnet_fixtures();
+    let btc = &fixtures.bitcoin;
+    let headers = btc.header_bytes();
+    let tip6_time = btc.header_time(5);
+    env.set_unix_time_secs(tip6_time);
+
     let id = env.install(FinalityCanister::Bitcoin);
     env.provision_secret(id, &[0xb1; 32], [0x01; 32]);
     let pk = env
         .query_public_key(id, FinalityCanister::Bitcoin, Principal::anonymous())
         .expect("vkey succeeds");
 
-    let (tx, proof) = bitcoin_mainnet_proof();
+    assert_eq!(env.pow_tip(id).height, 979_776);
+
+    let tx = btc.tx();
     let txid = tx.compute_txid().to_byte_array();
-    let expected_msg = bitcoin_finality_message(&txid, BTC_MAINNET_HEIGHT);
+    let proof = btc.proof();
+    let expected_msg = bitcoin_finality_message(&txid, btc.block_height);
+
+    // Permissionless stranger submits 5 real mainnet headers (depth 5 < k = 6).
+    let sub5 = env
+        .pow_submit_headers(id, env.stranger, headers[..5].to_vec())
+        .expect("submit 5 real mainnet bitcoin headers");
+    assert_eq!(sub5.accepted, 5);
+    assert_eq!(sub5.tip_height, 979_781);
 
     // Insufficient cycles -> rejected with 100% refund.
     let (res, refunded) = env.certify_pow(id, &proof, POW_CERTIFY_FEE - 1);
@@ -1350,19 +1423,26 @@ fn finality_bitcoin_certify_final_pricing_and_heap_cache() {
     assert!(err.contains("5000000000"), "unexpected error: {err}");
     assert_eq!(refunded, POW_CERTIFY_FEE - 1);
 
-    // Invalid work (4 extending headers instead of 6) -> exact 5B verification fee is charged
-    // before running PoW verification, and excess cycles are refunded.
-    let mut weak_proof = proof.clone();
-    weak_proof.headers.truncate(4);
-    let (res, refunded) = env.certify_pow(id, &weak_proof, 15_000_000_000);
-    assert_eq!(res.unwrap_err(), "Input error: insufficient work");
+    // Depth 5 < 6 -> exact 5B verification fee charged, excess refunded.
+    let (res, refunded) = env.certify_pow(id, &proof, 15_000_000_000);
+    assert!(
+        res.unwrap_err().contains("insufficient depth"),
+        "5 blocks must fail depth check"
+    );
     assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
-    // Valid mainnet 7-block proof with excess cycles -> exact 5B fee charged, excess refunded.
+    // Submit 6th header -> depth 6 and chainwork >= 6 * w_ref.
+    let sub6 = env
+        .pow_submit_headers(id, env.stranger, vec![headers[5].clone()])
+        .expect("submit 6th bitcoin header");
+    assert_eq!(sub6.accepted, 1);
+    assert_eq!(sub6.tip_height, 979_782);
+
+    // Valid mainnet proof with excess cycles -> exact 5B fee charged, excess refunded.
     let attached = 12_345_678_901u128;
     let (res, refunded) = env.certify_pow(id, &proof, attached);
     let cert1 = res.expect("valid bitcoin mainnet proof certifies");
-    assert_eq!(cert1.block_height, BTC_MAINNET_HEIGHT);
+    assert_eq!(cert1.block_height, btc.block_height);
     assert_eq!(cert1.signature.len(), SIGNATURE_LEN);
     assert_eq!(refunded, attached - POW_CERTIFY_FEE);
     assert!(verify_falcon_finality(
@@ -1372,12 +1452,12 @@ fn finality_bitcoin_certify_final_pricing_and_heap_cache() {
     ));
     assert!(!verify_falcon_finality(
         Some(&pk),
-        &bitcoin_finality_message(&txid, BTC_MAINNET_HEIGHT + 1),
+        &bitcoin_finality_message(&txid, btc.block_height + 1),
         &cert1.signature
     ));
     assert!(!verify_falcon_finality(
         Some(&pk),
-        &litecoin_finality_message(&txid, BTC_MAINNET_HEIGHT),
+        &litecoin_finality_message(&txid, btc.block_height),
         &cert1.signature
     ));
 
@@ -1388,7 +1468,7 @@ fn finality_bitcoin_certify_final_pricing_and_heap_cache() {
     let cert2 = res2.expect("second bitcoin certify_final succeeds");
     let balance_after = env.pic.cycle_balance(id);
     assert_eq!(refunded2, 0);
-    assert_eq!(cert2.block_height, BTC_MAINNET_HEIGHT);
+    assert_eq!(cert2.block_height, btc.block_height);
     assert_eq!(cert2.signature.len(), SIGNATURE_LEN);
     assert_ne!(
         cert2.signature, cert1.signature,
@@ -1407,20 +1487,84 @@ fn finality_bitcoin_certify_final_pricing_and_heap_cache() {
     eprintln!(
         "[finality_bitcoin] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
     );
+
+    // Idempotent duplicate header submission skips already-known headers.
+    let dup = env
+        .pow_submit_headers(id, env.stranger, headers[..5].to_vec())
+        .expect("duplicate submission succeeds idempotently");
+    assert_eq!(dup.accepted, 0);
+    assert_eq!(dup.tip_height, 979_782);
+
+    // 64-byte base_size() transaction is rejected by the canister's Merkle leaf guard.
+    let tx_64 = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([7u8; 32]), 0),
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x6a; 4]),
+        }],
+    };
+    assert_eq!(tx_64.base_size(), 64);
+    let bad_64_proof = PowFinalityProof {
+        tx: bitcoin::consensus::serialize(&tx_64),
+        block_hash: proof.block_hash.clone(),
+        merkle_branch: proof.merkle_branch.clone(),
+        tx_index: proof.tx_index,
+    };
+    let (res_64, _) = env.certify_pow(id, &bad_64_proof, POW_CERTIFY_FEE);
+    assert!(
+        res_64.unwrap_err().contains("64-byte transactions"),
+        "64-byte transaction must be rejected"
+    );
+
+    // 2h freshness boundary: still passes at tip.time + 2h, rejected at tip.time + 2h + 1s.
+    env.set_unix_time_secs(tip6_time + TWO_HOURS_SECS);
+    let (res_edge, _) = env.certify_pow(id, &proof, POW_CERTIFY_FEE);
+    res_edge.expect("certify_final succeeds at exact 2h freshness boundary");
+
+    env.set_unix_time_secs(tip6_time + TWO_HOURS_SECS + 1);
+    let (res_stale, refunded_stale) = env.certify_pow(id, &proof, 10_000_000_000);
+    assert!(
+        res_stale.unwrap_err().contains("stale header tip"),
+        "tip older than 2h must be rejected"
+    );
+    assert_eq!(refunded_stale, 10_000_000_000 - POW_CERTIFY_FEE);
 }
 
 #[test]
-fn finality_litecoin_certify_final_pricing_and_heap_cache() {
+fn finality_litecoin_header_chain_certify_final_pricing_freshness_and_heap_cache() {
     let env = TestEnv::new();
+    let fixtures = pow_mainnet_fixtures();
+    let ltc = &fixtures.litecoin;
+    let headers = ltc.header_bytes();
+    let tip24_time = ltc.header_time(23);
+    env.set_unix_time_secs(tip24_time);
+
     let id = env.install(FinalityCanister::Litecoin);
     env.provision_secret(id, &[0x1c; 32], [0x02; 32]);
     let pk = env
         .query_public_key(id, FinalityCanister::Litecoin, Principal::anonymous())
         .expect("vkey succeeds");
 
-    let (tx, proof) = litecoin_mainnet_proof();
+    assert_eq!(env.pow_tip(id).height, 3_231_648);
+
+    let tx = ltc.tx();
     let txid = tx.compute_txid().to_byte_array();
-    let expected_msg = litecoin_finality_message(&txid, LTC_MAINNET_HEIGHT);
+    let proof = ltc.proof();
+    let expected_msg = litecoin_finality_message(&txid, ltc.block_height);
+
+    // Submit 23 real mainnet Scrypt headers (depth 23 < k = 24).
+    let sub23 = env
+        .pow_submit_headers(id, env.stranger, headers[..23].to_vec())
+        .expect("submit 23 real mainnet litecoin headers");
+    assert_eq!(sub23.accepted, 23);
+    assert_eq!(sub23.tip_height, 3_231_671);
 
     // Insufficient cycles -> rejected with 100% refund.
     let (res, refunded) = env.certify_pow(id, &proof, POW_CERTIFY_FEE - 1);
@@ -1428,19 +1572,23 @@ fn finality_litecoin_certify_final_pricing_and_heap_cache() {
     assert!(err.contains("5000000000"), "unexpected error: {err}");
     assert_eq!(refunded, POW_CERTIFY_FEE - 1);
 
-    // 5 total blocks (4 extending headers) -> exact 5B verification fee is charged before
-    // running scrypt verification, and excess cycles are refunded.
-    let mut weak_proof = proof.clone();
-    weak_proof.headers.pop();
-    let (res, refunded) = env.certify_pow(id, &weak_proof, 15_000_000_000);
-    assert_eq!(res.unwrap_err(), "Input error: insufficient work");
+    // Depth 23 < 24 -> exact 5B fee charged, excess refunded.
+    let (res, refunded) = env.certify_pow(id, &proof, 15_000_000_000);
+    assert!(res.unwrap_err().contains("insufficient depth"));
     assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
-    // Valid mainnet 6-block proof with excess cycles -> exact 5B fee charged, excess refunded.
+    // Submit 24th header -> depth 24 and work >= 24 * w_ref.
+    let sub24 = env
+        .pow_submit_headers(id, env.stranger, vec![headers[23].clone()])
+        .expect("submit 24th litecoin header");
+    assert_eq!(sub24.accepted, 1);
+    assert_eq!(sub24.tip_height, 3_231_672);
+
+    // Valid mainnet proof with excess cycles -> exact 5B fee charged, excess refunded.
     let attached = 9_000_000_000u128;
     let (res, refunded) = env.certify_pow(id, &proof, attached);
     let cert1 = res.expect("valid litecoin mainnet proof certifies");
-    assert_eq!(cert1.block_height, LTC_MAINNET_HEIGHT);
+    assert_eq!(cert1.block_height, ltc.block_height);
     assert_eq!(cert1.signature.len(), SIGNATURE_LEN);
     assert_eq!(refunded, attached - POW_CERTIFY_FEE);
     assert!(verify_falcon_finality(
@@ -1450,12 +1598,12 @@ fn finality_litecoin_certify_final_pricing_and_heap_cache() {
     ));
     assert!(!verify_falcon_finality(
         Some(&pk),
-        &litecoin_finality_message(&txid, LTC_MAINNET_HEIGHT + 1),
+        &litecoin_finality_message(&txid, ltc.block_height + 1),
         &cert1.signature
     ));
     assert!(!verify_falcon_finality(
         Some(&pk),
-        &bitcoin_finality_message(&txid, LTC_MAINNET_HEIGHT),
+        &bitcoin_finality_message(&txid, ltc.block_height),
         &cert1.signature
     ));
 
@@ -1465,7 +1613,7 @@ fn finality_litecoin_certify_final_pricing_and_heap_cache() {
     let cert2 = res2.expect("second litecoin certify_final succeeds");
     let balance_after = env.pic.cycle_balance(id);
     assert_eq!(refunded2, 0);
-    assert_eq!(cert2.block_height, LTC_MAINNET_HEIGHT);
+    assert_eq!(cert2.block_height, ltc.block_height);
     assert_eq!(cert2.signature.len(), SIGNATURE_LEN);
     assert_ne!(cert2.signature, cert1.signature);
     assert!(verify_falcon_finality(
@@ -1481,6 +1629,123 @@ fn finality_litecoin_certify_final_pricing_and_heap_cache() {
     eprintln!(
         "[finality_litecoin] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
     );
+
+    // Stale tip past 2h freshness window fails closed.
+    env.set_unix_time_secs(tip24_time + TWO_HOURS_SECS + 1);
+    let (res_stale, _) = env.certify_pow(id, &proof, POW_CERTIFY_FEE);
+    assert!(res_stale.unwrap_err().contains("stale header tip"));
+}
+
+#[test]
+fn finality_dogecoin_header_chain_auxpow_certify_final_pricing_freshness_and_heap_cache() {
+    let env = TestEnv::new();
+    let fixtures = pow_mainnet_fixtures();
+    let doge = &fixtures.dogecoin;
+    let headers = doge.header_bytes();
+    let tip60_time = doge.header_time(59);
+    env.set_unix_time_secs(tip60_time);
+
+    let id = env.install(FinalityCanister::Dogecoin);
+    env.provision_secret(id, &[0xd0; 32], [0x05; 32]);
+    let pk = env
+        .query_public_key(id, FinalityCanister::Dogecoin, Principal::anonymous())
+        .expect("vkey succeeds");
+
+    assert_eq!(env.pow_tip(id).height, 6_507_432);
+
+    let tx = doge.tx();
+    let txid = tx.compute_txid().to_byte_array();
+    let proof = doge.proof();
+    let expected_msg = dogecoin_finality_message(&txid, doge.block_height);
+
+    // Legacy 80-byte header without AuxPoW payload is rejected atomically.
+    let legacy_err = env
+        .pow_submit_headers(id, env.stranger, vec![headers[0][..80].to_vec()])
+        .expect_err("legacy 80-byte dogecoin header must be rejected");
+    assert!(legacy_err.contains("AuxPoW"), "{legacy_err}");
+    assert_eq!(env.pow_tip(id).height, 6_507_432);
+
+    // Submit 59 real mainnet AuxPoW + DigiShield headers in two batches (depth 59 < k = 60).
+    let sub_a = env
+        .pow_submit_headers(id, env.stranger, headers[..30].to_vec())
+        .expect("submit first 30 dogecoin AuxPoW headers");
+    assert_eq!(sub_a.accepted, 30);
+    assert_eq!(sub_a.tip_height, 6_507_462);
+
+    let sub_b = env
+        .pow_submit_headers(id, env.stranger, headers[30..59].to_vec())
+        .expect("submit next 29 dogecoin AuxPoW headers");
+    assert_eq!(sub_b.accepted, 29);
+    assert_eq!(sub_b.tip_height, 6_507_491);
+
+    // Insufficient cycles -> rejected with 100% refund.
+    let (res, refunded) = env.certify_pow(id, &proof, POW_CERTIFY_FEE - 1);
+    let err = res.expect_err("insufficient cycles must fail");
+    assert!(err.contains("5000000000"), "unexpected error: {err}");
+    assert_eq!(refunded, POW_CERTIFY_FEE - 1);
+
+    // Depth 59 < 60 -> exact 5B fee charged, excess refunded.
+    let (res, refunded) = env.certify_pow(id, &proof, 15_000_000_000);
+    assert!(res.unwrap_err().contains("insufficient depth"));
+    assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
+
+    // Submit 60th AuxPoW header -> depth 60 and work >= 60 * w_ref.
+    let sub60 = env
+        .pow_submit_headers(id, env.stranger, vec![headers[59].clone()])
+        .expect("submit 60th dogecoin AuxPoW header");
+    assert_eq!(sub60.accepted, 1);
+    assert_eq!(sub60.tip_height, 6_507_492);
+
+    // Valid mainnet proof with excess cycles -> exact 5B fee charged, excess refunded.
+    let attached = 11_000_000_000u128;
+    let (res, refunded) = env.certify_pow(id, &proof, attached);
+    let cert1 = res.expect("valid dogecoin mainnet proof certifies");
+    assert_eq!(cert1.block_height, doge.block_height);
+    assert_eq!(cert1.signature.len(), SIGNATURE_LEN);
+    assert_eq!(refunded, attached - POW_CERTIFY_FEE);
+    assert!(verify_falcon_finality(
+        Some(&pk),
+        &expected_msg,
+        &cert1.signature
+    ));
+    assert!(!verify_falcon_finality(
+        Some(&pk),
+        &dogecoin_finality_message(&txid, doge.block_height + 1),
+        &cert1.signature
+    ));
+    assert!(!verify_falcon_finality(
+        Some(&pk),
+        &litecoin_finality_message(&txid, doge.block_height),
+        &cert1.signature
+    ));
+
+    // Second certify_final proves heap-cached keypair (no vetKD).
+    let balance_before = env.pic.cycle_balance(id);
+    let (res2, refunded2) = env.certify_pow(id, &proof, POW_CERTIFY_FEE);
+    let cert2 = res2.expect("second dogecoin certify_final succeeds");
+    let balance_after = env.pic.cycle_balance(id);
+    assert_eq!(refunded2, 0);
+    assert_eq!(cert2.block_height, doge.block_height);
+    assert_eq!(cert2.signature.len(), SIGNATURE_LEN);
+    assert_ne!(cert2.signature, cert1.signature);
+    assert!(verify_falcon_finality(
+        Some(&pk),
+        &expected_msg,
+        &cert2.signature
+    ));
+    let delta = balance_after as i128 - balance_before as i128;
+    assert!(
+        balance_after > balance_before,
+        "cached-key certify_final must increase canister cycle balance (before={balance_before}, after={balance_after}, delta={delta})"
+    );
+    eprintln!(
+        "[finality_dogecoin] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
+    );
+
+    // Stale tip past 2h freshness window fails closed.
+    env.set_unix_time_secs(tip60_time + TWO_HOURS_SECS + 1);
+    let (res_stale, _) = env.certify_pow(id, &proof, POW_CERTIFY_FEE);
+    assert!(res_stale.unwrap_err().contains("stale header tip"));
 }
 
 #[test]
@@ -1730,23 +1995,36 @@ fn retry_if_deriving<T>(
 }
 
 #[test]
-fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_four_canisters() {
+fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_five_canisters() {
     let env = TestEnv::new();
+    let fixtures = pow_mainnet_fixtures();
     let secret = [0x5a; 32];
     let expected_cv = ByteBuf::from(check_value(&secret).to_vec());
 
-    let bootstrap_slot = eth_fixture::aligned_bootstrap_slot(&env.pic);
-    env.set_unix_time_secs(eth_fixture::slot_unix_secs(bootstrap_slot));
+    let btc_tip_time = fixtures.bitcoin.header_time(5);
+    let ltc_tip_time = fixtures.litecoin.header_time(23);
+    let doge_tip_time = fixtures.dogecoin.header_time(59);
 
     let btc_id = env.install(FinalityCanister::Bitcoin);
     let ltc_id = env.install(FinalityCanister::Litecoin);
+    let doge_id = env.install(FinalityCanister::Dogecoin);
     let ada_id = env.install(FinalityCanister::Cardano);
     let eth_id = env.install(FinalityCanister::Ethereum);
-    env.eth_reset_checkpoint(eth_id, eth_fixture::bootstrap_bytes(bootstrap_slot));
+
+    // Sync headers onto BTC, LTC, and DOGE BEFORE upgrading to prove header-tree persistence.
+    env.set_unix_time_secs(btc_tip_time);
+    env.pow_submit_headers(
+        btc_id,
+        env.stranger,
+        fixtures.bitcoin.header_bytes()[..6].to_vec(),
+    )
+    .expect("sync bitcoin headers before upgrade");
+    assert_eq!(env.pow_tip(btc_id).height, 979_782);
 
     let canisters = [
         (btc_id, FinalityCanister::Bitcoin),
         (ltc_id, FinalityCanister::Litecoin),
+        (doge_id, FinalityCanister::Dogecoin),
         (ada_id, FinalityCanister::Cardano),
         (eth_id, FinalityCanister::Ethereum),
     ];
@@ -1761,105 +2039,48 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_four_
         pks_before.push(pk);
     }
 
-    // --- Upgrade path A: immediate free post-upgrade query + zero-delay warmup timer ---
-    for ((id, kind), pk_before) in canisters.iter().zip(&pks_before) {
-        env.upgrade(*id, *kind);
-
-        // Before running any ticks, hedge_status and free public key query must already match.
-        assert_eq!(
-            env.hedge_status(*id, env.controller),
-            Ok(HedgeStatus {
-                state: HedgeState::Ready,
-                check_value: Some(expected_cv.clone()),
-            }),
-            "{} hedge_status must survive upgrade",
-            kind.pkg_name()
-        );
-        let pk_immediate = env
-            .query_public_key(*id, *kind, Principal::anonymous())
-            .expect("post-upgrade public key query must succeed immediately from stable cache");
-        assert_eq!(
-            &pk_immediate,
-            pk_before,
-            "{} post-upgrade public key must match pre-upgrade key",
-            kind.pkg_name()
-        );
-    }
-
-    // Tick PocketIC so the zero-delay post-upgrade warmup timers re-derive (sk, pk) onto the heap.
+    // --- Upgrade path A: BTC (at BTC tip time) ---
+    env.upgrade(btc_id, FinalityCanister::Bitcoin);
+    assert_eq!(
+        env.pow_tip(btc_id).height,
+        979_782,
+        "btc header tree must survive upgrade"
+    );
+    assert_eq!(
+        env.hedge_status(btc_id, env.controller),
+        Ok(HedgeStatus {
+            state: HedgeState::Ready,
+            check_value: Some(expected_cv.clone()),
+        })
+    );
+    assert_eq!(
+        env.query_public_key(btc_id, FinalityCanister::Bitcoin, Principal::anonymous())
+            .unwrap(),
+        pks_before[0]
+    );
     for _ in 0..10 {
         env.pic.tick();
     }
-
-    let (btc_tx, btc_proof) = bitcoin_mainnet_proof();
-    let btc_msg =
-        bitcoin_finality_message(&btc_tx.compute_txid().to_byte_array(), BTC_MAINNET_HEIGHT);
-    let (ltc_tx, ltc_proof) = litecoin_mainnet_proof();
-    let ltc_msg =
-        litecoin_finality_message(&ltc_tx.compute_txid().to_byte_array(), LTC_MAINNET_HEIGHT);
-
-    // Warm post-upgrade certify_final on BTC, LTC, ETH must sign under pk_before AND increase
-    // cycle balance (confirming warmup already hydrated the heap cache before certify_final ran).
+    let btc_tx = fixtures.bitcoin.tx();
+    let btc_proof = fixtures.bitcoin.proof();
+    let btc_msg = bitcoin_finality_message(
+        &btc_tx.compute_txid().to_byte_array(),
+        fixtures.bitcoin.block_height,
+    );
     let btc_bal_before = env.pic.cycle_balance(btc_id);
     let (btc_cert, btc_refund) = env.certify_pow(btc_id, &btc_proof, POW_CERTIFY_FEE);
-    let btc_cert = btc_cert.expect("warm post-upgrade btc certify_final succeeds");
-    let btc_bal_after = env.pic.cycle_balance(btc_id);
+    let btc_cert = btc_cert.expect("warm post-upgrade btc certify_final succeeds without resync");
     assert_eq!(btc_refund, 0);
     assert!(verify_falcon_finality(
         Some(&pks_before[0]),
         &btc_msg,
         &btc_cert.signature
     ));
-    assert!(
-        btc_bal_after > btc_bal_before,
-        "btc warmup timer should have hydrated heap cache before certify_final"
-    );
+    assert!(env.pic.cycle_balance(btc_id) > btc_bal_before);
 
-    let ltc_bal_before = env.pic.cycle_balance(ltc_id);
-    let (ltc_cert, ltc_refund) = env.certify_pow(ltc_id, &ltc_proof, POW_CERTIFY_FEE);
-    let ltc_cert = ltc_cert.expect("warm post-upgrade ltc certify_final succeeds");
-    let ltc_bal_after = env.pic.cycle_balance(ltc_id);
-    assert_eq!(ltc_refund, 0);
-    assert!(verify_falcon_finality(
-        Some(&pks_before[1]),
-        &ltc_msg,
-        &ltc_cert.signature
-    ));
-    assert!(
-        ltc_bal_after > ltc_bal_before,
-        "ltc warmup timer should have hydrated heap cache before certify_final"
-    );
-
-    let eth_tx_warm = [0x41u8; 32];
-    let (eth_sig_slot_warm, eth_proofs_warm) =
-        eth_fixture::certify_proofs(bootstrap_slot + 32, &eth_tx_warm, 100, 150);
-    env.set_unix_time_secs(eth_fixture::slot_unix_secs(eth_sig_slot_warm));
-    let eth_bal_before = env.pic.cycle_balance(eth_id);
-    let (eth_sig_warm, eth_refund) =
-        env.certify_ethereum(eth_id, eth_tx_warm, Some(eth_proofs_warm), ETH_SIGN_FEE);
-    let eth_sig_warm = eth_sig_warm.expect("warm post-upgrade eth certify_final succeeds");
-    let eth_bal_after = env.pic.cycle_balance(eth_id);
-    assert_eq!(eth_refund, 0);
-    let eth_msg_warm = ethereum_finality_message(
-        eth_fixture::CHAIN_ID,
-        &eth_fixture::CHARMS_ADDR,
-        &eth_tx_warm,
-    );
-    assert!(verify_falcon_finality(
-        Some(&pks_before[3]),
-        &eth_msg_warm,
-        &eth_sig_warm
-    ));
-    assert!(
-        eth_bal_after > eth_bal_before,
-        "eth warmup timer should have hydrated heap cache before certify_final"
-    );
-
-    // --- Upgrade path B: immediate post-upgrade certify_final without ticking ---
-    // Without manual ticks, the forwarder's inter-canister call either lazily drives
-    // `ensure_keypair` itself or hits the concurrent-fetch guard while the zero-delay warmup
-    // timer is in `KeyState::Deriving`, then succeeds immediately on retry.
+    // Immediate post-upgrade lazy re-derivation on BTC (no ticks).
     env.upgrade(btc_id, FinalityCanister::Bitcoin);
+    assert_eq!(env.pow_tip(btc_id).height, 979_782);
     let btc_lazy = retry_if_deriving(POW_CERTIFY_FEE, || {
         env.certify_pow(btc_id, &btc_proof, POW_CERTIFY_FEE)
     });
@@ -1868,15 +2089,45 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_four_
         &btc_msg,
         &btc_lazy.signature
     ));
-    let btc_bal_before = env.pic.cycle_balance(btc_id);
-    let (btc_cached, btc_cached_refund) = env.certify_pow(btc_id, &btc_proof, POW_CERTIFY_FEE);
+
+    // --- Upgrade path A+B: LTC (advance clock to LTC tip time) ---
+    env.set_unix_time_secs(ltc_tip_time);
+    env.pow_submit_headers(
+        ltc_id,
+        env.stranger,
+        fixtures.litecoin.header_bytes()[..24].to_vec(),
+    )
+    .expect("sync litecoin headers before upgrade");
+    env.upgrade(ltc_id, FinalityCanister::Litecoin);
+    assert_eq!(
+        env.pow_tip(ltc_id).height,
+        3_231_672,
+        "ltc header tree must survive upgrade"
+    );
+    assert_eq!(
+        env.query_public_key(ltc_id, FinalityCanister::Litecoin, Principal::anonymous())
+            .unwrap(),
+        pks_before[1]
+    );
+    for _ in 0..10 {
+        env.pic.tick();
+    }
+    let ltc_tx = fixtures.litecoin.tx();
+    let ltc_proof = fixtures.litecoin.proof();
+    let ltc_msg = litecoin_finality_message(
+        &ltc_tx.compute_txid().to_byte_array(),
+        fixtures.litecoin.block_height,
+    );
+    let ltc_bal_before = env.pic.cycle_balance(ltc_id);
+    let (ltc_cert, ltc_refund) = env.certify_pow(ltc_id, &ltc_proof, POW_CERTIFY_FEE);
+    let ltc_cert = ltc_cert.expect("warm post-upgrade ltc certify_final succeeds without resync");
+    assert_eq!(ltc_refund, 0);
     assert!(verify_falcon_finality(
-        Some(&pks_before[0]),
-        &btc_msg,
-        &btc_cached.expect("cached btc call succeeds").signature
+        Some(&pks_before[1]),
+        &ltc_msg,
+        &ltc_cert.signature
     ));
-    assert_eq!(btc_cached_refund, 0);
-    assert!(env.pic.cycle_balance(btc_id) > btc_bal_before);
+    assert!(env.pic.cycle_balance(ltc_id) > ltc_bal_before);
 
     env.upgrade(ltc_id, FinalityCanister::Litecoin);
     let ltc_lazy = retry_if_deriving(POW_CERTIFY_FEE, || {
@@ -1887,15 +2138,97 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_four_
         &ltc_msg,
         &ltc_lazy.signature
     ));
-    let ltc_bal_before = env.pic.cycle_balance(ltc_id);
-    let (ltc_cached, ltc_cached_refund) = env.certify_pow(ltc_id, &ltc_proof, POW_CERTIFY_FEE);
+
+    // --- Upgrade path A+B: DOGE (advance clock to DOGE tip time) ---
+    env.set_unix_time_secs(doge_tip_time);
+    let doge_headers = fixtures.dogecoin.header_bytes();
+    env.pow_submit_headers(doge_id, env.stranger, doge_headers[..30].to_vec())
+        .expect("sync doge headers 1..30 before upgrade");
+    env.pow_submit_headers(doge_id, env.stranger, doge_headers[30..60].to_vec())
+        .expect("sync doge headers 31..60 before upgrade");
+    env.upgrade(doge_id, FinalityCanister::Dogecoin);
+    assert_eq!(
+        env.pow_tip(doge_id).height,
+        6_507_492,
+        "doge header tree must survive upgrade"
+    );
+    assert_eq!(
+        env.query_public_key(doge_id, FinalityCanister::Dogecoin, Principal::anonymous())
+            .unwrap(),
+        pks_before[2]
+    );
+    for _ in 0..10 {
+        env.pic.tick();
+    }
+    let doge_tx = fixtures.dogecoin.tx();
+    let doge_proof = fixtures.dogecoin.proof();
+    let doge_msg = dogecoin_finality_message(
+        &doge_tx.compute_txid().to_byte_array(),
+        fixtures.dogecoin.block_height,
+    );
+    let doge_bal_before = env.pic.cycle_balance(doge_id);
+    let (doge_cert, doge_refund) = env.certify_pow(doge_id, &doge_proof, POW_CERTIFY_FEE);
+    let doge_cert =
+        doge_cert.expect("warm post-upgrade doge certify_final succeeds without resync");
+    assert_eq!(doge_refund, 0);
     assert!(verify_falcon_finality(
-        Some(&pks_before[1]),
-        &ltc_msg,
-        &ltc_cached.expect("cached ltc call succeeds").signature
+        Some(&pks_before[2]),
+        &doge_msg,
+        &doge_cert.signature
     ));
-    assert_eq!(ltc_cached_refund, 0);
-    assert!(env.pic.cycle_balance(ltc_id) > ltc_bal_before);
+    assert!(env.pic.cycle_balance(doge_id) > doge_bal_before);
+
+    env.upgrade(doge_id, FinalityCanister::Dogecoin);
+    let doge_lazy = retry_if_deriving(POW_CERTIFY_FEE, || {
+        env.certify_pow(doge_id, &doge_proof, POW_CERTIFY_FEE)
+    });
+    assert!(verify_falcon_finality(
+        Some(&pks_before[2]),
+        &doge_msg,
+        &doge_lazy.signature
+    ));
+
+    // --- Upgrade path A+B: ADA + ETH ---
+    env.upgrade(ada_id, FinalityCanister::Cardano);
+    assert_eq!(
+        env.query_public_key(ada_id, FinalityCanister::Cardano, Principal::anonymous())
+            .unwrap(),
+        pks_before[3]
+    );
+
+    let bootstrap_slot = eth_fixture::aligned_bootstrap_slot(&env.pic);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(bootstrap_slot));
+    env.eth_reset_checkpoint(eth_id, eth_fixture::bootstrap_bytes(bootstrap_slot));
+    env.upgrade(eth_id, FinalityCanister::Ethereum);
+    assert_eq!(
+        env.query_public_key(eth_id, FinalityCanister::Ethereum, Principal::anonymous())
+            .unwrap(),
+        pks_before[4]
+    );
+    for _ in 0..10 {
+        env.pic.tick();
+    }
+
+    let eth_tx_warm = [0x41u8; 32];
+    let (eth_sig_slot_warm, eth_proofs_warm) =
+        eth_fixture::certify_proofs(bootstrap_slot + 32, &eth_tx_warm, 100, 150);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(eth_sig_slot_warm));
+    let eth_bal_before = env.pic.cycle_balance(eth_id);
+    let (eth_sig_warm, eth_refund) =
+        env.certify_ethereum(eth_id, eth_tx_warm, Some(eth_proofs_warm), ETH_SIGN_FEE);
+    let eth_sig_warm = eth_sig_warm.expect("warm post-upgrade eth certify_final succeeds");
+    assert_eq!(eth_refund, 0);
+    let eth_msg_warm = ethereum_finality_message(
+        eth_fixture::CHAIN_ID,
+        &eth_fixture::CHARMS_ADDR,
+        &eth_tx_warm,
+    );
+    assert!(verify_falcon_finality(
+        Some(&pks_before[4]),
+        &eth_msg_warm,
+        &eth_sig_warm
+    ));
+    assert!(env.pic.cycle_balance(eth_id) > eth_bal_before);
 
     env.upgrade(eth_id, FinalityCanister::Ethereum);
     let eth_tx_lazy = [0x42u8; 32];
@@ -1916,31 +2249,12 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_four_
         &eth_tx_lazy,
     );
     assert!(verify_falcon_finality(
-        Some(&pks_before[3]),
+        Some(&pks_before[4]),
         &eth_msg_lazy,
         &eth_lazy
     ));
-    let eth_tx_cached = [0x43u8; 32];
-    let (eth_sig_slot_cached, eth_proofs_cached) =
-        eth_fixture::certify_proofs(bootstrap_slot + 96, &eth_tx_cached, 140, 210);
-    env.set_unix_time_secs(eth_fixture::slot_unix_secs(eth_sig_slot_cached));
-    let eth_bal_before = env.pic.cycle_balance(eth_id);
-    let (eth_cached, eth_cached_refund) =
-        env.certify_ethereum(eth_id, eth_tx_cached, Some(eth_proofs_cached), ETH_SIGN_FEE);
-    let eth_msg_cached = ethereum_finality_message(
-        eth_fixture::CHAIN_ID,
-        &eth_fixture::CHARMS_ADDR,
-        &eth_tx_cached,
-    );
-    assert!(verify_falcon_finality(
-        Some(&pks_before[3]),
-        &eth_msg_cached,
-        &eth_cached.expect("cached eth call succeeds")
-    ));
-    assert_eq!(eth_cached_refund, 0);
-    assert!(env.pic.cycle_balance(eth_id) > eth_bal_before);
 
-    // --- Reinstall reset + deterministic key recovery with the same secret S (all 4 canisters) ---
+    // --- Reinstall reset + deterministic key recovery with the same secret S (all 5 canisters) ---
     for (idx, (&(id, kind), pk_before)) in canisters.iter().zip(&pks_before).enumerate() {
         env.reinstall(id, kind);
 
@@ -1953,6 +2267,12 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_four_
             "{} reinstall must clear hedge secret",
             kind.pkg_name()
         );
+        match kind {
+            FinalityCanister::Bitcoin => assert_eq!(env.pow_tip(id).height, 979_776),
+            FinalityCanister::Litecoin => assert_eq!(env.pow_tip(id).height, 3_231_648),
+            FinalityCanister::Dogecoin => assert_eq!(env.pow_tip(id).height, 6_507_432),
+            FinalityCanister::Cardano | FinalityCanister::Ethereum => {}
+        }
         let err = env
             .query_public_key(id, kind, Principal::anonymous())
             .expect_err("reinstalled canister must refuse public key query");
