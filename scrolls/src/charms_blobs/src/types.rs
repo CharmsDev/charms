@@ -3,8 +3,14 @@ use ic_stable_structures::{Storable, storable::Bound};
 use serde::Serialize;
 use std::borrow::Cow;
 
-/// Default maximum accepted blob size in bytes.
+/// Default maximum accepted blob size in bytes (2 MiB).
 pub const DEFAULT_MAX_BLOB_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Upper bound for `Config::max_blob_bytes` (3 MiB minus 1 KiB for Candid framing).
+///
+/// ICP query replies are capped at 3 MiB (3,145,728 bytes); keeping blobs at or below this limit
+/// guarantees every stored blob fits in a Candid `get(hash)` reply.
+pub const MAX_BLOB_BYTES_LIMIT: u32 = 3 * 1024 * 1024 - 1024;
 
 /// Default flat cycles fee charged per `put` call, including duplicate puts.
 ///
@@ -14,9 +20,9 @@ pub const DEFAULT_BASE_FEE_CYCLES: u128 = 50_000_000;
 
 /// Default cycles charged per stored byte for newly added blobs.
 ///
-/// On a 13-node ICP application subnet, stable memory costs 127,000 cycles/GiB/s
-/// (~3,733 cycles/byte/year), so 50,000 cycles/byte prepays roughly 13 years of raw storage
-/// (~10 years including B-tree and stable-memory page overhead).
+/// ICP bills canister storage per decimal GB (10^9 bytes) at 127,000 cycles/GB/s on a 13-node
+/// application subnet (~4,005 cycles/byte/year), so 50,000 cycles/byte prepays ~12.5 years of
+/// raw storage (~4.8 years on a 34-node fiduciary subnet) before B-tree and page overhead.
 pub const DEFAULT_CYCLES_PER_BYTE: u128 = 50_000;
 
 const STORED_META_VERSION: u8 = 1;
@@ -91,7 +97,7 @@ pub enum PutError {
 pub enum ConfigError {
     /// Caller is not a controller of this canister.
     Unauthorized,
-    /// `max_blob_bytes` cannot be zero.
+    /// `max_blob_bytes` must be in `1..=MAX_BLOB_BYTES_LIMIT`.
     InvalidMaxBlobBytes,
 }
 
@@ -195,5 +201,21 @@ mod tests {
     #[should_panic(expected = "StoredMeta must be 53 bytes")]
     fn stored_meta_rejects_wrong_length() {
         let _ = StoredMeta::from_bytes(Cow::Owned(vec![1u8; 52]));
+    }
+
+    #[test]
+    fn max_blob_bytes_limit_fits_in_candid_query_reply_limit() {
+        const ICP_MAX_QUERY_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
+        let encoded = candid::encode_one(Some(serde_bytes::ByteBuf::from(vec![
+            0u8;
+            MAX_BLOB_BYTES_LIMIT
+                as usize
+        ])))
+        .expect("encode max-size get reply");
+        assert!(
+            encoded.len() <= ICP_MAX_QUERY_RESPONSE_BYTES,
+            "Candid get reply {} bytes exceeds 3 MiB limit",
+            encoded.len()
+        );
     }
 }

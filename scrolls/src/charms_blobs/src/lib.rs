@@ -16,7 +16,7 @@ pub use http::{
 };
 pub use types::{
     Config, ConfigError, ConfigUpdate, DEFAULT_BASE_FEE_CYCLES, DEFAULT_CYCLES_PER_BYTE,
-    DEFAULT_MAX_BLOB_BYTES, PutError, Stats,
+    DEFAULT_MAX_BLOB_BYTES, MAX_BLOB_BYTES_LIMIT, PutError, Stats,
 };
 
 use ic_http_certification::{

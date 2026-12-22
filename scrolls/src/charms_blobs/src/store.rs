@@ -1,4 +1,6 @@
-use crate::types::{Config, ConfigError, ConfigUpdate, PutError, Stats, StoredMeta};
+use crate::types::{
+    Config, ConfigError, ConfigUpdate, MAX_BLOB_BYTES_LIMIT, PutError, Stats, StoredMeta,
+};
 use ic_stable_structures::{Memory, StableBTreeMap, StableCell, memory_manager::MemoryId};
 
 pub const META_MEMORY_ID: MemoryId = MemoryId::new(0);
@@ -31,7 +33,7 @@ impl<M: Memory> BlobStore<M> {
                 .cycles_per_byte
                 .unwrap_or(current.config.cycles_per_byte),
         };
-        if next.max_blob_bytes == 0 {
+        if next.max_blob_bytes == 0 || next.max_blob_bytes > MAX_BLOB_BYTES_LIMIT {
             return Err(ConfigError::InvalidMaxBlobBytes);
         }
         self.meta.set(StoredMeta {
@@ -470,6 +472,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, ConfigError::InvalidMaxBlobBytes);
         assert_eq!(store.config(), updated_all);
+        assert_eq!(store.stats(), expected_stats);
+
+        let err_too_high = store
+            .apply_config_update(ConfigUpdate {
+                max_blob_bytes: Some(MAX_BLOB_BYTES_LIMIT + 1),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err_too_high, ConfigError::InvalidMaxBlobBytes);
+        assert_eq!(store.config(), updated_all);
+        assert_eq!(store.stats(), expected_stats);
+
+        let at_cap = store
+            .apply_config_update(ConfigUpdate {
+                max_blob_bytes: Some(MAX_BLOB_BYTES_LIMIT),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(at_cap.max_blob_bytes, MAX_BLOB_BYTES_LIMIT);
         assert_eq!(store.stats(), expected_stats);
     }
 

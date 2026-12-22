@@ -6,6 +6,8 @@ const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
 const CONTENT_TYPE_RAW: &str = "application/octet-stream";
 const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const CACHE_NO_STORE: &str = "no-store";
+const X_CONTENT_TYPE_OPTIONS_NOSNIFF: &str = "nosniff";
+const CSP_SANDBOX: &str = "default-src 'none'; sandbox";
 
 /// Maximum raw blob bytes returned in one HTTP response or streaming callback chunk.
 pub const STREAM_CHUNK_RAW_BYTES: usize = 1024 * 1024;
@@ -103,6 +105,10 @@ where
                     ("Content-Type".into(), CONTENT_TYPE_TEXT.into()),
                     ("Access-Control-Allow-Origin".into(), "*".into()),
                     ("Cache-Control".into(), CACHE_NO_STORE.into()),
+                    (
+                        "X-Content-Type-Options".into(),
+                        X_CONTENT_TYPE_OPTIONS_NOSNIFF.into(),
+                    ),
                 ],
                 body: ByteBuf::from(b"Method Not Allowed".to_vec()),
                 upgrade: None,
@@ -164,16 +170,25 @@ where
         }
     };
 
+    let mut headers = vec![
+        ("Content-Type".into(), content_type.into()),
+        ("Content-Length".into(), content_length.to_string()),
+        ("Cache-Control".into(), CACHE_IMMUTABLE.into()),
+        ("Access-Control-Allow-Origin".into(), "*".into()),
+        ("Vary".into(), "Accept".into()),
+        ("ETag".into(), etag),
+        (
+            "X-Content-Type-Options".into(),
+            X_CONTENT_TYPE_OPTIONS_NOSNIFF.into(),
+        ),
+    ];
+    if matches!(format, ResponseFormat::Raw) {
+        headers.push(("Content-Security-Policy".into(), CSP_SANDBOX.into()));
+    }
+
     CanisterHttpResponse {
         status_code: StatusCode::OK.as_u16(),
-        headers: vec![
-            ("Content-Type".into(), content_type.into()),
-            ("Content-Length".into(), content_length.to_string()),
-            ("Cache-Control".into(), CACHE_IMMUTABLE.into()),
-            ("Access-Control-Allow-Origin".into(), "*".into()),
-            ("Vary".into(), "Accept".into()),
-            ("ETag".into(), etag),
-        ],
+        headers,
         body,
         upgrade: None,
         streaming_strategy,
@@ -230,6 +245,10 @@ fn error_response(status: StatusCode, message: &[u8], is_head: bool) -> Canister
             ("Content-Type".into(), CONTENT_TYPE_TEXT.into()),
             ("Access-Control-Allow-Origin".into(), "*".into()),
             ("Cache-Control".into(), CACHE_NO_STORE.into()),
+            (
+                "X-Content-Type-Options".into(),
+                X_CONTENT_TYPE_OPTIONS_NOSNIFF.into(),
+            ),
         ],
         body: if is_head {
             ByteBuf::new()
@@ -457,6 +476,11 @@ mod tests {
                 header(&res, "ETag"),
                 Some(format!("\"{hex_hash}\"").as_str())
             );
+            assert_eq!(
+                header(&res, "X-Content-Type-Options"),
+                Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+            );
+            assert_eq!(header(&res, "Content-Security-Policy"), Some(CSP_SANDBOX));
         }
     }
 
@@ -483,6 +507,14 @@ mod tests {
             header(&raw_res, "ETag"),
             Some(format!("\"{hex_hash}\"").as_str())
         );
+        assert_eq!(
+            header(&raw_res, "X-Content-Type-Options"),
+            Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+        );
+        assert_eq!(
+            header(&raw_res, "Content-Security-Policy"),
+            Some(CSP_SANDBOX)
+        );
 
         let hex_req = HttpRequest::builder()
             .with_method(Method::HEAD)
@@ -504,6 +536,11 @@ mod tests {
             header(&hex_res, "ETag"),
             Some(format!("\"{hex_hash}-hex\"").as_str())
         );
+        assert_eq!(
+            header(&hex_res, "X-Content-Type-Options"),
+            Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+        );
+        assert_eq!(header(&hex_res, "Content-Security-Policy"), None);
     }
 
     #[test]
@@ -554,6 +591,11 @@ mod tests {
                 (*h == hash).then(|| blob.clone())
             });
             assert_eq!(res.status_code, StatusCode::OK.as_u16(), "case: {label}");
+            assert_eq!(
+                header(&res, "X-Content-Type-Options"),
+                Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF),
+                "case: {label}"
+            );
             if expect_hex {
                 assert_eq!(
                     header(&res, "Content-Type"),
@@ -563,6 +605,11 @@ mod tests {
                 assert_eq!(
                     header(&res, "ETag"),
                     Some(format!("\"{hex_hash}-hex\"").as_str()),
+                    "case: {label}"
+                );
+                assert_eq!(
+                    header(&res, "Content-Security-Policy"),
+                    None,
                     "case: {label}"
                 );
                 assert_eq!(
@@ -579,6 +626,11 @@ mod tests {
                 assert_eq!(
                     header(&res, "ETag"),
                     Some(format!("\"{hex_hash}\"").as_str()),
+                    "case: {label}"
+                );
+                assert_eq!(
+                    header(&res, "Content-Security-Policy"),
+                    Some(CSP_SANDBOX),
                     "case: {label}"
                 );
                 assert_eq!(res.body.as_slice(), blob.as_slice(), "case: {label}");
@@ -757,6 +809,11 @@ mod tests {
         assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_TEXT));
         assert_eq!(header(&res, "Access-Control-Allow-Origin"), Some("*"));
         assert_eq!(header(&res, "Cache-Control"), Some(CACHE_NO_STORE));
+        assert_eq!(
+            header(&res, "X-Content-Type-Options"),
+            Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+        );
+        assert_eq!(header(&res, "Content-Security-Policy"), None);
         assert!(!res.body.is_empty());
 
         let head_404 = HttpRequest::builder()
@@ -765,6 +822,10 @@ mod tests {
             .build();
         let res = handle_http_request(&head_404, test_canister_id(), |_| None);
         assert_eq!(res.status_code, StatusCode::NOT_FOUND.as_u16());
+        assert_eq!(
+            header(&res, "X-Content-Type-Options"),
+            Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+        );
         assert!(res.body.is_empty());
 
         let invalid_urls = [
@@ -788,6 +849,11 @@ mod tests {
                 "url: {url}"
             );
             assert_eq!(header(&res, "Cache-Control"), Some(CACHE_NO_STORE));
+            assert_eq!(
+                header(&res, "X-Content-Type-Options"),
+                Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+            );
+            assert_eq!(header(&res, "Content-Security-Policy"), None);
         }
 
         for method in [Method::POST, Method::PUT, Method::DELETE] {
@@ -807,6 +873,11 @@ mod tests {
             assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_TEXT));
             assert_eq!(header(&res, "Access-Control-Allow-Origin"), Some("*"));
             assert_eq!(header(&res, "Cache-Control"), Some(CACHE_NO_STORE));
+            assert_eq!(
+                header(&res, "X-Content-Type-Options"),
+                Some(X_CONTENT_TYPE_OPTIONS_NOSNIFF)
+            );
+            assert_eq!(header(&res, "Content-Security-Policy"), None);
         }
     }
 }

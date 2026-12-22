@@ -20,8 +20,10 @@ use pocket_ic::{
 use serde_bytes::{ByteArray, ByteBuf};
 
 const DEFAULT_MAX_BLOB_BYTES: u32 = 2 * 1024 * 1024;
+const MAX_BLOB_BYTES_LIMIT: u32 = 3 * 1024 * 1024 - 1024;
 const DEFAULT_BASE_FEE_CYCLES: u128 = 50_000_000;
 const DEFAULT_CYCLES_PER_BYTE: u128 = 50_000;
+const CSP_SANDBOX: &str = "default-src 'none'; sandbox";
 
 const CYCLES_FORWARDER_WAT: &str = r#"
 (module
@@ -374,7 +376,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn assert_ic_certificate_headers(res: &CanisterHttpResponse) {
+fn assert_skip_certification_headers(res: &CanisterHttpResponse) {
     let cert = header(&res.headers, CERTIFICATE_HEADER_NAME)
         .expect("IC-Certificate header must be present");
     assert!(cert.contains("version=2"), "missing version=2 in {cert}");
@@ -608,7 +610,7 @@ fn put_rejects_empty_and_oversized_blobs_with_full_refund() {
 }
 
 #[test]
-fn init_args_override_defaults_and_invalid_upgrade_config_traps() {
+fn init_args_override_defaults_and_invalid_init_or_upgrade_config_traps() {
     let custom = Config {
         max_blob_bytes: 512,
         base_fee_cycles: 1_234,
@@ -621,25 +623,47 @@ fn init_args_override_defaults_and_invalid_upgrade_config_traps() {
     }));
     assert_eq!(env.get_config(), custom);
 
-    let err = env
-        .pic
-        .upgrade_canister(
-            env.blobs_id,
-            charms_blobs_wasm().to_vec(),
-            encode_one(Some(ConfigUpdate {
-                max_blob_bytes: Some(0),
-                ..Default::default()
-            }))
-            .expect("encode bad upgrade arg"),
-            Some(env.controller),
-        )
-        .unwrap_err();
-    assert!(
-        err.reject_message.contains("InvalidMaxBlobBytes"),
-        "expected InvalidMaxBlobBytes trap, got: {}",
-        err.reject_message
-    );
-    assert_eq!(env.get_config(), custom);
+    for bad_max in [0, MAX_BLOB_BYTES_LIMIT + 1] {
+        let upgrade_err = env
+            .pic
+            .upgrade_canister(
+                env.blobs_id,
+                charms_blobs_wasm().to_vec(),
+                encode_one(Some(ConfigUpdate {
+                    max_blob_bytes: Some(bad_max),
+                    ..Default::default()
+                }))
+                .expect("encode bad upgrade arg"),
+                Some(env.controller),
+            )
+            .unwrap_err();
+        assert!(
+            upgrade_err.reject_message.contains("InvalidMaxBlobBytes"),
+            "expected InvalidMaxBlobBytes upgrade trap for {bad_max}, got: {}",
+            upgrade_err.reject_message
+        );
+        assert_eq!(env.get_config(), custom);
+
+        let reinstall_err = env
+            .pic
+            .reinstall_canister(
+                env.blobs_id,
+                charms_blobs_wasm().to_vec(),
+                encode_one(Some(ConfigUpdate {
+                    max_blob_bytes: Some(bad_max),
+                    ..Default::default()
+                }))
+                .expect("encode bad init arg"),
+                Some(env.controller),
+            )
+            .unwrap_err();
+        assert!(
+            reinstall_err.reject_message.contains("InvalidMaxBlobBytes"),
+            "expected InvalidMaxBlobBytes init trap for {bad_max}, got: {}",
+            reinstall_err.reject_message
+        );
+        assert_eq!(env.get_config(), custom);
+    }
 }
 
 #[test]
@@ -658,17 +682,30 @@ fn config_access_control_and_query_methods() {
         .unwrap_err();
     assert_eq!(err_unauth, ConfigError::Unauthorized);
 
-    let err_zero = env
+    for bad_max in [0, MAX_BLOB_BYTES_LIMIT + 1] {
+        let err_bad = env
+            .set_config(
+                env.controller,
+                ConfigUpdate {
+                    max_blob_bytes: Some(bad_max),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_bad, ConfigError::InvalidMaxBlobBytes);
+        assert_eq!(env.get_config(), Config::default());
+    }
+
+    let at_cap = env
         .set_config(
             env.controller,
             ConfigUpdate {
-                max_blob_bytes: Some(0),
+                max_blob_bytes: Some(MAX_BLOB_BYTES_LIMIT),
                 ..Default::default()
             },
         )
-        .unwrap_err();
-    assert_eq!(err_zero, ConfigError::InvalidMaxBlobBytes);
-    assert_eq!(env.get_config(), Config::default());
+        .expect("controller sets max_blob_bytes to MAX_BLOB_BYTES_LIMIT");
+    assert_eq!(at_cap.max_blob_bytes, MAX_BLOB_BYTES_LIMIT);
 
     let expected_cfg = Config {
         max_blob_bytes: 4096,
@@ -717,7 +754,7 @@ fn config_access_control_and_query_methods() {
 }
 
 #[test]
-fn http_request_candid_negotiation_headers_errors_and_certificates() {
+fn http_request_candid_negotiation_headers_errors_and_skip_certification() {
     let env = Env::new(None);
     let blob = vec![0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0xFF];
     let fee = DEFAULT_BASE_FEE_CYCLES + (blob.len() as u128) * DEFAULT_CYCLES_PER_BYTE;
@@ -743,9 +780,17 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
         header(&browser_res.headers, "ETag"),
         Some(format!("\"{hash_hex}-hex\"").as_str())
     );
+    assert_eq!(
+        header(&browser_res.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header(&browser_res.headers, "Content-Security-Policy"),
+        None
+    );
     assert_eq!(browser_res.body.as_slice(), expected_hex_body.as_slice());
     assert_eq!(browser_res.streaming_strategy, None);
-    assert_ic_certificate_headers(&browser_res);
+    assert_skip_certification_headers(&browser_res);
 
     let curl_res = env.http_request(
         HttpRequest::get(format!("/{hash_hex}"))
@@ -761,8 +806,16 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
         header(&curl_res.headers, "ETag"),
         Some(format!("\"{hash_hex}\"").as_str())
     );
+    assert_eq!(
+        header(&curl_res.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header(&curl_res.headers, "Content-Security-Policy"),
+        Some(CSP_SANDBOX)
+    );
     assert_eq!(curl_res.body.as_slice(), blob.as_slice());
-    assert_ic_certificate_headers(&curl_res);
+    assert_skip_certification_headers(&curl_res);
 
     let default_res = env.http_request(HttpRequest::get(format!("/{hash_hex}")).build());
     assert_eq!(default_res.status_code, StatusCode::OK.as_u16());
@@ -770,8 +823,16 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
         header(&default_res.headers, "Content-Type"),
         Some("application/octet-stream")
     );
+    assert_eq!(
+        header(&default_res.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header(&default_res.headers, "Content-Security-Policy"),
+        Some(CSP_SANDBOX)
+    );
     assert_eq!(default_res.body.as_slice(), blob.as_slice());
-    assert_ic_certificate_headers(&default_res);
+    assert_skip_certification_headers(&default_res);
 
     let force_hex = env.http_request(
         HttpRequest::get(format!("/{hash_hex}?format=hex"))
@@ -804,6 +865,10 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             header(&force_raw.headers, "ETag"),
             Some(format!("\"{hash_hex}\"").as_str())
         );
+        assert_eq!(
+            header(&force_raw.headers, "Content-Security-Policy"),
+            Some(CSP_SANDBOX)
+        );
         assert_eq!(force_raw.body.as_slice(), blob.as_slice());
     }
 
@@ -823,7 +888,7 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
         Some("*")
     );
     assert_eq!(header(&upper_res.headers, "Vary"), Some("Accept"));
-    assert_ic_certificate_headers(&upper_res);
+    assert_skip_certification_headers(&upper_res);
 
     let head_raw = env.http_request(
         HttpRequest::builder()
@@ -842,7 +907,15 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
         header(&head_raw.headers, "ETag"),
         Some(format!("\"{hash_hex}\"").as_str())
     );
-    assert_ic_certificate_headers(&head_raw);
+    assert_eq!(
+        header(&head_raw.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header(&head_raw.headers, "Content-Security-Policy"),
+        Some(CSP_SANDBOX)
+    );
+    assert_skip_certification_headers(&head_raw);
 
     let head_hex = env.http_request(
         HttpRequest::builder()
@@ -862,7 +935,12 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
         header(&head_hex.headers, "ETag"),
         Some(format!("\"{hash_hex}-hex\"").as_str())
     );
-    assert_ic_certificate_headers(&head_hex);
+    assert_eq!(
+        header(&head_hex.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(header(&head_hex.headers, "Content-Security-Policy"), None);
+    assert_skip_certification_headers(&head_hex);
 
     for bad_url in ["/not-a-hash", "/", &format!("/{hash_hex}?format=invalid")] {
         let bad = env.http_request(HttpRequest::get(bad_url).build());
@@ -871,13 +949,23 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             StatusCode::BAD_REQUEST.as_u16(),
             "url: {bad_url}"
         );
-        assert_ic_certificate_headers(&bad);
+        assert_eq!(
+            header(&bad.headers, "X-Content-Type-Options"),
+            Some("nosniff")
+        );
+        assert_eq!(header(&bad.headers, "Content-Security-Policy"), None);
+        assert_skip_certification_headers(&bad);
     }
 
     let missing_hex = hex::encode([0x11u8; 32]);
     let not_found = env.http_request(HttpRequest::get(format!("/{missing_hex}")).build());
     assert_eq!(not_found.status_code, StatusCode::NOT_FOUND.as_u16());
-    assert_ic_certificate_headers(&not_found);
+    assert_eq!(
+        header(&not_found.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(header(&not_found.headers, "Content-Security-Policy"), None);
+    assert_skip_certification_headers(&not_found);
 
     let post = env.http_request(
         HttpRequest::builder()
@@ -887,7 +975,12 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
     );
     assert_eq!(post.status_code, StatusCode::METHOD_NOT_ALLOWED.as_u16());
     assert_eq!(header(&post.headers, "Allow"), Some("GET, HEAD"));
-    assert_ic_certificate_headers(&post);
+    assert_eq!(
+        header(&post.headers, "X-Content-Type-Options"),
+        Some("nosniff")
+    );
+    assert_eq!(header(&post.headers, "Content-Security-Policy"), None);
+    assert_skip_certification_headers(&post);
 }
 
 #[test]
@@ -947,7 +1040,7 @@ fn inspect_message_guards_ingress_put_and_zero_cycle_inter_canister_fails_pre_ha
 }
 
 #[test]
-fn live_http_gateway_verifies_ic_certificates() {
+fn live_http_gateway_accepts_skip_certification_headers() {
     let mut env = Env::new(None);
     let blob = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x23, 0x45, 0x67];
     let fee = DEFAULT_BASE_FEE_CYCLES + (blob.len() as u128) * DEFAULT_CYCLES_PER_BYTE;
@@ -976,6 +1069,11 @@ fn live_http_gateway_verifies_ic_certificates() {
         header(&browser.headers, "etag"),
         Some(format!("\"{hash_hex}-hex\"").as_str())
     );
+    assert_eq!(
+        header(&browser.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(header(&browser.headers, "content-security-policy"), None);
     assert_eq!(browser.body, expected_hex);
 
     let curl = send_http(
@@ -993,6 +1091,14 @@ fn live_http_gateway_verifies_ic_certificates() {
     assert_eq!(
         header(&curl.headers, "etag"),
         Some(format!("\"{hash_hex}\"").as_str())
+    );
+    assert_eq!(
+        header(&curl.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header(&curl.headers, "content-security-policy"),
+        Some(CSP_SANDBOX)
     );
     assert_eq!(curl.body, blob);
 
@@ -1012,6 +1118,11 @@ fn live_http_gateway_verifies_ic_certificates() {
         header(&force_hex.headers, "etag"),
         Some(format!("\"{hash_hex}-hex\"").as_str())
     );
+    assert_eq!(
+        header(&force_hex.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(header(&force_hex.headers, "content-security-policy"), None);
     assert_eq!(force_hex.body, expected_hex);
 
     let head = send_http(port, &host, "HEAD", &format!("/{hash_hex}"), &[]);
@@ -1025,16 +1136,36 @@ fn live_http_gateway_verifies_ic_certificates() {
         header(&head.headers, "etag"),
         Some(format!("\"{hash_hex}\"").as_str())
     );
+    assert_eq!(
+        header(&head.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header(&head.headers, "content-security-policy"),
+        Some(CSP_SANDBOX)
+    );
 
     let missing_hex = hex::encode([0x22u8; 32]);
     let not_found = send_http(port, &host, "GET", &format!("/{missing_hex}"), &[]);
     assert_eq!(not_found.status, 404);
+    assert_eq!(
+        header(&not_found.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
 
     let bad = send_http(port, &host, "GET", "/not-a-hash", &[]);
     assert_eq!(bad.status, 400);
+    assert_eq!(
+        header(&bad.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
 
     let post = send_http(port, &host, "POST", &format!("/{hash_hex}"), &[]);
     assert_eq!(post.status, 405);
+    assert_eq!(
+        header(&post.headers, "x-content-type-options"),
+        Some("nosniff")
+    );
 
     env.pic.stop_live();
 }
@@ -1156,7 +1287,7 @@ fn state_persists_across_canister_upgrades() {
     let http1 = env.http_request(HttpRequest::get(format!("/{}", hex::encode(hash1))).build());
     assert_eq!(http1.status_code, StatusCode::OK.as_u16());
     assert_eq!(http1.body.as_slice(), blob1.as_slice());
-    assert_ic_certificate_headers(&http1);
+    assert_skip_certification_headers(&http1);
 
     env.upgrade(Some(ConfigUpdate {
         base_fee_cycles: Some(99),
@@ -1188,5 +1319,5 @@ fn state_persists_across_canister_upgrades() {
     let http2 = env.http_request(HttpRequest::get(format!("/{}", hex::encode(hash2))).build());
     assert_eq!(http2.status_code, StatusCode::OK.as_u16());
     assert_eq!(http2.body.as_slice(), blob2.as_slice());
-    assert_ic_certificate_headers(&http2);
+    assert_skip_certification_headers(&http2);
 }

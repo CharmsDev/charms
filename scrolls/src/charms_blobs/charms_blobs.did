@@ -24,7 +24,7 @@ type Config = record {
 type ConfigError = variant {
   // Caller is not a controller of this canister.
   Unauthorized;
-  // `max_blob_bytes` cannot be zero.
+  // `max_blob_bytes` must be in `1..=MAX_BLOB_BYTES_LIMIT`.
   InvalidMaxBlobBytes;
 };
 // Partial configuration update applied on `init`, `post_upgrade`, or `set_config`.
