@@ -228,12 +228,33 @@ impl<C: UtxoChain> UtxoTx<C> {
 
     pub(crate) fn parse_spell_and_proof(&self) -> anyhow::Result<(NormalizedSpell, Proof)> {
         let offchain_spell = self.validate_spell_attachment()?;
-        self.parse_spell_and_proof_validated(offchain_spell)
+        self.parse_spell_and_proof_validated(offchain_spell, C::ALLOW_WITNESS_FALLBACK)
+    }
+
+    /// Decode `(NormalizedSpell, Proof)` strictly from the single spell `OP_RETURN` output
+    /// (inline payload or 32-byte BLAKE3 commitment verified against `Extended.spell`), without
+    /// falling back to Taproot witness parsing.
+    pub fn parse_spell_and_proof_op_return(&self) -> anyhow::Result<(NormalizedSpell, Proof)> {
+        let offchain_spell = self.validate_spell_attachment()?;
+        self.parse_spell_and_proof_validated(offchain_spell, false)
+    }
+
+    /// Extract and verify a spell carried strictly in an `OP_RETURN` output (inline or 32-byte
+    /// BLAKE3 commitment with matching `Extended.spell`), rejecting Taproot witness fallback.
+    pub fn extract_and_verify_op_return_spell_with_pins(
+        &self,
+        spell_vk: &[u8; 32],
+        pins: &VerificationPins,
+    ) -> anyhow::Result<NormalizedSpell> {
+        let tx = self.inner();
+        let (spell, proof) = self.parse_spell_and_proof_op_return()?;
+        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
     }
 
     fn parse_spell_and_proof_validated(
         &self,
         offchain_spell: Option<&[u8]>,
+        allow_witness_fallback: bool,
     ) -> anyhow::Result<(NormalizedSpell, Proof)> {
         if let Some(spell_bytes) = offchain_spell {
             return util::read(spell_bytes)
@@ -243,10 +264,7 @@ impl<C: UtxoChain> UtxoTx<C> {
         let op_returns: Vec<&TxOut> = tx.output.iter().filter(is_spell_op_return).collect();
         match op_returns.as_slice() {
             [] => {
-                ensure!(
-                    C::ALLOW_WITNESS_FALLBACK,
-                    "expected a spell OP_RETURN output"
-                );
+                ensure!(allow_witness_fallback, "expected a spell OP_RETURN output");
                 let spell_tx_in = tx
                     .input
                     .last()
@@ -287,7 +305,7 @@ impl<C: UtxoChain> EnchantedTx for UtxoTx<C> {
         let offchain_spell = self.validate_spell_attachment()?;
         let tx = self.inner();
         let verified = self
-            .parse_spell_and_proof_validated(offchain_spell)
+            .parse_spell_and_proof_validated(offchain_spell, C::ALLOW_WITNESS_FALLBACK)
             .and_then(|(spell, proof)| {
                 verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
             });

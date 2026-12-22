@@ -1,12 +1,19 @@
 use super::{test_support::*, *};
 use bitcoin::{
-    OutPoint, Txid,
+    OutPoint, Txid, Witness,
     consensus::serialize,
     hashes::Hash,
     key::{Keypair, Secp256k1},
+    opcodes::{
+        OP_FALSE,
+        all::{OP_ENDIF, OP_IF},
+    },
+    script::{PushBytes, PushBytesBuf},
     secp256k1::Message,
 };
-use charms_client::scrolls::scrolls_witness;
+use charms_client::{
+    bitcoin_tx::LEGACY_SPELL_MARKER, scrolls::scrolls_witness, tx::EnchantedTx,
+};
 
 const CHAINS: [ScrollsChain; 2] = [ScrollsChain::Bitcoin, ScrollsChain::Litecoin];
 
@@ -157,16 +164,7 @@ fn the_spending_tx_must_carry_one_v16_spell() {
     let mut no_spell = spend.spending_tx.clone();
     no_spell.output.pop();
     let no_spell = with_input(&spend, |input| input.spending_tx = serialize(&no_spell));
-    for (chain, expected) in [
-        (ScrollsChain::Bitcoin, "no control block"),
-        (ScrollsChain::Litecoin, "expected a spell OP_RETURN output"),
-    ] {
-        let err = run(&no_spell, chain).unwrap_err();
-        assert!(
-            format!("{err:#}").contains(expected),
-            "`{err:#}` should mention `{expected}`"
-        );
-    }
+    assert_rejected(&no_spell, "expected a spell OP_RETURN output");
 
     let mut two_spells = spend.spending_tx.clone();
     two_spells.output.push(two_spells.output[1].clone());
@@ -178,6 +176,44 @@ fn the_spending_tx_must_carry_one_v16_spell() {
     v15.version = 15;
     let v15 = spend_with(creating_tx(vec![spending(funding)]), &v15);
     assert_rejected(&v15, "must be v16, got v15");
+}
+
+#[test]
+fn witness_hosted_spell_without_op_return_is_rejected_on_bitcoin() {
+    let spend = spend_commitment();
+    let spell_cbor = spend.input.spell.clone().unwrap();
+
+    // Move the valid, Falcon-proven v16 spell CBOR out of OP_RETURN into the last input's
+    // Taproot script-path witness so BIP-341 TapSighashType::Default would not commit to it.
+    let mut witness_tx = spend.spending_tx.clone();
+    witness_tx.output.pop();
+    let mut script_builder = ScriptBuf::builder()
+        .push_opcode(OP_FALSE)
+        .push_opcode(OP_IF)
+        .push_slice(<&PushBytes>::try_from(LEGACY_SPELL_MARKER).unwrap());
+    for chunk in spell_cbor.chunks(520) {
+        script_builder = script_builder.push_slice(PushBytesBuf::try_from(chunk.to_vec()).unwrap());
+    }
+    let leaf_script = script_builder.push_opcode(OP_ENDIF).into_script();
+    let control_block = [0xc0u8; 33];
+    witness_tx.input.last_mut().unwrap().witness =
+        Witness::from_slice(&[leaf_script.as_bytes(), &control_block]);
+
+    // Sanity check: the witness-hosted spell is genuinely valid under BitcoinTx's fallback path.
+    let verification = VerificationPins {
+        v16_falcon_pubkey: spend.pins.v16_falcon_pubkey.clone(),
+        ..Default::default()
+    };
+    BitcoinTx::Simple(witness_tx.clone())
+        .extract_and_verify_spell_with_pins(&spend.pins.spell_vk, &verification)
+        .expect("witness-hosted v16 spell should parse and verify on BitcoinTx");
+
+    // Scrolls MUST reject it on both Bitcoin and Litecoin because it lacks a spell OP_RETURN.
+    let witness_spend = with_input(&spend, |input| {
+        input.spending_tx = serialize(&witness_tx);
+        input.spell = None;
+    });
+    assert_rejected(&witness_spend, "expected a spell OP_RETURN output");
 }
 
 #[test]

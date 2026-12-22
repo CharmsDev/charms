@@ -8,13 +8,13 @@ use anyhow::{Context, ensure};
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, XOnlyPublicKey, consensus::deserialize};
 use charms_client::{
     CURRENT_VERSION,
-    bitcoin_tx::{BitcoinTx, LitecoinTx},
+    bitcoin_tx::{BitcoinTx, LitecoinTx, UtxoChain, UtxoTx},
     pins::V16DeploymentPins,
     scrolls::{
         ScrollsSpendInput, extract_coinbase_height, scrolls_p2tr_script_pubkey,
         scrolls_tapscript_sighash,
     },
-    tx::{EnchantedTx, Tx, VerificationPins, extract_spell_for_display},
+    tx::VerificationPins,
 };
 use charms_data::util;
 
@@ -115,17 +115,41 @@ pub fn verify_and_sighash(
         "the Scrolls input does not pay the Taproot output of scrolls_pubkey"
     );
 
-    let tx = match (chain, input.spell) {
-        (ScrollsChain::Bitcoin, Some(spell)) => {
-            Tx::Bitcoin(BitcoinTx::extended(spending_tx.clone(), Some(spell), None))
-        }
-        (ScrollsChain::Bitcoin, None) => Tx::Bitcoin(BitcoinTx::Simple(spending_tx.clone())),
-        (ScrollsChain::Litecoin, Some(spell)) => {
-            Tx::Litecoin(LitecoinTx::extended(spending_tx.clone(), Some(spell), None))
-        }
-        (ScrollsChain::Litecoin, None) => Tx::Litecoin(LitecoinTx::Simple(spending_tx.clone())),
-    };
-    let spell = extract_spell_for_display(&tx)?;
+    match (chain, input.spell) {
+        (ScrollsChain::Bitcoin, Some(spell)) => verify_op_return_v16_spell(
+            &BitcoinTx::extended(spending_tx.clone(), Some(spell), None),
+            pins,
+            falcon_pubkey,
+        )?,
+        (ScrollsChain::Bitcoin, None) => verify_op_return_v16_spell(
+            &BitcoinTx::Simple(spending_tx.clone()),
+            pins,
+            falcon_pubkey,
+        )?,
+        (ScrollsChain::Litecoin, Some(spell)) => verify_op_return_v16_spell(
+            &LitecoinTx::extended(spending_tx.clone(), Some(spell), None),
+            pins,
+            falcon_pubkey,
+        )?,
+        (ScrollsChain::Litecoin, None) => verify_op_return_v16_spell(
+            &LitecoinTx::Simple(spending_tx.clone()),
+            pins,
+            falcon_pubkey,
+        )?,
+    }
+
+    scrolls_tapscript_sighash(&spending_tx, index, &prevouts, &pubkey)
+}
+
+/// BIP-341 `TapSighashType::Default` commits to outputs (`OP_RETURN`) but never to witness data,
+/// so Scrolls must reject witness-hosted spells and accept only `OP_RETURN` spells (inline or
+/// 32-byte BLAKE3 commitment matched against `Extended.spell`).
+fn verify_op_return_v16_spell<C: UtxoChain>(
+    tx: &UtxoTx<C>,
+    pins: &ScrollsPins,
+    falcon_pubkey: Vec<u8>,
+) -> anyhow::Result<()> {
+    let (spell, _) = tx.parse_spell_and_proof_op_return()?;
     ensure!(
         spell.version == CURRENT_VERSION,
         "the spending spell must be v{CURRENT_VERSION}, got v{}",
@@ -136,10 +160,9 @@ pub fn verify_and_sighash(
         v16_falcon_pubkey: Some(falcon_pubkey),
         ..Default::default()
     };
-    tx.extract_and_verify_spell_with_pins(&pins.spell_vk, &verification)
+    tx.extract_and_verify_op_return_spell_with_pins(&pins.spell_vk, &verification)
         .context("the spending spell does not verify")?;
-
-    scrolls_tapscript_sighash(&spending_tx, index, &prevouts, &pubkey)
+    Ok(())
 }
 
 #[cfg(test)]
