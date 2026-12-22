@@ -13,7 +13,7 @@ cargo test --locked --workspace
 # Run a single test
 cargo test <test_name>
 
-# Test charms-client. Default features verify pre-v16 Groth16 proofs and proof-of-work header chains.
+# Test charms-client. Default features verify pre-v16 Groth16 proofs.
 cargo test --locked -p charms-client
 
 # Build the charms-verifier component. jco transpile is in charms-verifier/README.md.
@@ -93,7 +93,7 @@ The `charms` crate builds for these targets:
 - **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments, and forwards `CHARMS_*` and `RUST_LOG`. `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `${XDG_DATA_HOME:-$HOME/.local/share}/charms` and links `~/.local/bin/charms` to the wrapper. `just stage-cli` writes the same files to `target/debug`.
 - **CLI component** (`charms-cli`, `wasm32-wasip3`, `--features component`). `wasi:cli/run` is the command. `spell prove` opens a `teevm-wasi-p3` session and calls the `charms` library. PEM parsing stays in `charms-cli`. teeVM sessions accept Ed25519 and secp256k1.
 - **`charms` component** (`wasm32-wasip3`, `--features component`). The WIT exports are `prove` and `extract-and-verify-spell`. `prove` takes JSON of a `ProveRequest` and an Ed25519 or secp256k1 identity, then returns JSON of the chain transactions. `extract-and-verify-spell` takes JSON of a `Tx` and returns CBOR of the verified spell. `Session::mainnet` is the production session. `Session::open` is only for PocketIC and local tests with `--features test-overrides`. jco 1.44 maps HTTP through `@bytecodealliance/preview3-shim`. Node 26 or a JSPI-enabled browser is required.
-- **`charms-verifier` component** (`wasm32-wasip3`) for browsers and Node. The WIT export is `extract-and-verify-spell`. It takes JSON of a `Tx` and returns CBOR of the verified spell. Default features verify released v0 to v15 Groth16 proofs and compile the Litecoin scrypt header-chain checker. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove. Use this component when you only need to read a spell. It is much smaller than the `charms` component.
+- **`charms-verifier` component** (`wasm32-wasip3`) for browsers and Node. The WIT export is `extract-and-verify-spell`. It takes JSON of a `Tx` and returns CBOR of the verified spell. Default features verify released v0 to v15 Groth16 proofs. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove. Use this component when you only need to read a spell. It is much smaller than the `charms` component.
 
 Every proving target calls teeVM directly (`public_keys`, `prepare`, `run`) as an authenticated ICP principal and refuses the anonymous principal. Apps and teeVM guests stay `wasm32-wasip1`.
 
@@ -106,8 +106,7 @@ The root Cargo workspace has these crates:
 - **charms-data**: Core data types: `UtxoId`, `Charms`, `Transaction`, `App`, `Data`, plus `VersionedApp` and `AppSignature` for versioned apps. Uses CBOR serialization via ciborium.
 - **charms-client**: Multi-chain transaction handling, deployment pins (`V16DeploymentPins`), and spell verification. Defines `NormalizedSpell` and `NormalizedTransaction`, the v16 Falcon-1024 check (via `teevm-core`), and the frozen verification keys for v0 through v15. Optional features:
   - `pre-v16-groth16` verifies released v0 to v15 SP1 Groth16 proofs with pure-Rust `ark-bn254`. `charms-client` and `charms-verifier` enable it by default. Pass `--no-default-features` to leave it out.
-  - `spv` adds proof-of-work header chain checks for the finality canisters and legacy metadata. `charms-client` and `charms-verifier` enable it by default. Pass `--no-default-features` to leave it out.
-- **charms-verifier**: Library (`cdylib` + `rlib`) and `wasm32-wasip3` component. The WIT export is `extract-and-verify-spell`. Default features verify released v0 to v15 Groth16 proofs and compile the Litecoin scrypt header-chain checker. `build.rs` compiles `SPELL_VK`, `V16_FALCON_PUBKEY`, and the deployment pins in. Scrolls canisters keep using the `rlib`.
+- **charms-verifier**: Library (`cdylib` + `rlib`) and `wasm32-wasip3` component. The WIT export is `extract-and-verify-spell`. Default features verify released v0 to v15 Groth16 proofs. `build.rs` compiles `SPELL_VK`, `V16_FALCON_PUBKEY`, and the deployment pins in. Scrolls canisters keep using the `rlib`.
 - **charms-sdk**: Minimal SDK for app developers. Provides the `main!` and `app_version!` macros and re-exports `charms_data` as `charms_sdk::data`.
 - **charms-app-runner**: WASM execution environment using wasmi. Runs apps compiled to `wasm32-wasip1` with a minimal WASI shim, meters cycles via fuel, and verifies versioned-app signatures.
 
@@ -170,7 +169,7 @@ Other directories:
 
 **Transaction protocol**:
 
-- **Bitcoin and Litecoin**: A single transaction. The CBOR `(NormalizedSpell, Proof)` pair sits in an `OP_RETURN "spell" <cbor>` output next to the coin outputs and change. A bad v16 signature makes the spell an empty virtual spell. See `src/tx/bitcoin_tx.rs` and `charms-client/src/litecoin_tx.rs`.
+- **Bitcoin and Litecoin**: A single transaction. A 39-byte `OP_RETURN` BLAKE3 commitment (`OP_RETURN PUSH4(0xf09f928e) PUSH32(blake3(cbor))`) commits to the off-chain CBOR `(NormalizedSpell, Proof)` pair next to the coin outputs and change; inline `OP_RETURN` payloads (including legacy `b"spell"` markers) remain accepted for compatibility. A bad v16 signature makes the spell an empty virtual spell. See `src/tx/bitcoin_tx.rs` and `charms-client/src/utxo_tx.rs`.
 - **Cardano**: Charms are plain Cardano native tokens (CNTs), so plain transfers run under ledger rules alone. A mint, burn, or Scrolls spend uses `V16_CARDANO_SCRIPT` applied to the app VK, carries a bytes datum `(spell, falcon_proof, input_permutation)` on one of the last two outputs, and lists `CARDANO_VKEY_HASH` in `required_signers`. `CARDANO_VK` checks the whole body and signs its hash with Ed25519. Pre-v16 tokens migrate by burning them or locking them at `PRE_V16_BURN_SCRIPT_HASH` in the transaction that mints the v16 tokens. The client verifies released v0 to v15 proofs. Pre-v16 Cardano signing stays in `scrolls_cardano`. Cardano NFT charms are rejected. See `src/tx/cardano_tx/` and `charms-client/src/cardano_tx.rs`.
 - **Ethereum**: `CharmsApply` takes the spell, its `spellVk`, and a 1280-byte Falcon proof plus a BIP-340 signature from `ETH_VERIFIER_VK`. `Charms.setMetadata` takes a BIP-340 signature from `METADATA_VK` with `version = (1 << 63) + proven_block_height`.
 
@@ -182,7 +181,7 @@ Other directories:
 
 `charms-spell-checker` checks each listed Scrolls output against a `public_keys` attestation. To spend, `charms` seals a `ScrollsSpendInput`, calls `run` on the Scrolls VK, attaches the witness `[sig, tapscript, control_block]`, and broadcasts. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently.
 
-**Beaming**: Cross-chain charm movement. The source spell marks an output in `beamed_outs` (hash of the destination UTXO id [+ nonce]). The destination spell claims it via `tx_ins_beamed_source_utxos` (`--beamed-from`). The source transaction must carry an Ed25519 finality certificate from its chain's finality canister, passed through `--prev-txs`. `charms-spell-checker` and `METADATA_VK` verify only that signature. They do not check Mithril chains, header chains, or Ethereum light-client proofs.
+**Beaming**: Cross-chain charm movement. The source spell marks an output in `beamed_outs` (hash of the destination UTXO id [+ nonce]). The destination spell claims it via `tx_ins_beamed_source_utxos` (`--beamed-from`). The source transaction must carry a Falcon-1024 finality certificate from its chain's finality canister, passed through `--prev-txs`. `charms-spell-checker` and `METADATA_VK` verify only that signature. They do not check Mithril chains, header chains, or Ethereum light-client proofs.
 
 ## CLI Structure
 

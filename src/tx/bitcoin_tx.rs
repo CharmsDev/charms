@@ -12,7 +12,10 @@ use bitcoin::{
 use charms_client::{
     NormalizedSpell, NormalizedTransaction,
     attestation::FALCON_1024_SIG_LEN,
-    bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER, checked_output_sum},
+    bitcoin_tx::{
+        BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER, checked_output_sum,
+        spell_commitment_op_return,
+    },
     scrolls::{SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell},
     tx::{Chain, Tx},
 };
@@ -24,6 +27,8 @@ pub(crate) const DOGECOIN_DUST_LIMIT: Amount = Amount::from_sat(1_000_000);
 
 /// Witness of a Taproot key-path spend by the user's wallet.
 pub const KEY_PATH_WITNESS_WEIGHT_UNITS: u64 = 65;
+/// Legacy P2PKH `script_sig` (~107 bytes) at 4 weight units per byte.
+pub const LEGACY_P2PKH_INPUT_WEIGHT_UNITS: u64 = 107 * 4;
 pub(crate) const CHANGE_OUTPUT_WEIGHT_UNITS: u64 = 172;
 
 const LTC_MAIN_PUBKEY_VERSION: u8 = 48;
@@ -348,7 +353,9 @@ pub fn spell_op_return(spell_data: &[u8]) -> anyhow::Result<ScriptBuf> {
         .into_script())
 }
 
-/// `OP_RETURN` payload of `spell` with a Falcon-1024-sized placeholder proof.
+/// Placeholder CBOR `(NormalizedSpell, Proof)` payload with a Falcon-1024-sized proof.
+/// [`make_transaction`] commits to `spell_data` with a fixed 39-byte BLAKE3 `OP_RETURN`, so fee
+/// sizing is independent of the payload length.
 pub fn estimated_spell_data(spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> {
     let proof = vec![0xff; FALCON_1024_SIG_LEN];
     Ok(util::write(&(
@@ -357,9 +364,12 @@ pub fn estimated_spell_data(spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> 
     ))?)
 }
 
-/// Appends the spell `OP_RETURN` and, when at least `change_dust`, the change output. The fee
-/// covers `scrolls_inputs` Scrolls witnesses (see [`compute_change_amount`]).
+/// Appends the 39-byte BLAKE3 spell commitment `OP_RETURN` and, when at least `change_dust`, the
+/// change output. The fee covers `scrolls_inputs` Scrolls witnesses on Bitcoin/Litecoin or legacy
+/// P2PKH input scripts on Dogecoin (see [`compute_change_amount`]).
+#[allow(clippy::too_many_arguments)]
 pub fn add_spell(
+    chain: Chain,
     mut tx: Transaction,
     spell_data: &[u8],
     change_pubkey: ScriptBuf,
@@ -370,9 +380,9 @@ pub fn add_spell(
 ) -> anyhow::Result<Transaction> {
     tx.output.push(TxOut {
         value: Amount::ZERO,
-        script_pubkey: spell_op_return(spell_data)?,
+        script_pubkey: spell_commitment_op_return(spell_data),
     });
-    let change_amount = compute_change_amount(fee_rate, &tx, prev_txs, scrolls_inputs)?;
+    let change_amount = compute_change_amount(chain, fee_rate, &tx, prev_txs, scrolls_inputs)?;
     if change_amount >= change_dust {
         tx.output.push(TxOut {
             value: change_amount,
@@ -382,25 +392,42 @@ pub fn add_spell(
     Ok(tx)
 }
 
-/// Inputs minus outputs minus the fee for `tx` with its witnesses and a change output:
-/// [`SCROLLS_WITNESS_WEIGHT_UNITS`] per Scrolls input and [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per
-/// other input.
+/// Inputs minus outputs minus the fee for `tx` with its input signatures and a change output:
+/// [`LEGACY_P2PKH_INPUT_WEIGHT_UNITS`] per input on Dogecoin, or [`SCROLLS_WITNESS_WEIGHT_UNITS`]
+/// per Scrolls input and [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per other input on Bitcoin and Litecoin.
 pub fn compute_change_amount(
+    chain: Chain,
     fee_rate: FeeRate,
     tx: &Transaction,
     prev_txs: &BTreeMap<TxId, Tx>,
     scrolls_inputs: usize,
 ) -> anyhow::Result<Amount> {
-    let key_path_inputs = tx
-        .input
-        .len()
-        .checked_sub(scrolls_inputs)
-        .ok_or_else(|| anyhow!("more Scrolls inputs than inputs"))?;
-    let witness_weight = Weight::from_wu(SCROLLS_WITNESS_WEIGHT_UNITS)
-        .checked_mul(scrolls_inputs as u64)
-        .zip(Weight::from_wu(KEY_PATH_WITNESS_WEIGHT_UNITS).checked_mul(key_path_inputs as u64))
-        .and_then(|(scrolls, key_path)| scrolls.checked_add(key_path))
-        .ok_or_else(|| anyhow!("witness weight overflow"))?;
+    let witness_weight = match chain {
+        Chain::Dogecoin => {
+            ensure!(
+                scrolls_inputs == 0,
+                "Dogecoin does not support Scrolls inputs"
+            );
+            Weight::from_wu(LEGACY_P2PKH_INPUT_WEIGHT_UNITS)
+                .checked_mul(tx.input.len() as u64)
+                .ok_or_else(|| anyhow!("input signature weight overflow"))?
+        }
+        _ => {
+            let key_path_inputs = tx
+                .input
+                .len()
+                .checked_sub(scrolls_inputs)
+                .ok_or_else(|| anyhow!("more Scrolls inputs than inputs"))?;
+            Weight::from_wu(SCROLLS_WITNESS_WEIGHT_UNITS)
+                .checked_mul(scrolls_inputs as u64)
+                .zip(
+                    Weight::from_wu(KEY_PATH_WITNESS_WEIGHT_UNITS)
+                        .checked_mul(key_path_inputs as u64),
+                )
+                .and_then(|(scrolls, key_path)| scrolls.checked_add(key_path))
+                .ok_or_else(|| anyhow!("witness weight overflow"))?
+        }
+    };
     let total_weight = (tx.weight().checked_add(witness_weight))
         .and_then(|weight| weight.checked_add(Weight::from_wu(CHANGE_OUTPUT_WEIGHT_UNITS)))
         .ok_or_else(|| anyhow!("transaction weight overflow"))?;
@@ -525,7 +552,7 @@ pub fn make_transaction(
             let mut tx = tx;
             tx.output.push(TxOut {
                 value: Amount::ZERO,
-                script_pubkey: spell_op_return(spell_data)?,
+                script_pubkey: spell_commitment_op_return(spell_data),
             });
             tx
         }
@@ -534,6 +561,7 @@ pub fn make_transaction(
             ensure!(fee_rate >= 0.0, "fee rate must not be negative");
             let fee_rate = FeeRate::from_sat_per_kwu((fee_rate * 250.0) as u64);
             add_spell(
+                chain,
                 tx,
                 spell_data,
                 change_pubkey,
@@ -544,10 +572,11 @@ pub fn make_transaction(
             )?
         }
     };
+    let spell = Some(spell_data.to_vec());
     Ok(match chain {
-        Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(tx)),
-        Chain::Litecoin => Tx::Litecoin(LitecoinTx::Simple(tx)),
-        Chain::Dogecoin => Tx::Dogecoin(DogecoinTx::Simple(tx)),
+        Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::extended(tx, spell, None)),
+        Chain::Litecoin => Tx::Litecoin(LitecoinTx::extended(tx, spell, None)),
+        Chain::Dogecoin => Tx::Dogecoin(DogecoinTx::extended(tx, spell, None)),
         Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
     })
 }
@@ -588,7 +617,9 @@ mod tests {
         }
     }
 
-    fn assert_spell_op_return(script: &Script, payload: &[u8]) {
+    fn assert_spell_commitment_op_return(script: &Script, spell_data: &[u8]) {
+        assert_eq!(script.len(), 39);
+        assert_eq!(script, spell_commitment_op_return(spell_data).as_script());
         let mut instructions = script.instructions();
         assert_eq!(
             instructions.next().unwrap().unwrap(),
@@ -599,8 +630,8 @@ mod tests {
             other => panic!("spell marker: {other:?}"),
         }
         match instructions.next().unwrap().unwrap() {
-            Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), payload),
-            other => panic!("spell payload: {other:?}"),
+            Instruction::PushBytes(bytes) => assert_eq!(bytes.len(), 32),
+            other => panic!("spell commitment: {other:?}"),
         }
         assert!(instructions.next().is_none());
     }
@@ -640,12 +671,20 @@ mod tests {
         .unwrap() else {
             panic!("a bitcoin tx");
         };
+        assert!(matches!(
+            &built,
+            BitcoinTx::Extended {
+                spell: Some(bytes),
+                finality: None,
+                ..
+            } if bytes == &spell_data
+        ));
         let tx = built.inner();
         assert_eq!(tx.output.len(), 3);
         assert_eq!(tx.output[0].script_pubkey, coin_script);
         assert_eq!(tx.output[0].value.to_sat(), 50_000);
         assert_eq!(tx.output[1].value, Amount::ZERO);
-        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_data);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, &spell_data);
         let (change, _) = change_script(Chain::Bitcoin, &regtest_change).unwrap();
         assert_eq!(tx.output[2].script_pubkey, change);
 
@@ -722,7 +761,7 @@ mod tests {
         );
         let tx = from_spell(&spell).unwrap();
         let fee_rate = FeeRate::from_sat_per_kwu(1_000);
-        let change = compute_change_amount(fee_rate, &tx, &prev_txs, 1).unwrap();
+        let change = compute_change_amount(Chain::Bitcoin, fee_rate, &tx, &prev_txs, 1).unwrap();
         let expected_weight = tx.weight().to_wu()
             + SCROLLS_WITNESS_WEIGHT_UNITS
             + KEY_PATH_WITNESS_WEIGHT_UNITS
@@ -735,7 +774,8 @@ mod tests {
                     .unwrap()
                     .to_sat()
         );
-        let all_key_path = compute_change_amount(fee_rate, &tx, &prev_txs, 0).unwrap();
+        let all_key_path =
+            compute_change_amount(Chain::Bitcoin, fee_rate, &tx, &prev_txs, 0).unwrap();
         assert_eq!(change + Amount::from_sat(70), all_key_path);
     }
 
@@ -761,9 +801,11 @@ mod tests {
         .unwrap() else {
             panic!("a bitcoin tx");
         };
+        assert_eq!(built.spell_bytes(), Some(b"spell-bytes".as_slice()));
         let tx = built.inner();
         assert!(tx.is_coinbase());
         assert_eq!(tx.output.len(), 2);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, b"spell-bytes");
         assert_eq!(
             charms_client::bitcoin_tx::spell_ins_for_spell(tx).unwrap(),
             vec![coinbase_utxo_id(840_000)]
@@ -816,14 +858,20 @@ mod tests {
 
         let kept = built(coin_sats + legacy_dust);
         let json = serde_json::to_value(&kept).unwrap();
-        assert!(json.get("litecoin").and_then(|v| v.as_str()).is_some());
+        let ltc_obj = json.get("litecoin").and_then(|v| v.as_object()).unwrap();
+        assert!(ltc_obj.get("tx").and_then(|v| v.as_str()).is_some());
+        assert_eq!(
+            ltc_obj.get("spell").and_then(|v| v.as_str()),
+            Some(hex::encode(&spell_cbor).as_str())
+        );
         let Tx::Litecoin(litecoin_tx) = &kept else {
             panic!("litecoin tx");
         };
+        assert_eq!(litecoin_tx.spell_bytes(), Some(spell_cbor.as_slice()));
         let tx = litecoin_tx.inner();
         assert_eq!(tx.output.len(), 3);
         assert_eq!(tx.output[0].script_pubkey, coin_script);
-        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_cbor);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, &spell_cbor);
         assert_eq!(tx.output[2].script_pubkey, change_script);
         assert_eq!(tx.output[2].value.to_sat(), legacy_dust);
 
@@ -1000,15 +1048,21 @@ mod tests {
         // Exact dust change is kept.
         let kept = built(coin_koinu + dust, coin_koinu).unwrap();
         let json = serde_json::to_value(&kept).unwrap();
-        assert!(json.get("dogecoin").and_then(|v| v.as_str()).is_some());
+        let doge_obj = json.get("dogecoin").and_then(|v| v.as_object()).unwrap();
+        assert!(doge_obj.get("tx").and_then(|v| v.as_str()).is_some());
+        assert_eq!(
+            doge_obj.get("spell").and_then(|v| v.as_str()),
+            Some(hex::encode(&spell_cbor).as_str())
+        );
         let Tx::Dogecoin(doge_tx) = &kept else {
             panic!("dogecoin tx");
         };
+        assert_eq!(doge_tx.spell_bytes(), Some(spell_cbor.as_slice()));
         let tx = doge_tx.inner();
         assert_eq!(tx.output.len(), 3);
         assert_eq!(tx.output[0].script_pubkey, coin_spk);
         assert_eq!(tx.output[0].value.to_sat(), coin_koinu);
-        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_cbor);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, &spell_cbor);
         assert_eq!(tx.output[2].script_pubkey, change_spk);
         assert_eq!(tx.output[2].value.to_sat(), dust);
 
@@ -1017,6 +1071,71 @@ mod tests {
             panic!("dogecoin tx");
         };
         assert_eq!(omitted.inner().output.len(), 2);
+    }
+
+    #[test]
+    fn dogecoin_fee_sizing_reserves_legacy_p2pkh_input_weight() {
+        assert_eq!(LEGACY_P2PKH_INPUT_WEIGHT_UNITS, 428);
+        let change_addr = dogecoin_base58(DOGE_MAIN_PUBKEY_VERSION, [0x44; 20]);
+        let coin_spk = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x55; 20]));
+
+        let prev_a = funding_tx(50_000_000, coin_spk.clone());
+        let prev_b = funding_tx(50_000_000, coin_spk.clone());
+        let id_a = TxId(prev_a.compute_txid().to_byte_array());
+        let id_b = TxId(prev_b.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([
+            (id_a, Tx::Dogecoin(DogecoinTx::Simple(prev_a))),
+            (id_b, Tx::Dogecoin(DogecoinTx::Simple(prev_b))),
+        ]);
+
+        let spell = coin_spell(
+            vec![UtxoId(id_a, 0), UtxoId(id_b, 0)],
+            vec![NativeOutput {
+                amount: 10_000_000,
+                dest: coin_spk.to_bytes(),
+                content: None,
+            }],
+        );
+        let requested_fee_rate = 10.0;
+        let Tx::Dogecoin(built) = make_transaction(
+            Chain::Dogecoin,
+            &spell,
+            &change_addr,
+            &prev_txs,
+            b"doge-fee-sizing-test",
+            requested_fee_rate,
+            0,
+        )
+        .unwrap() else {
+            panic!("dogecoin tx");
+        };
+        let mut signed = built.inner().clone();
+        assert_eq!(signed.output.len(), 3);
+
+        // Verify reserved weight matches LEGACY_P2PKH_INPUT_WEIGHT_UNITS per input.
+        let mut without_change = signed.clone();
+        without_change.output.pop();
+        let expected_weight = without_change.weight().to_wu()
+            + 2 * LEGACY_P2PKH_INPUT_WEIGHT_UNITS
+            + CHANGE_OUTPUT_WEIGHT_UNITS;
+        let expected_fee = FeeRate::from_sat_per_kwu((requested_fee_rate * 250.0) as u64)
+            .fee_wu(Weight::from_wu(expected_weight))
+            .unwrap()
+            .to_sat();
+        let paid_fee = 100_000_000 - signed.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+        assert_eq!(paid_fee, expected_fee);
+
+        // Simulate signing both inputs with a 107-byte legacy P2PKH script_sig (72B DER sig + 33B pubkey + 2 push bytes).
+        let p2pkh_script_sig = ScriptBuf::from_bytes(vec![0xaa; 107]);
+        for input in &mut signed.input {
+            input.script_sig = p2pkh_script_sig.clone();
+        }
+        let signed_bytes = serialize(&signed).len() as f64;
+        let actual_fee_rate = paid_fee as f64 / signed_bytes;
+        assert!(
+            actual_fee_rate >= requested_fee_rate,
+            "actual fee rate {actual_fee_rate} must be >= requested {requested_fee_rate}"
+        );
     }
 
     #[test]
@@ -1097,6 +1216,7 @@ mod tests {
             }],
         );
         let err = compute_change_amount(
+            Chain::Dogecoin,
             FeeRate::ZERO,
             &from_spell(&small_out_spell).unwrap(),
             &prev_txs,

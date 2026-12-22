@@ -188,6 +188,7 @@ pub fn scrolls_stdin(
             .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
             .collect(),
         scrolls_pubkey: pubkey.serialize(),
+        spell: None,
     })
     .unwrap()
 }

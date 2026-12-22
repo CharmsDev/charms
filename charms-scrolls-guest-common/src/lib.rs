@@ -8,13 +8,13 @@ use anyhow::{Context, ensure};
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, XOnlyPublicKey, consensus::deserialize};
 use charms_client::{
     CURRENT_VERSION,
-    bitcoin_tx::{BitcoinTx, LitecoinTx, parse_spell_and_proof_from_op_return},
+    bitcoin_tx::{BitcoinTx, LitecoinTx},
     pins::V16DeploymentPins,
     scrolls::{
         ScrollsSpendInput, extract_coinbase_height, scrolls_p2tr_script_pubkey,
         scrolls_tapscript_sighash,
     },
-    tx::{EnchantedTx, Tx, VerificationPins},
+    tx::{EnchantedTx, Tx, VerificationPins, extract_spell_for_display},
 };
 use charms_data::util;
 
@@ -115,17 +115,23 @@ pub fn verify_and_sighash(
         "the Scrolls input does not pay the Taproot output of scrolls_pubkey"
     );
 
-    let (spell, _) = parse_spell_and_proof_from_op_return(&spending_tx)?;
+    let tx = match (chain, input.spell) {
+        (ScrollsChain::Bitcoin, Some(spell)) => {
+            Tx::Bitcoin(BitcoinTx::extended(spending_tx.clone(), Some(spell), None))
+        }
+        (ScrollsChain::Bitcoin, None) => Tx::Bitcoin(BitcoinTx::Simple(spending_tx.clone())),
+        (ScrollsChain::Litecoin, Some(spell)) => {
+            Tx::Litecoin(LitecoinTx::extended(spending_tx.clone(), Some(spell), None))
+        }
+        (ScrollsChain::Litecoin, None) => Tx::Litecoin(LitecoinTx::Simple(spending_tx.clone())),
+    };
+    let spell = extract_spell_for_display(&tx)?;
     ensure!(
         spell.version == CURRENT_VERSION,
         "the spending spell must be v{CURRENT_VERSION}, got v{}",
         spell.version
     );
 
-    let tx = match chain {
-        ScrollsChain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(spending_tx.clone())),
-        ScrollsChain::Litecoin => Tx::Litecoin(LitecoinTx::new(spending_tx.clone())),
-    };
     let verification = VerificationPins {
         v16_falcon_pubkey: Some(falcon_pubkey),
         ..Default::default()

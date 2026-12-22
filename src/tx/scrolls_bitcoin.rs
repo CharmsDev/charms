@@ -158,6 +158,7 @@ pub async fn sign_scrolls_input<T: TeeVmTransport>(
     creating_tx: &Transaction,
     prevouts: &[TxOut],
     (pubkey, signing_nonce): (XOnlyPublicKey, [u8; 32]),
+    spell: Option<&[u8]>,
 ) -> anyhow::Result<()> {
     let vk = scrolls_vk(pins, chain)?;
     ensure!(
@@ -174,6 +175,7 @@ pub async fn sign_scrolls_input<T: TeeVmTransport>(
             .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
             .collect(),
         scrolls_pubkey: pubkey.serialize(),
+        spell: spell.map(ToOwned::to_owned),
     };
     let run = transport
         .run_sealed(
@@ -202,6 +204,7 @@ fn bitcoin_tx(tx: &Tx) -> anyhow::Result<&Transaction> {
 }
 
 /// Signs every input of `spending_tx` that [`detect_scrolls_inputs`] found.
+#[allow(clippy::too_many_arguments)]
 pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
     transport: &T,
     pins: &V16DeploymentPins,
@@ -209,6 +212,7 @@ pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
     spending_tx: &mut Transaction,
     prev_txs_by_id: &BTreeMap<TxId, Tx>,
     detected: &ScrollsInputs,
+    spell: Option<&[u8]>,
 ) -> anyhow::Result<()> {
     if detected.is_empty() {
         return Ok(());
@@ -240,6 +244,7 @@ pub async fn sign_scrolls_inputs<T: TeeVmTransport>(
             &creating_tx,
             &prevouts,
             key,
+            spell,
         )
         .await?;
     }

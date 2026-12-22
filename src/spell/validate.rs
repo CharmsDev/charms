@@ -1,7 +1,7 @@
 use super::request::ProveRequest;
 use crate::tx::bitcoin_tx::{
     bitcoin_network, dogecoin_output_script_ok, ensure_dogecoin_coin_dust,
-    ensure_litecoin_coin_dust, estimated_spell_data, litecoin_output_script_ok, make_transaction,
+    ensure_litecoin_coin_dust, litecoin_output_script_ok, make_transaction,
 };
 use anyhow::{Context, anyhow, bail, ensure};
 use bitcoin::Script;
@@ -431,9 +431,9 @@ pub fn validate_prove_request(
     Ok(())
 }
 
-/// Builds the Bitcoin, Litecoin, or Dogecoin transaction with a placeholder proof, so a spell
-/// paying addresses of another network, or whose inputs cannot pay its outputs and fee, never
-/// reaches teeVM.
+/// Builds the Bitcoin, Litecoin, or Dogecoin transaction with a placeholder 39-byte commitment,
+/// so a spell paying addresses of another network, or whose inputs cannot pay its outputs and
+/// fee, never reaches teeVM.
 pub(super) fn ensure_hosted_tx_builds(
     chain: Chain,
     norm_spell: &NormalizedSpell,
@@ -472,7 +472,7 @@ pub(super) fn ensure_hosted_tx_builds(
         &sized,
         change_address,
         prev_txs_by_id,
-        &estimated_spell_data(&sized)?,
+        &[],
         fee_rate,
         scrolls_inputs,
     )?;

@@ -135,11 +135,14 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
                     &mut inner,
                     &prev_txs_by_id,
                     &scrolls_inputs,
+                    Some(spell_data.as_slice()),
                 )
                 .await?;
                 Ok(vec![match chain {
-                    Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(inner)),
-                    _ => Tx::Litecoin(LitecoinTx::Simple(inner)),
+                    Chain::Bitcoin => {
+                        Tx::Bitcoin(BitcoinTx::extended(inner, Some(spell_data), None))
+                    }
+                    _ => Tx::Litecoin(LitecoinTx::extended(inner, Some(spell_data), None)),
                 }])
             }
             Chain::Dogecoin => {
@@ -242,7 +245,7 @@ pub(crate) mod tests {
     };
     use charms_client::{
         NormalizedCharms, NormalizedSpell, VerificationPins,
-        bitcoin_tx::DogecoinTx,
+        bitcoin_tx::{DogecoinTx, spell_commitment_op_return},
         ethereum_tx::{EthereumTx, PlaceholderRequest, eth_verifier_digest, plan_placeholder},
         is_correct_with_pins, plain_cardano_prev_txids,
         scrolls::{
@@ -437,6 +440,14 @@ app_public_inputs: {}
         let [Tx::Bitcoin(tx)] = txs.as_slice() else {
             panic!("one Bitcoin transaction: {txs:?}");
         };
+        assert!(matches!(
+            tx,
+            BitcoinTx::Extended {
+                spell: Some(_),
+                finality: None,
+                ..
+            }
+        ));
         let outputs = &tx.inner().output;
         assert_eq!(outputs.len(), 4, "coins, then the spell, then change");
         assert_eq!(outputs[0].script_pubkey, p2wpkh(2));
@@ -449,6 +460,11 @@ app_public_inputs: {}
             scrolls_p2tr_script_pubkey(&scroll_key)
         );
         assert!(outputs[2].script_pubkey.is_op_return());
+        assert_eq!(outputs[2].script_pubkey.len(), 39);
+        assert_eq!(
+            outputs[2].script_pubkey,
+            spell_commitment_op_return(tx.spell_bytes().unwrap())
+        );
         assert_eq!(outputs[3].script_pubkey, p2wpkh(3));
         let verified = Tx::Bitcoin(tx.clone())
             .extract_and_verify_spell_with_pins(
@@ -574,6 +590,25 @@ app_public_inputs: {}
         let [Tx::Bitcoin(tx)] = txs.as_slice() else {
             panic!("one Bitcoin transaction: {txs:?}");
         };
+        assert!(matches!(
+            tx,
+            BitcoinTx::Extended {
+                spell: Some(_),
+                finality: None,
+                ..
+            }
+        ));
+        assert_eq!(tx.inner().output[1].script_pubkey.len(), 39);
+        assert_eq!(
+            tx.inner().output[1].script_pubkey,
+            spell_commitment_op_return(tx.spell_bytes().unwrap())
+        );
+        Tx::Bitcoin(tx.clone())
+            .extract_and_verify_spell_with_pins(
+                &SPELL_VK,
+                &VerificationPins::from_deployment_pins(&pins()),
+            )
+            .unwrap();
         let tx = tx.inner().clone();
         assert_eq!(tx.output.last().unwrap().script_pubkey, p2wpkh(3));
         let mut unsigned = tx.clone();
@@ -966,10 +1001,23 @@ app_public_inputs: {}
         let [Tx::Dogecoin(tx)] = txs.as_slice() else {
             panic!("one Dogecoin transaction: {txs:?}");
         };
+        assert!(matches!(
+            tx,
+            DogecoinTx::Extended {
+                spell: Some(_),
+                finality: None,
+                ..
+            }
+        ));
         let outputs = &tx.inner().output;
         assert_eq!(outputs.len(), 3, "coin, then the spell, then change");
         assert_eq!(outputs[0].script_pubkey, p2pkh_out);
         assert!(outputs[1].script_pubkey.is_op_return());
+        assert_eq!(outputs[1].script_pubkey.len(), 39);
+        assert_eq!(
+            outputs[1].script_pubkey,
+            spell_commitment_op_return(tx.spell_bytes().unwrap())
+        );
         let verified = Tx::Dogecoin(tx.clone())
             .extract_and_verify_spell_with_pins(
                 &SPELL_VK,

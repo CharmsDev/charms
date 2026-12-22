@@ -157,17 +157,67 @@ fn the_spending_tx_must_carry_one_v16_spell() {
     let mut no_spell = spend.spending_tx.clone();
     no_spell.output.pop();
     let no_spell = with_input(&spend, |input| input.spending_tx = serialize(&no_spell));
-    assert_rejected(&no_spell, "expected exactly one spell OP_RETURN output");
+    for (chain, expected) in [
+        (ScrollsChain::Bitcoin, "no control block"),
+        (ScrollsChain::Litecoin, "expected a spell OP_RETURN output"),
+    ] {
+        let err = run(&no_spell, chain).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(expected),
+            "`{err:#}` should mention `{expected}`"
+        );
+    }
 
     let mut two_spells = spend.spending_tx.clone();
     two_spells.output.push(two_spells.output[1].clone());
     let two_spells = with_input(&spend, |input| input.spending_tx = serialize(&two_spells));
-    assert_rejected(&two_spells, "expected exactly one spell OP_RETURN output");
+    assert_rejected(&two_spells, "expected at most one spell OP_RETURN output");
 
     let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
     let mut v15 = empty_spell();
     v15.version = 15;
     let v15 = spend_with(creating_tx(vec![spending(funding)]), &v15);
+    assert_rejected(&v15, "must be v16, got v15");
+}
+
+#[test]
+fn commitment_backed_spends_verify_when_offchain_spell_matches_and_fail_otherwise() {
+    let spend = spend_commitment();
+    assert_eq!(spend.spending_tx.output.last().unwrap().script_pubkey.len(), 39);
+    let pubkey = scrolls_key(0x42).x_only_public_key().0;
+    let expected =
+        scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
+    for chain in CHAINS {
+        assert_eq!(run(&spend, chain).unwrap(), expected);
+    }
+    let sighash = run(&spend, ScrollsChain::Bitcoin).unwrap();
+    consensus_verify(
+        &signed(&spend, sighash, &scrolls_key(0x42)),
+        &spend.prevouts,
+    )
+    .unwrap();
+
+    // Missing off-chain spell bytes fails closed on both chains.
+    let missing = with_input(&spend, |input| input.spell = None);
+    assert_rejected(&missing, "missing off-chain spell bytes");
+
+    // Mismatched BLAKE3 digest fails closed on both chains.
+    let mismatched = with_input(&spend, |input| {
+        input.spell.as_mut().unwrap()[0] ^= 0xff;
+    });
+    assert_rejected(&mismatched, "BLAKE3 digest does not match");
+
+    // Unexpected off-chain spell bytes on an inline OP_RETURN spend fails closed.
+    let inline_with_extra = with_input(&super::test_support::spend(), |input| {
+        input.spell = Some(vec![1, 2, 3]);
+    });
+    assert_rejected(&inline_with_extra, "unexpected off-chain spell attachment");
+
+    // Commitment-backed v15 spell is rejected by the version guard.
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    let mut v15 = empty_spell();
+    v15.version = 15;
+    let v15 = spend_commitment_with(creating_tx(vec![spending(funding)]), &v15);
     assert_rejected(&v15, "must be v16, got v15");
 }
 
