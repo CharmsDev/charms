@@ -13,12 +13,9 @@ anyhow = { version = "1.0.105" }
 bitcoin = { version = "0.32" }
 candid = { version = "0.10.42" }
 charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }
+finality_falcon = { path = "../finality_falcon" }
 finality_pow = { path = "../finality_pow" }
-getrandom = { version = "0.2", features = ["custom"] }
 hex = { version = "0.4.3" }
 ic-cdk = { version = "0.20.4" }
-ic-cdk-management-canister = { version = "0.3" }
 serde = { version = "1.0.230", features = ["derive"] }
-
-[dev-dependencies]
-ed25519-dalek = { version = "2" }
+serde_bytes = "0.11"

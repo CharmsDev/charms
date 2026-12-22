@@ -1,24 +1,26 @@
 //! ICP canister that certifies Bitcoin transaction finality.
 //!
 //! `certify_final` checks Merkle inclusion, the BIP34 height, and accumulated header
-//! work, then signs the Bitcoin finality message with Ed25519.
+//! work, then signs the Bitcoin finality message with hedged Falcon-1024.
 
 #![warn(missing_docs)]
 
 mod verify;
 
+use std::rc::Rc;
+use std::time::Duration;
+
 use bitcoin::{MerkleBlock, Transaction, block::Header, consensus::deserialize, hashes::Hash};
 use candid::{CandidType, Deserialize};
 use charms_client::finality::bitcoin_finality_message;
-#[cfg(test)]
-use ed25519_dalek::Signer;
-use getrandom::register_custom_getrandom;
-#[cfg(not(test))]
-use ic_cdk_management_canister::{
-    SchnorrAlgorithm, SchnorrKeyId, SchnorrPublicKeyArgs, SignWithSchnorrArgs,
-    cost_sign_with_schnorr, schnorr_public_key, sign_with_schnorr,
+use finality_falcon::{
+    FinalityChain, FinalitySigner, HedgeStatusResult, InitArgs, ProvisionResult,
+    ProvisioningKeyResult, StableHedgeStore, schedule_warmup,
 };
+use serde_bytes::ByteBuf;
 use verify::verify_bitcoin_finality;
+
+const FINALITY_CHAIN: FinalityChain = FinalityChain::Bitcoin;
 
 /// Compact target whose work is the Bitcoin proof-of-work finality threshold, about six
 /// mainnet blocks at `0x16507000`.
@@ -31,6 +33,14 @@ const HEADER_BYTES: usize = 80;
 #[cfg(not(test))]
 const VERIFY_CYCLES_FEE: u128 = 5_000_000_000;
 
+thread_local! {
+    static SIGNER: Rc<FinalitySigner> = Rc::new(FinalitySigner::new());
+}
+
+fn signer() -> Rc<FinalitySigner> {
+    SIGNER.with(Rc::clone)
+}
+
 /// Consensus-encoded Bitcoin data proving `tx` final: `coinbase_proof` places `coinbase_tx`
 /// first in the block `tx_proof` places `tx` in, and `headers` extend that block.
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -42,11 +52,64 @@ struct FinalityProof {
     headers: Vec<Vec<u8>>,
 }
 
-/// Ed25519 signature over `bitcoin_finality_message(txid, block_height)`.
+/// Falcon-1024 signature over `bitcoin_finality_message(txid, block_height)`.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct FinalityCert {
     block_height: u64,
     signature: Vec<u8>,
+}
+
+#[ic_cdk::init]
+fn init(args: Option<InitArgs>) {
+    StableHedgeStore
+        .init(args)
+        .unwrap_or_else(|e| ic_cdk::trap(&e));
+}
+
+#[ic_cdk::post_upgrade]
+fn post_upgrade(args: Option<InitArgs>) {
+    StableHedgeStore
+        .post_upgrade(args)
+        .unwrap_or_else(|e| ic_cdk::trap(&e));
+    if FinalitySigner::is_ready(&StableHedgeStore) {
+        schedule_warmup(Duration::ZERO, || async {
+            if !FinalitySigner::is_ready(&StableHedgeStore) {
+                return Ok(());
+            }
+            let key_name = StableHedgeStore.vetkd_key_name();
+            let signer = signer();
+            if signer.has_cached_keypair(&StableHedgeStore, &key_name) {
+                return Ok(());
+            }
+            signer
+                .ensure_keypair(&StableHedgeStore, &key_name, FINALITY_CHAIN)
+                .await
+                .map(|_| ())
+        });
+    }
+}
+
+#[ic_cdk::update]
+async fn provisioning_key() -> ProvisioningKeyResult {
+    FinalitySigner::provisioning_key().await
+}
+
+#[ic_cdk::update]
+async fn provision(sealed: ByteBuf) -> ProvisionResult {
+    let key_name = StableHedgeStore.vetkd_key_name();
+    signer()
+        .provision(
+            &StableHedgeStore,
+            &key_name,
+            FINALITY_CHAIN,
+            sealed.as_slice(),
+        )
+        .await
+}
+
+#[ic_cdk::update]
+fn hedge_status() -> HedgeStatusResult {
+    FinalitySigner::hedge_status(&StableHedgeStore)
 }
 
 #[ic_cdk::update]
@@ -54,9 +117,12 @@ async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
     certify(&proof, FINALITY_TARGET_BITS).await
 }
 
-#[ic_cdk::update]
-async fn vkey() -> Result<String, String> {
-    public_key().await.map(hex::encode)
+#[ic_cdk::query]
+fn vkey() -> Result<String, String> {
+    let key_name = StableHedgeStore.vetkd_key_name();
+    signer()
+        .public_key_query(&StableHedgeStore, &key_name)
+        .map(hex::encode)
 }
 
 async fn certify(
@@ -64,9 +130,11 @@ async fn certify(
     min_finality_target_bits: u32,
 ) -> Result<FinalityCert, String> {
     check_bounds(proof).map_err(|e| format!("Input error: {e}"))?;
-    charge_certify_cycles()?;
+    FinalitySigner::require_ready(&StableHedgeStore)?;
+    check_certify_cycles_available()?;
     let (message, block_height) = finality_message(proof, min_finality_target_bits)
         .map_err(|e| format!("Input error: {e}"))?;
+    accept_certify_cycles()?;
     let signature = sign(&message).await?;
     Ok(FinalityCert {
         block_height,
@@ -129,49 +197,19 @@ fn finality_message(
 }
 
 #[cfg(not(test))]
-fn derivation_path() -> Vec<Vec<u8>> {
-    vec![b"finality".to_vec(), b"bitcoin".to_vec()]
-}
-
-#[cfg(not(test))]
-fn key_id() -> SchnorrKeyId {
-    SchnorrKeyId {
-        algorithm: SchnorrAlgorithm::Ed25519,
-        name: "key_1".into(),
-    }
-}
-
-#[cfg(not(test))]
-async fn public_key() -> Result<Vec<u8>, String> {
-    let args = SchnorrPublicKeyArgs {
-        canister_id: None,
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-    };
-    let result = schnorr_public_key(&args)
-        .await
-        .map_err(|e| format!("System error: Schnorr public key: {e}"))?;
-    Ok(result.public_key)
-}
-
-#[cfg(not(test))]
-fn charge_certify_cycles() -> Result<(), String> {
-    let probe = SignWithSchnorrArgs {
-        message: vec![0u8; 32],
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-        aux: None,
-    };
-    let sign_cost =
-        cost_sign_with_schnorr(&probe).map_err(|e| format!("System error: signing cost: {e}"))?;
-    let required = sign_cost.saturating_add(VERIFY_CYCLES_FEE);
+fn check_certify_cycles_available() -> Result<(), String> {
     let available = ic_cdk::api::msg_cycles_available();
-    if available < required {
+    if available < VERIFY_CYCLES_FEE {
         return Err(format!(
-            "Input error: certification requires {required} cycles, attached {available}"
+            "Input error: certification requires {VERIFY_CYCLES_FEE} cycles, attached {available}"
         ));
     }
-    if ic_cdk::api::msg_cycles_accept(required) < required {
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn accept_certify_cycles() -> Result<(), String> {
+    if ic_cdk::api::msg_cycles_accept(VERIFY_CYCLES_FEE) < VERIFY_CYCLES_FEE {
         return Err("Input error: could not accept cycles for certification".into());
     }
     Ok(())
@@ -179,37 +217,25 @@ fn charge_certify_cycles() -> Result<(), String> {
 
 #[cfg(not(test))]
 async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let args = SignWithSchnorrArgs {
-        message: message.to_vec(),
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-        aux: None,
-    };
-    let result = sign_with_schnorr(&args)
+    let key_name = StableHedgeStore.vetkd_key_name();
+    signer()
+        .sign(&StableHedgeStore, &key_name, FINALITY_CHAIN, message)
         .await
-        .map_err(|e| format!("System error: signing: {e}"))?;
-    Ok(result.signature)
 }
 
 #[cfg(test)]
-fn charge_certify_cycles() -> Result<(), String> {
+fn check_certify_cycles_available() -> Result<(), String> {
     Ok(())
 }
 
 #[cfg(test)]
-async fn public_key() -> Result<Vec<u8>, String> {
-    Ok(tests::signing_key().verifying_key().to_bytes().to_vec())
+fn accept_certify_cycles() -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]
 async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
-    Ok(tests::signing_key().sign(message).to_bytes().to_vec())
-}
-
-register_custom_getrandom!(custom_getrandom);
-
-fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
+    tests::sign_test(message)
 }
 
 ::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
@@ -225,12 +251,43 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 mod tests {
     use super::*;
     use bitcoin::consensus::serialize;
-    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+    use charms_client::finality::verify_falcon_finality;
+    use finality_falcon::{
+        CachedPublicKey, FinalityHedgeStore, HedgeSlot, PROVISIONED_TAG, PUBLIC_KEY_LEN,
+        RecordBytes, SECRET_LEN, SIGNATURE_LEN, check_value, keypair_from_parts, sign_from_parts,
+    };
     use std::task::{Context, Poll, Waker};
     use verify::tests::{SIX_REGTEST_BLOCKS_BITS, fixture};
 
-    pub(super) fn signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[0xb7; 32])
+    const TEST_SEED0: [u8; 32] = [0x11; 32];
+    const TEST_HEDGE: [u8; 32] = [0xb7; 32];
+    const TEST_RAW_RAND: [u8; 32] = [0x33; 32];
+
+    fn setup_test_hedge() {
+        let key_name = StableHedgeStore.vetkd_key_name();
+        StableHedgeStore.write(&RecordBytes::provisioned(&TEST_HEDGE));
+        let pair = keypair_from_parts(&TEST_SEED0, &TEST_HEDGE);
+        StableHedgeStore
+            .store_cached_public_key(&CachedPublicKey {
+                check_value: check_value(&TEST_HEDGE),
+                vetkd_key_name: key_name,
+                public_key: pair.public_key,
+            })
+            .unwrap();
+    }
+
+    pub(super) fn sign_test(message: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let record = StableHedgeStore.read();
+        let bytes = record.as_slice();
+        if bytes.first() != Some(&PROVISIONED_TAG) || bytes.len() != 1 + SECRET_LEN {
+            return Err("System error: hedge secret is not provisioned".to_string());
+        }
+        let hedge: &[u8; SECRET_LEN] = bytes[1..1 + SECRET_LEN]
+            .try_into()
+            .map_err(|_| "System error: invalid hedge secret length".to_string())?;
+        let (_pk, sig) = sign_from_parts(&TEST_SEED0, hedge, message, &TEST_RAW_RAND)
+            .map_err(|e| format!("System error: {e}"))?;
+        Ok(sig)
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -255,30 +312,49 @@ mod tests {
 
     #[test]
     fn the_certificate_verifies_as_bitcoin_finality() {
+        setup_test_hedge();
         let (tx, proof) = finality_proof();
         let cert = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap();
         assert_eq!(cert.block_height, 840_000);
-        let finality_vkey: [u8; 32] = hex::decode(block_on(vkey()).unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let signature: [u8; 64] = cert.signature.try_into().unwrap();
+        assert_eq!(cert.signature.len(), SIGNATURE_LEN);
+
+        let vkey_hex = vkey().unwrap();
+        assert_eq!(vkey_hex.len(), PUBLIC_KEY_LEN * 2);
+        let finality_vkey = hex::decode(vkey_hex).unwrap();
+        assert_eq!(finality_vkey.len(), PUBLIC_KEY_LEN);
+
         let txid = tx.compute_txid().to_byte_array();
         let message = bitcoin_finality_message(&txid, 840_000);
-        let verifying_key = VerifyingKey::from_bytes(&finality_vkey).unwrap();
-        let sig = Signature::from_bytes(&signature);
-        assert!(verifying_key.verify_strict(&message, &sig).is_ok());
+        assert!(verify_falcon_finality(
+            Some(&finality_vkey),
+            &message,
+            &cert.signature
+        ));
 
         let wrong_height_message = bitcoin_finality_message(&txid, cert.block_height + 1);
-        assert!(
-            verifying_key
-                .verify_strict(&wrong_height_message, &sig)
-                .is_err()
-        );
+        assert!(!verify_falcon_finality(
+            Some(&finality_vkey),
+            &wrong_height_message,
+            &cert.signature
+        ));
+    }
+
+    #[test]
+    fn unprovisioned_canister_rejects_vkey_and_certify_final() {
+        std::thread::spawn(|| {
+            let err = vkey().unwrap_err();
+            assert!(err.contains("not provisioned"), "{err}");
+            let (_, proof) = finality_proof();
+            let err = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap_err();
+            assert!(err.contains("not provisioned"), "{err}");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
     fn the_mainnet_threshold_rejects_regtest_work() {
+        setup_test_hedge();
         let (_, proof) = finality_proof();
         let err = block_on(certify_final(proof)).unwrap_err();
         assert_eq!(err, "Input error: insufficient work");
@@ -286,6 +362,7 @@ mod tests {
 
     #[test]
     fn undecodable_input_is_rejected() {
+        setup_test_hedge();
         let (_, mut proof) = finality_proof();
         proof.headers.push(vec![0; 79]);
         let err = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap_err();
@@ -301,9 +378,10 @@ mod tests {
     }
 
     #[test]
-    fn did_file_matches_the_service() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/finality_bitcoin.did");
-        let on_disk = std::fs::read_to_string(path).unwrap_or_default();
-        assert_eq!(on_disk, __export_service());
+    fn candid_interface_matches_did() {
+        assert_eq!(
+            include_str!("../finality_bitcoin.did").trim(),
+            __export_service().trim()
+        );
     }
 }

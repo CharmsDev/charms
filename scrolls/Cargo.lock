@@ -2613,13 +2613,12 @@ dependencies = [
  "bitcoin",
  "candid",
  "charms-client",
- "ed25519-dalek",
+ "finality_falcon",
  "finality_pow",
- "getrandom 0.2.16",
  "hex",
  "ic-cdk",
- "ic-cdk-management-canister 0.3.0",
  "serde",
+ "serde_bytes",
 ]
 
 [[package]]
@@ -2630,13 +2629,13 @@ dependencies = [
  "candid",
  "charms-client",
  "ed25519-dalek",
- "getrandom 0.2.16",
+ "finality_falcon",
  "hex",
  "hex-literal",
  "ic-cdk",
- "ic-cdk-management-canister 0.3.0",
  "mithril-common",
  "serde",
+ "serde_bytes",
  "serde_json",
 ]
 
@@ -2669,14 +2668,13 @@ dependencies = [
  "bitcoin",
  "candid",
  "charms-client",
- "ed25519-dalek",
+ "finality_falcon",
  "finality_pow",
- "getrandom 0.2.16",
  "hex",
  "ic-cdk",
- "ic-cdk-management-canister 0.3.0",
  "scrypt",
  "serde",
+ "serde_bytes",
 ]
 
 [[package]]
@@ -5326,19 +5324,22 @@ dependencies = [
  "alloy-trie",
  "bls12_381",
  "candid",
+ "charms-client",
  "ethereum_ssz",
- "getrandom 0.2.16",
+ "finality_falcon",
  "helios-consensus-core",
  "hex",
  "ic-cdk",
  "ic-cdk-management-canister 0.3.0",
  "ic-cdk-timers",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "sha2 0.9.9",
  "ssz_types",
  "tree_hash",
+ "zeroize",
 ]
 
 [[package]]

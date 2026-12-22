@@ -1,4 +1,4 @@
-// Ed25519 signature over `cardano_finality_message(tx_body_hash)`.
+// Falcon-1024 signature over `cardano_finality_message(tx_body_hash)`.
 type FinalityCert = record { signature : blob; tx_body_hash : blob };
 // A Cardano transaction and the Mithril data proving it final.
 type FinalityProof = record {
@@ -10,13 +10,31 @@ type FinalityProof = record {
   // the genesis certificate.
   certificates : vec text;
 };
+type HedgeError = variant {
+  NotReady;
+  Unauthorized;
+  InvalidArgument : text;
+  DecryptionFailed;
+};
+type HedgeState = variant { AwaitingSecret; Ready; WaitingForProvisioningKey };
+type HedgeStatus = record { state : HedgeState; check_value : opt blob };
+// Optional canister init / post-upgrade arguments configuring the vetKD key name.
+type InitArgs = record {
+  // Override for the ICP vetKD key name (defaults to [`DEFAULT_VETKD_KEY_NAME`]).
+  vetkd_key_name : opt text;
+};
 type Result = variant { Ok; Err : text };
 type Result_1 = variant { Ok : FinalityCert; Err : text };
-type Result_2 = variant { Ok : text; Err : text };
-service : {
+type Result_2 = variant { Ok : HedgeStatus; Err : HedgeError };
+type Result_3 = variant { Ok : blob; Err : HedgeError };
+type Result_4 = variant { Ok : text; Err : text };
+service : (opt InitArgs) -> {
   // Verifies and caches Mithril certificate JSON, for chains too large for one `certify_final`.
   add_certificates : (vec text) -> (Result);
   certify_final : (FinalityProof) -> (Result_1);
+  hedge_status : () -> (Result_2);
   is_verified : (text) -> (bool) query;
-  vkey : () -> (Result_2);
+  provision : (blob) -> (Result_2);
+  provisioning_key : () -> (Result_3);
+  vkey : () -> (Result_4) query;
 }
