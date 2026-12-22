@@ -10,6 +10,7 @@ const COMPILED: &[&str] = &[
     "teevm_canister_id",
     "scrolls_bitcoin_vk",
     "scrolls_litecoin_vk",
+    "scrolls_dogecoin_vk",
     "cardano_vkey_hash",
     "v16_cardano_script",
     "pre_v16_burn_script_hash",

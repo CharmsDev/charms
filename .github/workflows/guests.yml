@@ -7,6 +7,7 @@ on:
       - 'charms-scrolls-guest-common/**'
       - 'charms-scrolls-bitcoin-guest/**'
       - 'charms-scrolls-litecoin-guest/**'
+      - 'charms-scrolls-dogecoin-guest/**'
       - 'charms-cardano-guest/**'
       - 'charms-eth-verifier-guest/**'
       - 'charms-metadata-guest/**'
@@ -54,6 +55,7 @@ jobs:
             charms-scrolls-guest-common
             charms-scrolls-bitcoin-guest
             charms-scrolls-litecoin-guest
+            charms-scrolls-dogecoin-guest
             charms-cardano-guest
             charms-eth-verifier-guest
             charms-metadata-guest
@@ -70,6 +72,7 @@ jobs:
             charms-scrolls-guest-common \
             charms-scrolls-bitcoin-guest \
             charms-scrolls-litecoin-guest \
+            charms-scrolls-dogecoin-guest \
             charms-cardano-guest \
             charms-eth-verifier-guest \
             charms-metadata-guest

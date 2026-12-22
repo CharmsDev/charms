@@ -36,6 +36,7 @@ mod scrolls;
 const SELF_VK: [u8; 32] = [0x16; 32];
 const SCROLLS_BITCOIN_VK: [u8; 32] = [0x5b; 32];
 const SCROLLS_LITECOIN_VK: [u8; 32] = [0x5c; 32];
+const SCROLLS_DOGECOIN_VK: [u8; 32] = [0x5d; 32];
 const ETH_CHAIN_ID: u64 = 1;
 const ETH_CHARMS: [u8; 20] = [0x33; 20];
 
@@ -131,6 +132,7 @@ fn pins() -> Pins {
         test_attestation_key: Some(falcon().1.clone()),
         scrolls_bitcoin_vk: SCROLLS_BITCOIN_VK,
         scrolls_litecoin_vk: SCROLLS_LITECOIN_VK,
+        scrolls_dogecoin_vk: SCROLLS_DOGECOIN_VK,
         cardano_vkey_hash: cardano::vkey_hash(&cardano::cosigner()),
         v16_cardano_script: cardano::v16_script(),
         finality_vkeys: FinalityVkeys {

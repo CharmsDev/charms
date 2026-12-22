@@ -2,20 +2,22 @@
 
 use crate::ScrollsPins;
 use bitcoin::{
-    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, WPubkeyHash, Witness,
+    Amount, CompressedPublicKey, OutPoint, PubkeyHash, ScriptBuf, Sequence, Transaction, TxIn,
+    TxOut, Txid, WPubkeyHash, Witness,
     absolute::LockTime,
     consensus::serialize,
     hashes::Hash,
     key::{Keypair, Secp256k1},
     opcodes::all::OP_RETURN,
     script::{PushBytes, PushBytesBuf},
+    secp256k1::{PublicKey, SecretKey},
     transaction::Version,
 };
 use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
-    bitcoin_tx::{BitcoinTx, SPELL_MARKER, spell_commitment_op_return},
-    scrolls::{ScrollsSpendInput, scrolls_p2tr_script_pubkey},
+    bitcoin_tx::{BitcoinTx, DogecoinTx, SPELL_MARKER, spell_commitment_op_return},
+    scrolls::{ScrollsSpendInput, scrolls_p2pkh_script_pubkey, scrolls_p2tr_script_pubkey},
     tx::{Tx, extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::util;
@@ -149,7 +151,7 @@ pub fn spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
         prevouts: (prevouts.iter())
             .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
             .collect(),
-        scrolls_pubkey: scrolls_key(0x42).x_only_public_key().0.serialize(),
+        scrolls_pubkey: scrolls_key(0x42).x_only_public_key().0.serialize().to_vec(),
         spell: None,
     };
     Spend {
@@ -215,7 +217,7 @@ pub fn spend_commitment_with(creating_tx: Transaction, spell: &NormalizedSpell) 
         prevouts: (prevouts.iter())
             .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
             .collect(),
-        scrolls_pubkey: scrolls_key(0x42).x_only_public_key().0.serialize(),
+        scrolls_pubkey: scrolls_key(0x42).x_only_public_key().0.serialize().to_vec(),
         spell: Some(spell_cbor),
     };
     Spend {
@@ -239,4 +241,155 @@ pub fn spend_commitment() -> Spend {
 pub fn spend() -> Spend {
     let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
     spend_with(creating_tx(vec![spending(funding)]), &empty_spell())
+}
+
+/// teeVM's compressed ECDSA keypair for a Dogecoin Scrolls output being spent.
+pub fn dogecoin_scrolls_key(seed: u8) -> (SecretKey, CompressedPublicKey) {
+    let secp = Secp256k1::new();
+    let secret_key = SecretKey::from_slice(&[seed; 32]).unwrap();
+    let pubkey = CompressedPublicKey(PublicKey::from_secret_key(&secp, &secret_key));
+    (secret_key, pubkey)
+}
+
+/// A Dogecoin transaction spending `input` whose output 0 is the P2PKH Scrolls output of
+/// [`dogecoin_scrolls_key`]`(0x42)`.
+pub fn dogecoin_creating_tx(input: Vec<TxIn>) -> Transaction {
+    let (_, pubkey) = dogecoin_scrolls_key(0x42);
+    Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::ZERO,
+        input,
+        output: vec![TxOut {
+            value: Amount::from_sat(100_000_000),
+            script_pubkey: scrolls_p2pkh_script_pubkey(&pubkey),
+        }],
+    }
+}
+
+/// A Dogecoin P2PKH spend of output 0 of `creating_tx` (input 0) and a user P2PKH output
+/// (input 1), carrying `spell` inline in `OP_RETURN` proven under [`SPELL_VK`].
+pub fn dogecoin_spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+    let (secret_key, public_key) = falcon_key(16);
+    let user = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0);
+    let unsigned = Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            spending(OutPoint::new(creating_tx.compute_txid(), 0)),
+            spending(user),
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(149_000_000),
+            script_pubkey: ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x22; 20])),
+        }],
+    };
+    let committed = extract_spell_for_display(&Tx::Dogecoin(DogecoinTx::Simple(with_spell(
+        unsigned.clone(),
+        spell,
+        &[],
+    ))))
+    .unwrap();
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let mut rng = ChaCha20Rng::seed_from_u64(1);
+    let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
+    let spending_tx = with_spell(unsigned, spell, &proof);
+    let prevouts = vec![
+        creating_tx.output[0].clone(),
+        TxOut {
+            value: Amount::from_sat(50_000_000),
+            script_pubkey: ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()),
+        },
+    ];
+    let (_, scrolls_pk) = dogecoin_scrolls_key(0x42);
+    let input = ScrollsSpendInput {
+        spending_tx: serialize(&spending_tx),
+        input_index: 0,
+        creating_tx: serialize(&creating_tx),
+        prevouts: (prevouts.iter())
+            .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
+            .collect(),
+        scrolls_pubkey: scrolls_pk.to_bytes().to_vec(),
+        spell: None,
+    };
+    Spend {
+        pins: ScrollsPins {
+            spell_vk: SPELL_VK,
+            v16_falcon_pubkey: Some(public_key),
+        },
+        spending_tx,
+        prevouts,
+        input,
+    }
+}
+
+/// A commitment-backed Dogecoin P2PKH spend of output 0 of `creating_tx` (input 0) and a user
+/// P2PKH output (input 1), carrying a 39-byte BLAKE3 `OP_RETURN` commitment and off-chain
+/// `ScrollsSpendInput::spell`.
+pub fn dogecoin_spend_commitment_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+    let (secret_key, public_key) = falcon_key(16);
+    let user = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0);
+    let unsigned = Transaction {
+        version: Version::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![
+            spending(OutPoint::new(creating_tx.compute_txid(), 0)),
+            spending(user),
+        ],
+        output: vec![TxOut {
+            value: Amount::from_sat(149_000_000),
+            script_pubkey: ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x22; 20])),
+        }],
+    };
+    let dummy_cbor = util::write(&(spell, Vec::<u8>::new())).unwrap();
+    let committed = extract_spell_for_display(&Tx::Dogecoin(DogecoinTx::extended(
+        with_spell_commitment(unsigned.clone(), &dummy_cbor),
+        Some(dummy_cbor),
+        None,
+    )))
+    .unwrap();
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let mut rng = ChaCha20Rng::seed_from_u64(1);
+    let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
+    let spell_cbor = util::write(&(spell, proof)).unwrap();
+    let spending_tx = with_spell_commitment(unsigned, &spell_cbor);
+    let prevouts = vec![
+        creating_tx.output[0].clone(),
+        TxOut {
+            value: Amount::from_sat(50_000_000),
+            script_pubkey: ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()),
+        },
+    ];
+    let (_, scrolls_pk) = dogecoin_scrolls_key(0x42);
+    let input = ScrollsSpendInput {
+        spending_tx: serialize(&spending_tx),
+        input_index: 0,
+        creating_tx: serialize(&creating_tx),
+        prevouts: (prevouts.iter())
+            .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
+            .collect(),
+        scrolls_pubkey: scrolls_pk.to_bytes().to_vec(),
+        spell: Some(spell_cbor),
+    };
+    Spend {
+        pins: ScrollsPins {
+            spell_vk: SPELL_VK,
+            v16_falcon_pubkey: Some(public_key),
+        },
+        spending_tx,
+        prevouts,
+        input,
+    }
+}
+
+/// A proven Dogecoin P2PKH spend of a Scrolls output created by an ordinary transaction.
+pub fn dogecoin_spend() -> Spend {
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    dogecoin_spend_with(dogecoin_creating_tx(vec![spending(funding)]), &empty_spell())
+}
+
+/// A proven commitment-backed Dogecoin P2PKH spend of a Scrolls output created by an ordinary
+/// transaction.
+pub fn dogecoin_spend_commitment() -> Spend {
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    dogecoin_spend_commitment_with(dogecoin_creating_tx(vec![spending(funding)]), &empty_spell())
 }
