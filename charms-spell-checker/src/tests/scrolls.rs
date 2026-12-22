@@ -1,11 +1,14 @@
 use super::*;
 use bitcoin::{
-    XOnlyPublicKey,
+    CompressedPublicKey, XOnlyPublicKey,
     key::{Keypair, Secp256k1},
-    secp256k1::SecretKey,
+    secp256k1::{PublicKey, SecretKey},
 };
 use charms_client::{
-    scrolls::{coinbase_utxo_id, scrolls_p2tr_script_pubkey, scrolls_signing_nonce},
+    scrolls::{
+        coinbase_utxo_id, scrolls_p2pkh_script_pubkey, scrolls_p2tr_script_pubkey,
+        scrolls_signing_nonce,
+    },
     tx::Chain,
 };
 use charms_data::NativeOutput;
@@ -188,6 +191,124 @@ fn coinbase_hosted_scroll_outputs_use_the_bip34_height_nonce() {
         ..input
     };
     assert_rejected(&litecoin, "invalid Scrolls key attestation");
+}
+
+fn dogecoin_scrolls_key(seed: u8) -> CompressedPublicKey {
+    let secp = Secp256k1::new();
+    let secret_key = SecretKey::from_slice(&[seed; 32]).unwrap();
+    CompressedPublicKey(PublicKey::from_secret_key(&secp, &secret_key))
+}
+
+fn dogecoin_scrolls_keys(key: &CompressedPublicKey) -> BTreeMap<SignatureScheme, Vec<u8>> {
+    BTreeMap::from([(SignatureScheme::Ecdsa_Secp256k1, key.to_bytes().to_vec())])
+}
+
+fn attest_dogecoin_scrolls_key(
+    scrolls_vk: &[u8; 32],
+    first_input: &UtxoId,
+    vout: u32,
+    key: &CompressedPublicKey,
+) -> PublicKeyAttestation {
+    attest(
+        scrolls_vk,
+        &scrolls_signing_nonce(first_input, vout),
+        dogecoin_scrolls_keys(key),
+    )
+}
+
+fn dogecoin_scroll_input(dest: ScriptBuf) -> SpellProverInput {
+    let source = funding(0xbb);
+    let tx = bitcoin_tx(
+        vec![spending(&utxo(&source, 0))],
+        vec![
+            plain(1_000),
+            TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: dest,
+            },
+        ],
+    );
+    let spell = extract_spell_for_display(&doge(with_spell(tx, &scroll_spell(2, 1), &[]))).unwrap();
+    SpellProverInput {
+        app_input: Some(accept_all_binaries()),
+        v16_pubkey_attestation: None,
+        ..prover_input(spell, vec![doge(source)])
+    }
+}
+
+#[test]
+fn dogecoin_scroll_outputs_need_the_dogecoin_scrolls_vk_and_ecdsa_p2pkh() {
+    let key = dogecoin_scrolls_key(0x42);
+    let input = dogecoin_scroll_input(scrolls_p2pkh_script_pubkey(&key));
+    let first_input = input.spell.tx.ins.as_ref().unwrap()[0].clone();
+    let dogecoin = attest_dogecoin_scrolls_key(&SCROLLS_DOGECOIN_VK, &first_input, 1, &key);
+    check(&with_attestations(&input, &[(1, dogecoin.clone())])).unwrap();
+
+    for wrong_vk in [SCROLLS_BITCOIN_VK, SCROLLS_LITECOIN_VK] {
+        let wrong = attest_dogecoin_scrolls_key(&wrong_vk, &first_input, 1, &key);
+        assert_rejected(
+            &with_attestations(&input, &[(1, wrong)]),
+            "invalid Scrolls key attestation",
+        );
+    }
+
+    let schnorr = attest_scrolls_key(&SCROLLS_DOGECOIN_VK, &first_input, 1, &scrolls_key(0x42));
+    assert_rejected(
+        &with_attestations(&input, &[(1, schnorr)]),
+        "no ecdsa-secp256k1 key attested",
+    );
+
+    let p2tr_input = dogecoin_scroll_input(scrolls_p2tr_script_pubkey(&scrolls_key(0x42)));
+    assert_rejected(
+        &with_attestations(&p2tr_input, &[(1, dogecoin)]),
+        "does not pay",
+    );
+}
+
+#[test]
+fn coinbase_hosted_dogecoin_scroll_outputs_use_the_bip34_height_nonce() {
+    let key = dogecoin_scrolls_key(0x42);
+    let mut spell = scroll_spell(3, 2);
+    spell.tx.ins = Some(vec![coinbase_utxo_id(840_000)]);
+    spell.tx.coins = Some(vec![
+        NativeOutput {
+            amount: 1_000_000_000_000,
+            dest: vec![0x51],
+            content: None,
+        },
+        NativeOutput {
+            amount: 0,
+            dest: vec![0x51],
+            content: None,
+        },
+        NativeOutput {
+            amount: 1_000,
+            dest: scrolls_p2pkh_script_pubkey(&key).to_bytes(),
+            content: None,
+        },
+    ]);
+    let nonce = scrolls_signing_nonce(&coinbase_utxo_id(840_000), 2);
+    let attested = attest(&SCROLLS_DOGECOIN_VK, &nonce, dogecoin_scrolls_keys(&key));
+    let input = SpellProverInput {
+        app_input: Some(accept_all_binaries()),
+        v16_pubkey_attestation: None,
+        scroll_attestations: Some(BTreeMap::from([(2, attested)])),
+        scroll_chain: Some(Chain::Dogecoin),
+        ..prover_input(spell, vec![])
+    };
+    check(&input).unwrap();
+
+    let undeclared = SpellProverInput {
+        scroll_chain: None,
+        ..input.clone()
+    };
+    assert_rejected(&undeclared, "cannot determine the chain");
+
+    let bitcoin = SpellProverInput {
+        scroll_chain: Some(Chain::Bitcoin),
+        ..input
+    };
+    assert_rejected(&bitcoin, "invalid Scrolls key attestation");
 }
 
 fn coinbase(script_sig: &[u8]) -> Transaction {

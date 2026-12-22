@@ -412,6 +412,25 @@ pub mod test_transport {
             Keypair::from_seckey_slice(&Secp256k1::new(), &seed).unwrap()
         }
 
+        pub fn ecdsa_secret_key(
+            vk: &[u8; 32],
+            signing_nonce: &[u8; 32],
+        ) -> bitcoin::secp256k1::SecretKey {
+            let seed = sha2::Sha256::digest([vk.as_slice(), signing_nonce].concat());
+            bitcoin::secp256k1::SecretKey::from_slice(&seed).unwrap()
+        }
+
+        pub fn ecdsa_pubkey(
+            vk: &[u8; 32],
+            signing_nonce: &[u8; 32],
+        ) -> bitcoin::CompressedPublicKey {
+            let sk = Self::ecdsa_secret_key(vk, signing_nonce);
+            bitcoin::CompressedPublicKey(bitcoin::secp256k1::PublicKey::from_secret_key(
+                &Secp256k1::new(),
+                &sk,
+            ))
+        }
+
         pub fn ed25519_key(vk: &[u8; 32]) -> ed25519_dalek::SigningKey {
             ed25519_dalek::SigningKey::from_bytes(&sha2::Sha256::digest(vk).into())
         }
@@ -427,7 +446,9 @@ pub mod test_transport {
                     Self::ed25519_key(vk).verifying_key().to_bytes().to_vec()
                 }
                 SignatureScheme::Fn_Dsa_1024_V0_4_0 => falcon_keypair().1.clone(),
-                SignatureScheme::Ecdsa_Secp256k1 => unimplemented!(),
+                SignatureScheme::Ecdsa_Secp256k1 => {
+                    Self::ecdsa_pubkey(vk, signing_nonce).to_bytes().to_vec()
+                }
             }
         }
 
@@ -453,7 +474,20 @@ pub mod test_transport {
                     sign_falcon_1024(&falcon_keypair().0, message, &mut StdRng::seed_from_u64(1))
                         .unwrap()
                 }
-                SignatureScheme::Ecdsa_Secp256k1 => unimplemented!(),
+                SignatureScheme::Ecdsa_Secp256k1 => {
+                    let digest: [u8; 32] = message.try_into().unwrap();
+                    assert!(
+                        !teevm_core::ecdsa_prehash_is_zero(&digest),
+                        "ECDSA prehash must not be zero"
+                    );
+                    Secp256k1::new()
+                        .sign_ecdsa(
+                            &Message::from_digest(digest),
+                            &Self::ecdsa_secret_key(vk, signing_nonce),
+                        )
+                        .serialize_compact()
+                        .to_vec()
+                }
             }
         }
     }
@@ -541,6 +575,7 @@ pub mod test_transport {
             v16_falcon_pubkey: Some(falcon_keypair().1.clone()),
             scrolls_bitcoin_vk: Some([0x52; 32]),
             scrolls_litecoin_vk: Some([0x53; 32]),
+            scrolls_dogecoin_vk: Some([0x58; 32]),
             cardano_vk: Some([0x54; 32]),
             cardano_vkey: Some(cardano_vkey),
             cardano_vkey_hash: Some(*pallas_crypto::hash::Hasher::<224>::hash(&cardano_vkey)),

@@ -1,7 +1,9 @@
 //! AE10: how each module may and may not be deployed.
 
-use bitcoin::key::XOnlyPublicKey;
+use std::collections::BTreeSet;
+
 use candid::Principal;
+use charms_client::scrolls::{ScrollsPubkey, verify_ecdsa_low_s};
 use charms_data::util;
 use serde_bytes::ByteBuf;
 use teevm_core::{
@@ -11,7 +13,7 @@ use teevm_pocket_tests::{guests::with_custom_section, teevm::TeeVm};
 
 use crate::{
     fixtures::{EthVerifierInput, schnorr},
-    flows::{SCHNORR, flows, verify_bip340},
+    flows::{ECDSA, SCHNORR, flows, verify_bip340},
     world::{DevKey, World, assert_refused_because, outcome, world},
 };
 
@@ -32,10 +34,14 @@ fn version_of(teevm: &TeeVm, vk: &[u8; 32]) -> u32 {
     }
 }
 
-/// `public_keys(vk, nonce, {schnorr})` as an x-only key.
-fn schnorr_key(w: &World, teevm: &TeeVm, vk: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
-    let (key, _) = w.attested_key(teevm, vk, nonce, SCHNORR);
-    key.try_into().unwrap()
+fn runtime_key(
+    w: &World,
+    teevm: &TeeVm,
+    vk: &[u8; 32],
+    nonce: &[u8; 32],
+    scheme: SignatureScheme,
+) -> Vec<u8> {
+    w.attested_key(teevm, vk, nonce, scheme).0
 }
 
 #[test]
@@ -69,15 +75,17 @@ fn f6_replacement_keeps_each_guests_vk_and_runtime_keys() {
     let teevm = w.teevm();
     let bitcoin_scroll = &f.bitcoin_spend.inputs[0];
     let litecoin_scroll = &f.litecoin_spend.inputs[0];
-    let guests: [(&str, &DevKey, &Vec<u8>, [u8; 32]); 4] = [
-        ("scrolls-bitcoin", &w.dev.scrolls_bitcoin, &w.guests.scrolls_bitcoin, bitcoin_scroll.signing_nonce),
-        ("scrolls-litecoin", &w.dev.scrolls_litecoin, &w.guests.scrolls_litecoin, litecoin_scroll.signing_nonce),
-        ("eth-verifier", &w.dev.eth_verifier, &w.guests.eth_verifier, [0; 32]),
-        ("metadata", &w.dev.metadata, &w.guests.metadata, [0; 32]),
+    let dogecoin_scroll = &f.dogecoin_spend.inputs[0];
+    let guests: [(&str, &DevKey, &Vec<u8>, [u8; 32], SignatureScheme); 5] = [
+        ("scrolls-bitcoin", &w.dev.scrolls_bitcoin, &w.guests.scrolls_bitcoin, bitcoin_scroll.signing_nonce, SCHNORR),
+        ("scrolls-litecoin", &w.dev.scrolls_litecoin, &w.guests.scrolls_litecoin, litecoin_scroll.signing_nonce, SCHNORR),
+        ("scrolls-dogecoin", &w.dev.scrolls_dogecoin, &w.guests.scrolls_dogecoin, dogecoin_scroll.signing_nonce, ECDSA),
+        ("eth-verifier", &w.dev.eth_verifier, &w.guests.eth_verifier, [0; 32], SCHNORR),
+        ("metadata", &w.dev.metadata, &w.guests.metadata, [0; 32], SCHNORR),
     ];
-    for (name, dev, original, nonce) in guests {
+    for (name, dev, original, nonce, scheme) in guests {
         let vk = dev.vk();
-        let runtime_key = schnorr_key(w, &teevm, &vk, &nonce);
+        let initial_key = runtime_key(w, &teevm, &vk, &nonce, scheme);
         assert_eq!(version_of(&teevm, &vk), 1, "{name} starts at version 1");
 
         let equal = with_custom_section(original, SECTION, b"equal version");
@@ -85,34 +93,56 @@ fn f6_replacement_keeps_each_guests_vk_and_runtime_keys() {
         let deployed = teevm.deploy(w.user, &equal, &vk, Some(signed)).unwrap();
         assert_eq!(deployed.vk.as_slice(), vk);
         assert_eq!(version_of(&teevm, &vk), 1);
-        assert_eq!(schnorr_key(w, &teevm, &vk, &nonce), runtime_key, "{name}");
+        assert_eq!(runtime_key(w, &teevm, &vk, &nonce, scheme), initial_key, "{name}");
 
         let higher = with_custom_section(original, SECTION, b"higher version");
         let signed = dev.sign(2, &higher, Some(module_hash(&equal)));
         let deployed = teevm.deploy(w.user, &higher, &vk, Some(signed)).unwrap();
         assert_eq!(deployed.vk.as_slice(), vk);
         assert_eq!(version_of(&teevm, &vk), 2);
-        assert_eq!(schnorr_key(w, &teevm, &vk, &nonce), runtime_key, "{name}");
+        assert_eq!(runtime_key(w, &teevm, &vk, &nonce, scheme), initial_key, "{name}");
     }
-    assert_eq!(bitcoin_scroll.pubkey, XOnlyPublicKey::from_slice(&schnorr_key(w, &teevm, &w.dev.scrolls_bitcoin.vk(), &bitcoin_scroll.signing_nonce)).unwrap());
-    assert_eq!(w.eth_verifier_pubkey, schnorr_key(w, &teevm, &w.dev.eth_verifier.vk(), &[0; 32]));
-    assert_eq!(w.metadata_pubkey, schnorr_key(w, &teevm, &w.dev.metadata.vk(), &[0; 32]));
+    assert_eq!(
+        bitcoin_scroll.pubkey.to_bytes(),
+        runtime_key(w, &teevm, &w.dev.scrolls_bitcoin.vk(), &bitcoin_scroll.signing_nonce, SCHNORR),
+    );
+    assert_eq!(
+        dogecoin_scroll.pubkey.to_bytes(),
+        runtime_key(w, &teevm, &w.dev.scrolls_dogecoin.vk(), &dogecoin_scroll.signing_nonce, ECDSA),
+    );
+    assert_eq!(
+        w.eth_verifier_pubkey.as_slice(),
+        runtime_key(w, &teevm, &w.dev.eth_verifier.vk(), &[0; 32], SCHNORR).as_slice(),
+    );
+    assert_eq!(
+        w.metadata_pubkey.as_slice(),
+        runtime_key(w, &teevm, &w.dev.metadata.vk(), &[0; 32], SCHNORR).as_slice(),
+    );
 
     // The replaced guests still verify proofs under the pinned SPELL_VK and V16_FALCON_PUBKEY.
     for (dev, scroll) in [
         (&w.dev.scrolls_bitcoin, bitcoin_scroll),
         (&w.dev.scrolls_litecoin, litecoin_scroll),
+        (&w.dev.scrolls_dogecoin, dogecoin_scroll),
     ] {
+        let scheme = scroll.pubkey.scheme();
         let run = teevm.run(
             w.user,
             &dev.vk(),
             &scroll.stdin,
-            schnorr(),
+            BTreeSet::from([scheme]),
             scroll.signing_nonce,
             Some(scroll.sighash.to_vec()),
         );
-        let signature = &run.result.unwrap().signatures[&SCHNORR];
-        assert!(verify_bip340(&scroll.pubkey.serialize(), &scroll.sighash, signature));
+        let signature: [u8; 64] = run.result.unwrap().signatures[&scheme].to_vec().try_into().unwrap();
+        match scroll.pubkey {
+            ScrollsPubkey::Schnorr(pk) => {
+                assert!(verify_bip340(&pk.serialize(), &scroll.sighash, &signature));
+            }
+            ScrollsPubkey::Ecdsa(pk) => {
+                assert!(verify_ecdsa_low_s(&pk, &scroll.sighash, &signature));
+            }
+        }
     }
     let ethereum = &f.ethereum;
     let stdin = util::write(&ethereum.stdin).unwrap();
@@ -203,6 +233,7 @@ fn chain_guests_refuse_an_unsigned_deploy() {
     for (dev, wasm) in [
         (&w.dev.scrolls_bitcoin, &w.guests.scrolls_bitcoin),
         (&w.dev.scrolls_litecoin, &w.guests.scrolls_litecoin),
+        (&w.dev.scrolls_dogecoin, &w.guests.scrolls_dogecoin),
         (&w.dev.cardano, &w.guests.cardano),
         (&w.dev.eth_verifier, &w.guests.eth_verifier),
         (&w.dev.metadata, &w.guests.metadata),

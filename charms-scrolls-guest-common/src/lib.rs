@@ -1,19 +1,20 @@
-//! Spend verification shared by the Bitcoin and Litecoin Scrolls teeVM guests. A guest outputs
-//! the Tapscript sighash of one Scrolls input once the spending transaction carries a v16 spell
-//! proven under the pinned `(SPELL_VK, V16_FALCON_PUBKEY)`.
+//! Spend verification shared by the Bitcoin, Litecoin, and Dogecoin Scrolls teeVM guests. A guest
+//! outputs the spending sighash of one Scrolls input (Tapscript for Bitcoin and Litecoin, legacy
+//! P2PKH `SIGHASH_ALL` for Dogecoin) once the spending transaction carries a v16 spell proven
+//! under the pinned `(SPELL_VK, V16_FALCON_PUBKEY)`.
 
 #![warn(missing_docs)]
 
 use anyhow::{Context, ensure};
-use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, XOnlyPublicKey, consensus::deserialize};
+use bitcoin::{
+    Amount, CompressedPublicKey, ScriptBuf, Transaction, TxOut, XOnlyPublicKey,
+    consensus::deserialize,
+};
 use charms_client::{
     CURRENT_VERSION,
-    bitcoin_tx::{BitcoinTx, LitecoinTx, UtxoChain, UtxoTx},
+    bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx, UtxoChain, UtxoTx},
     pins::V16DeploymentPins,
-    scrolls::{
-        ScrollsSpendInput, extract_coinbase_height, scrolls_p2tr_script_pubkey,
-        scrolls_tapscript_sighash,
-    },
+    scrolls::{ScrollsPubkey, ScrollsSpendInput, extract_coinbase_height},
     tx::VerificationPins,
 };
 use charms_data::util;
@@ -29,6 +30,8 @@ pub enum ScrollsChain {
     Bitcoin,
     /// Litecoin Scrolls outputs and transactions.
     Litecoin,
+    /// Dogecoin Scrolls outputs and transactions.
+    Dogecoin,
 }
 
 /// v16's spell-checker. Unset pins fail closed.
@@ -50,8 +53,9 @@ impl ScrollsPins {
     }
 }
 
-/// Decodes [`ScrollsSpendInput`], verifies the spend, and returns the 32 B Tapscript sighash
-/// (`TapSighashType::Default`) of the Scrolls input.
+/// Decodes [`ScrollsSpendInput`], verifies the spend, and returns the 32 B spending sighash of
+/// the Scrolls input (`TapSighashType::Default` for Bitcoin and Litecoin, legacy P2PKH
+/// `SIGHASH_ALL` for Dogecoin).
 pub fn verify_and_sighash(
     stdin: &[u8],
     pins: &ScrollsPins,
@@ -108,11 +112,34 @@ pub fn verify_and_sighash(
         "prevouts[{index}] is not the output the Scrolls input spends"
     );
 
-    let pubkey =
-        XOnlyPublicKey::from_slice(&input.scrolls_pubkey).context("invalid scrolls_pubkey")?;
+    let pubkey = match chain {
+        ScrollsChain::Bitcoin | ScrollsChain::Litecoin => {
+            XOnlyPublicKey::from_slice(&input.scrolls_pubkey)
+                .map(ScrollsPubkey::Schnorr)
+                .context("invalid scrolls_pubkey")?
+        }
+        ScrollsChain::Dogecoin => {
+            ensure!(
+                input.scrolls_pubkey.len() == 33,
+                "invalid scrolls_pubkey: expected 33 compressed SEC1 bytes, got {}",
+                input.scrolls_pubkey.len()
+            );
+            CompressedPublicKey::from_slice(&input.scrolls_pubkey)
+                .map(ScrollsPubkey::Ecdsa)
+                .context("invalid scrolls_pubkey")?
+        }
+    };
+    let output_mismatch = match pubkey {
+        ScrollsPubkey::Schnorr(_) => {
+            "the Scrolls input does not pay the Taproot output of scrolls_pubkey"
+        }
+        ScrollsPubkey::Ecdsa(_) => {
+            "the Scrolls input does not pay the P2PKH output of scrolls_pubkey"
+        }
+    };
     ensure!(
-        prevouts[index].script_pubkey == scrolls_p2tr_script_pubkey(&pubkey),
-        "the Scrolls input does not pay the Taproot output of scrolls_pubkey"
+        prevouts[index].script_pubkey == pubkey.script_pubkey(),
+        "{output_mismatch}"
     );
 
     match (chain, input.spell) {
@@ -136,14 +163,25 @@ pub fn verify_and_sighash(
             pins,
             falcon_pubkey,
         )?,
+        (ScrollsChain::Dogecoin, Some(spell)) => verify_op_return_v16_spell(
+            &DogecoinTx::extended(spending_tx.clone(), Some(spell), None),
+            pins,
+            falcon_pubkey,
+        )?,
+        (ScrollsChain::Dogecoin, None) => verify_op_return_v16_spell(
+            &DogecoinTx::Simple(spending_tx.clone()),
+            pins,
+            falcon_pubkey,
+        )?,
     }
 
-    scrolls_tapscript_sighash(&spending_tx, index, &prevouts, &pubkey)
+    pubkey.sighash(&spending_tx, index, &prevouts)
 }
 
-/// BIP-341 `TapSighashType::Default` commits to outputs (`OP_RETURN`) but never to witness data,
-/// so Scrolls must reject witness-hosted spells and accept only `OP_RETURN` spells (inline or
-/// 32-byte BLAKE3 commitment matched against `Extended.spell`).
+/// Both BIP-341 `TapSighashType::Default` and legacy `SIGHASH_ALL` commit to outputs
+/// (`OP_RETURN`) but never to witness data, so Scrolls must reject witness-hosted spells and
+/// accept only `OP_RETURN` spells (inline or 32-byte BLAKE3 commitment matched against
+/// `Extended.spell`).
 fn verify_op_return_v16_spell<C: UtxoChain>(
     tx: &UtxoTx<C>,
     pins: &ScrollsPins,

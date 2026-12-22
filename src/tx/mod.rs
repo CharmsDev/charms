@@ -1,10 +1,10 @@
 use charms_client::{NormalizedSpell, tx::Tx};
 
-/// Bitcoin and Litecoin transaction construction.
+/// Bitcoin, Litecoin, and Dogecoin transaction construction.
 pub mod bitcoin_tx;
 /// v16 Cardano transaction construction.
 pub mod cardano_tx;
-/// Bitcoin and Litecoin Scrolls outputs and spends.
+/// Bitcoin, Litecoin, and Dogecoin Scrolls outputs and spends.
 pub mod scrolls_bitcoin;
 
 /// The spell `tx` carries, once its proof verifies under this build's pins.

@@ -42,6 +42,9 @@ fn a_v16_proof_verifies_on_bitcoin_and_the_same_bytes_verify_on_litecoin() {
     for proven in [&f.litecoin_creation, &f.litecoin_spend.proven] {
         assert_eq!(verifies(w, ltc(proven.tx.clone())).unwrap(), proven.input.spell);
     }
+    for proven in [&f.dogecoin_creation, &f.dogecoin_spend.proven] {
+        assert_eq!(verifies(w, doge(proven.tx.clone())).unwrap(), proven.input.spell);
+    }
 
     let mut moved = f.transfer.tx.clone();
     moved.output[0].value += bitcoin::Amount::from_sat(1);

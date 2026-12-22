@@ -42,13 +42,14 @@ test-all: test test-component test-guests test-scrolls test-ethereum test-cardan
 [group: 'test']
 test-component: build-component (_rust "--locked" "--test" "show_spell_absent" "--" "--ignored")
 
-# Seven guest workspaces.
+# Eight guest workspaces.
 [group: 'test']
 test-guests: \
     (_rust "--locked" "--manifest-path" "charms-spell-checker/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "charms-scrolls-guest-common/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "charms-scrolls-bitcoin-guest/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "charms-scrolls-litecoin-guest/Cargo.toml") \
+    (_rust "--locked" "--manifest-path" "charms-scrolls-dogecoin-guest/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "charms-cardano-guest/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "charms-eth-verifier-guest/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "charms-metadata-guest/Cargo.toml")
@@ -190,7 +191,7 @@ uninstall:
         "$HOME/.cargo/bin/charms-package-name"
     rm -rf "$HOME/.cargo/bin/charms-app-template"
 
-# Seven teeVM guest modules. Fails when a module is over 10 MiB.
+# Eight teeVM guest modules. Fails when a module is over 10 MiB.
 [group: 'build']
 build-guests:
     charms-spell-checker/build-guests.sh

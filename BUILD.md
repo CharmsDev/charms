@@ -52,7 +52,7 @@ npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms.was
 # Host the verifier component in JavaScript. Same jco and Node 26 JSPI requirement.
 npx @bytecodealliance/jco@1.44.0 transpile target/wasm32-wasip3/debug/charms_verifier.wasm -o dist/charms-verifier --name charms-verifier
 
-# Build the seven teeVM guest modules into target/teevm-guests/ (fails over the 10 MiB cap)
+# Build the eight teeVM guest modules into target/teevm-guests/ (fails over the 10 MiB cap)
 charms-spell-checker/build-guests.sh
 
 # Test one guest crate (each guest crate is its own Cargo workspace)
@@ -117,11 +117,12 @@ The teeVM guest crates sit outside the root workspace. Each one has its own `Car
 | `charms-spell-checker` | `SPELL_VK` | Immutable (`signed: None`), signs with `Fn_Dsa_1024_V0_4_0` | Verifies a spell and its `prev_txs` recursively, then prints CBOR `(spell_vk, spell)` |
 | `charms-scrolls-bitcoin-guest` | `SCROLLS_BITCOIN_VK` | Developer-signed, updatable | Verifies a Bitcoin Scrolls spend and prints the Tapscript sighash |
 | `charms-scrolls-litecoin-guest` | `SCROLLS_LITECOIN_VK` | Developer-signed, updatable | Same as Bitcoin, for Litecoin |
+| `charms-scrolls-dogecoin-guest` | `SCROLLS_DOGECOIN_VK` | Developer-signed, updatable | Verifies a Dogecoin Scrolls spend and prints the legacy P2PKH `SIGHASH_ALL` digest |
 | `charms-cardano-guest` (`charms-cardano-guest`, `charms-cardano-guest-stub`) | `CARDANO_VK` | Developer-signed, updatable | Verifies a Cardano transaction body and prints its hash. The stub is the trapping version 1 bootstrap |
 | `charms-eth-verifier-guest` | `ETH_VERIFIER_VK` | Developer-signed, updatable | Verifies a v16 proof and prints the `CharmsApply` digest |
 | `charms-metadata-guest` | `METADATA_VK` | Developer-signed, updatable | Verifies a Bitcoin finality certificate and a reference NFT and prints the `Charms.setMetadata` digest |
 
-`charms-scrolls-guest-common` holds the Scrolls logic that the Bitcoin and Litecoin guests share. Each guest's `build.rs` compiles in only the pins it uses, so a module's VK changes only when one of its own pins changes. An unset pin compiles to a sentinel that the guest rejects.
+`charms-scrolls-guest-common` holds the Scrolls logic that the Bitcoin, Litecoin, and Dogecoin guests share. Each guest's `build.rs` compiles in only the pins it uses, so a module's VK changes only when one of its own pins changes. An unset pin compiles to a sentinel that the guest rejects.
 
 Other directories:
 
@@ -157,7 +158,7 @@ Other directories:
 
 - An immutable module's VK is `BLAKE3(decompressed wasm)`.
 - A developer-signed module's VK is `BLAKE3(scheme_id || dev_pubkey)`. A replacement signs `BLAKE3(u32be(version) || new_hash || previous_hash)` and keeps the VK and every derived runtime key.
-- The five chain guests use five distinct developer keys, so their VKs differ.
+- The six chain guests use six distinct developer keys, so their VKs differ.
 - Every chain guest pins v16's one `(SPELL_VK, V16_FALCON_PUBKEY)` pair for the life of v16.
 
 **Proof pipeline**:

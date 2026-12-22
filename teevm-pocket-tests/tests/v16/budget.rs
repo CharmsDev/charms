@@ -3,7 +3,8 @@
 use teevm_pocket_tests::teevm::MAX_RUN_INSTRUCTIONS;
 
 use crate::flows::{
-    CARDANO, ETH_VERIFIER, METADATA, SCROLLS_BITCOIN, SCROLLS_LITECOIN, SPELL_CHECKER, flows,
+    CARDANO, ETH_VERIFIER, METADATA, SCROLLS_BITCOIN, SCROLLS_DOGECOIN, SCROLLS_LITECOIN,
+    SPELL_CHECKER, flows,
 };
 
 #[test]
@@ -17,7 +18,15 @@ fn every_guest_runs_within_the_instruction_cap() {
         let share = 100.0 * m.instructions as f64 / cap;
         println!("{:<32} {:<52} {:>16} {:>8.3}%", m.guest, m.scenario, m.instructions, share);
     }
-    for guest in [SPELL_CHECKER, SCROLLS_BITCOIN, SCROLLS_LITECOIN, CARDANO, ETH_VERIFIER, METADATA] {
+    for guest in [
+        SPELL_CHECKER,
+        SCROLLS_BITCOIN,
+        SCROLLS_LITECOIN,
+        SCROLLS_DOGECOIN,
+        CARDANO,
+        ETH_VERIFIER,
+        METADATA,
+    ] {
         let worst = (measurements.iter())
             .filter(|m| m.guest == guest)
             .map(|m| m.instructions)

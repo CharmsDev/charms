@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the six teeVM guests for wasm32-wasip1 and copy the modules to target/teevm-guests.
+# Build the seven teeVM guests (eight modules) for wasm32-wasip1 and copy the modules to target/teevm-guests.
 # Deployment pins come from the environment (see charms-client's V16DeploymentPins::from_env);
 # an unset pin is compiled in as a fail-closed sentinel.
 set -euo pipefail
@@ -20,6 +20,7 @@ guests=(
   charms-spell-checker:charms-spell-checker
   charms-scrolls-bitcoin-guest:charms-scrolls-bitcoin-guest
   charms-scrolls-litecoin-guest:charms-scrolls-litecoin-guest
+  charms-scrolls-dogecoin-guest:charms-scrolls-dogecoin-guest
   charms-cardano-guest:charms-cardano-guest
   charms-cardano-guest:charms-cardano-guest-stub
   charms-eth-verifier-guest:charms-eth-verifier-guest
