@@ -28,6 +28,10 @@ const DOMAIN: &[u8] = b"charms/ethereum/finality/v1";
 /// Helios light-client store for Ethereum mainnet.
 pub type Store = LightClientStore<MainnetConsensusSpec>;
 
+fn default_vetkd_key_name() -> String {
+    finality_falcon::DEFAULT_VETKD_KEY_NAME.to_string()
+}
+
 /// Deploy-time Ethereum endpoints and Charms contract pins.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chain {
@@ -45,6 +49,9 @@ pub struct Chain {
     pub beam_source_slot: u64,
     /// Weak-subjectivity window in epochs.
     pub ws_period_epochs: u64,
+    /// ICP vetKD key name used to derive the hedged Falcon-1024 signing key.
+    #[serde(default = "default_vetkd_key_name")]
+    pub vetkd_key_name: String,
 }
 
 /// One cached finality signature, tagged with the beacon header it was issued under.
@@ -54,7 +61,7 @@ pub struct SignatureRecord {
     pub eth_tx_id: [u8; 32],
     /// Beacon header root current when the signature was issued.
     pub header: [u8; 32],
-    /// Ed25519 signature bytes.
+    /// Falcon-1024 signature bytes.
     pub signature: Vec<u8>,
 }
 
@@ -140,6 +147,14 @@ impl SignatureCache {
         if signed_header == current {
             self.by_tx.insert(eth_tx_id, signature);
         }
+    }
+
+    pub(crate) fn retain_signature_len(&mut self, len: usize) {
+        self.by_tx.retain(|_, signature| signature.len() == len);
+        if self.by_tx.is_empty() {
+            self.header = None;
+        }
+        self.pending.retain(|record| record.signature.len() == len);
     }
 
     pub(crate) fn export_current(&self) -> Option<CurrentSignatures> {
@@ -237,8 +252,6 @@ pub struct Persisted {
     pub chain: Chain,
     /// Light-client store after a checkpoint. `None` until [`reset_checkpoint`].
     pub store: Option<Store>,
-    /// Cached Schnorr public key. `None` until the management canister returns it.
-    pub public_key: Option<Vec<u8>>,
     /// Finality signatures for the current beacon header.
     #[serde(default)]
     pub signatures: SignatureCache,
@@ -702,20 +715,21 @@ mod tests {
         let mut cache = SignatureCache::empty();
         let old = [2u8; 32];
         let new = [3u8; 32];
-        cache.remember(&old, &old, [1; 32], vec![9; 64]);
-        cache.remember(&old, &old, [4; 32], vec![8; 64]);
+        let sig_len = finality_falcon::SIGNATURE_LEN;
+        cache.remember(&old, &old, [1; 32], vec![9; sig_len]);
+        cache.remember(&old, &old, [4; 32], vec![8; sig_len]);
         assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get(&[1; 32], &old).unwrap(), vec![9; 64]);
+        assert_eq!(cache.get(&[1; 32], &old).unwrap(), vec![9; sig_len]);
 
-        cache.remember(&new, &old, [1; 32], vec![7; 64]);
+        cache.remember(&new, &old, [1; 32], vec![7; sig_len]);
         assert_eq!(cache.len(), 0);
         assert!(cache.get(&[1; 32], &old).is_none());
         assert!(cache.get(&[4; 32], &old).is_none());
         assert!(cache.get(&[1; 32], &new).is_none());
 
-        cache.remember(&new, &new, [1; 32], vec![6; 64]);
+        cache.remember(&new, &new, [1; 32], vec![6; sig_len]);
         assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(&[1; 32], &new).unwrap(), vec![6; 64]);
+        assert_eq!(cache.get(&[1; 32], &new).unwrap(), vec![6; sig_len]);
         assert!(cache.get(&[4; 32], &new).is_none());
     }
 
@@ -733,6 +747,7 @@ mod tests {
 
     #[test]
     fn store_json_keeps_the_finalized_slot() {
+        let sig_len = finality_falcon::SIGNATURE_LEN;
         let mut store = Store::default();
         store.finalized_header.beacon_mut().slot = 99;
         let persisted = Persisted {
@@ -744,36 +759,54 @@ mod tests {
                 proxy_code_hash: [3; 32],
                 beam_source_slot: 7,
                 ws_period_epochs: 3532,
+                vetkd_key_name: finality_falcon::DEFAULT_VETKD_KEY_NAME.into(),
             },
             store: Some(store),
-            public_key: Some(vec![4; 32]),
             signatures: {
                 let mut cache = SignatureCache::empty();
-                cache.remember(&[6; 32], &[6; 32], [5; 32], vec![7; 64]);
+                cache.remember(&[6; 32], &[6; 32], [5; 32], vec![7; sig_len]);
                 cache
             },
         };
         let bytes = serde_json::to_vec(&persisted).unwrap();
         let back: Persisted = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(back.store.unwrap().finalized_header.beacon().slot, 99);
-        assert_eq!(back.public_key.unwrap(), vec![4; 32]);
         assert_eq!(back.chain.beam_source_slot, 7);
+        assert_eq!(
+            back.chain.vetkd_key_name,
+            finality_falcon::DEFAULT_VETKD_KEY_NAME
+        );
         assert_eq!(back.signatures, persisted.signatures);
+
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         value.as_object_mut().unwrap().remove("signatures");
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("public_key".into(), serde_json::json!(vec![4u8; 32]));
+        value
+            .get_mut("chain")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("vetkd_key_name");
         let older: Persisted = serde_json::from_value(value).unwrap();
         assert!(older.signatures.is_empty());
+        assert_eq!(
+            older.chain.vetkd_key_name,
+            finality_falcon::DEFAULT_VETKD_KEY_NAME
+        );
 
         let legacy = vec![
             SignatureRecord {
                 eth_tx_id: [5; 32],
                 header: [6; 32],
-                signature: vec![7; 64],
+                signature: vec![7; sig_len],
             },
             SignatureRecord {
                 eth_tx_id: [8; 32],
                 header: [9; 32],
-                signature: vec![1; 64],
+                signature: vec![1; sig_len],
             },
         ];
         let mut loaded: SignatureCache =
@@ -781,7 +814,7 @@ mod tests {
         assert_eq!(loaded.len(), 0);
         loaded.retain_current(Some([6; 32]));
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(&[5; 32], &[6; 32]).unwrap(), vec![7; 64]);
+        assert_eq!(loaded.get(&[5; 32], &[6; 32]).unwrap(), vec![7; sig_len]);
         let kept: Vec<SignatureRecord> =
             serde_json::from_slice(&serde_json::to_vec(&loaded).unwrap()).unwrap();
         assert_eq!(kept.len(), 1);

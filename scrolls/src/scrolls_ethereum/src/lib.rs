@@ -1,7 +1,7 @@
 //! ICP canister that certifies Ethereum beam finality with a beacon light client.
 //!
-//! `certify_final` signs the Ethereum finality message after a light-client check
-//! and a proof of `beamSourceAt`.
+//! `certify_final` signs the Ethereum finality message with hedged Falcon-1024 after a
+//! light-client check and a proof of `beamSourceAt`.
 
 #![warn(missing_docs)]
 
@@ -13,22 +13,25 @@ mod trie;
 mod consensus_fixture;
 
 use candid::{CandidType, Deserialize};
-use getrandom::register_custom_getrandom;
+use finality_falcon::{
+    DEFAULT_VETKD_KEY_NAME, FinalityChain, FinalityHedgeStore, FinalitySigner, HedgeStatusResult,
+    ProvisionResult, ProvisioningKeyResult, validate_vetkd_key_name,
+};
 use ic_cdk_management_canister::{
-    HttpMethod, HttpRequest, HttpRequestResult, SchnorrAlgorithm, SchnorrKeyId,
-    SignWithSchnorrArgs, TransformArgs, cost_sign_with_schnorr, schnorr_public_key,
-    sign_with_schnorr, transform_context_from_query,
+    HttpMethod, HttpRequest, HttpRequestResult, TransformArgs, transform_context_from_query,
 };
 use light::{
     Chain, Persisted, execution_block_hash, finality_payload, needs_period_update,
     period_of_finalized_header, stored_period, update_payloads, update_period_to_fetch,
 };
 use serde::Serialize;
-use std::{cell::RefCell, time::Duration};
+use serde_bytes::ByteBuf;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 use trie::{ERC1967_SLOT, ExecProofs, StorageProof, mapping_key};
 
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const SIGN_CYCLES_FEE: u128 = 5_000_000_000;
 
 thread_local! {
     static STATE: RefCell<Persisted> = const {
@@ -41,12 +44,28 @@ thread_local! {
                 proxy_code_hash: [0; 32],
                 beam_source_slot: 0,
                 ws_period_epochs: 1,
+                vetkd_key_name: String::new(),
             },
             store: None,
-            public_key: None,
             signatures: light::SignatureCache::empty(),
         })
     };
+    static SIGNER: Rc<FinalitySigner> = Rc::new(FinalitySigner::new());
+}
+
+fn signer() -> Rc<FinalitySigner> {
+    SIGNER.with(Rc::clone)
+}
+
+fn vetkd_key_name() -> String {
+    STATE.with(|state| {
+        let name = &state.borrow().chain.vetkd_key_name;
+        if name.is_empty() {
+            DEFAULT_VETKD_KEY_NAME.to_string()
+        } else {
+            name.clone()
+        }
+    })
 }
 
 #[derive(CandidType, Deserialize, Clone)]
@@ -58,6 +77,7 @@ struct DeployConfig {
     proxy_code_hash: Vec<u8>,
     beam_source_slot: u64,
     ws_period_epochs: u64,
+    vetkd_key_name: Option<String>,
 }
 
 #[derive(CandidType, Deserialize, Clone)]
@@ -88,7 +108,6 @@ fn init(config: DeployConfig) {
     STATE.with(|state| state.borrow_mut().chain = chain);
     let state = snapshot();
     stable::save_all(&state, &mut stable::IcStable).unwrap_or_else(|e| ic_cdk::trap(&e));
-    schedule_key(Duration::ZERO);
     schedule_daily();
 }
 
@@ -101,19 +120,50 @@ fn post_upgrade(config: Option<DeployConfig>) {
     if let Some(config) = config {
         persisted.chain = parse_config(config).unwrap_or_else(|e| ic_cdk::trap(&e));
     }
+    let key_name_changed = before.chain.vetkd_key_name != persisted.chain.vetkd_key_name;
+    if key_name_changed {
+        persisted.signatures = light::SignatureCache::empty();
+    }
     align_signatures(&mut persisted);
     if legacy {
         stable::save_all(&persisted, &mut stable::IcStable).unwrap_or_else(|e| ic_cdk::trap(&e));
     } else {
         stable::flush(&before, &persisted, &mut stable::IcStable)
             .unwrap_or_else(|e| ic_cdk::trap(&e));
+        if key_name_changed {
+            stable::EthHedgeStore
+                .clear_cached_public_key()
+                .unwrap_or_else(|e| ic_cdk::trap(&e));
+        }
     }
-    let missing_key = persisted.public_key.is_none();
     STATE.with(|state| *state.borrow_mut() = persisted);
-    if missing_key {
-        schedule_key(Duration::ZERO);
+    if FinalitySigner::is_ready(&stable::EthHedgeStore) {
+        schedule_warmup();
     }
     schedule_daily();
+}
+
+#[ic_cdk::update]
+async fn provisioning_key() -> ProvisioningKeyResult {
+    FinalitySigner::provisioning_key().await
+}
+
+#[ic_cdk::update]
+async fn provision(sealed: ByteBuf) -> ProvisionResult {
+    let key_name = vetkd_key_name();
+    signer()
+        .provision(
+            &stable::EthHedgeStore,
+            &key_name,
+            FinalityChain::Ethereum,
+            &sealed,
+        )
+        .await
+}
+
+#[ic_cdk::update]
+fn hedge_status() -> HedgeStatusResult {
+    FinalitySigner::hedge_status(&stable::EthHedgeStore)
 }
 
 #[ic_cdk::update]
@@ -148,13 +198,10 @@ fn set_ws_period(epochs: u64) -> Result<(), String> {
 
 #[ic_cdk::query]
 fn finality_public_key() -> Vec<u8> {
-    STATE.with(|state| {
-        state
-            .borrow()
-            .public_key
-            .clone()
-            .unwrap_or_else(|| ic_cdk::trap("finality public key is not available yet"))
-    })
+    let key_name = vetkd_key_name();
+    signer()
+        .public_key_query(&stable::EthHedgeStore, &key_name)
+        .unwrap_or_else(|e| ic_cdk::trap(&e))
 }
 
 #[ic_cdk::query]
@@ -188,6 +235,7 @@ async fn certify_final(
     {
         return Err("Input error: at most one light client update".into());
     }
+    FinalitySigner::require_ready(&stable::EthHedgeStore)?;
     admit_fetches(proofs.is_some())?;
     let supplied_update = proofs
         .as_ref()
@@ -276,6 +324,10 @@ fn parse_config(config: DeployConfig) -> Result<Chain, String> {
     if config.ws_period_epochs == 0 {
         return Err("Input error: ws_period_epochs must be non-zero".into());
     }
+    let vetkd_key_name = match config.vetkd_key_name {
+        Some(name) => validate_vetkd_key_name(&name).map_err(|e| format!("Input error: {e}"))?,
+        None => DEFAULT_VETKD_KEY_NAME.to_string(),
+    };
     Ok(Chain {
         beacon_api: config.beacon_api.trim_end_matches('/').to_string(),
         execution_api: config.execution_api.trim_end_matches('/').to_string(),
@@ -284,6 +336,7 @@ fn parse_config(config: DeployConfig) -> Result<Chain, String> {
         proxy_code_hash: fixed::<32>(config.proxy_code_hash, "proxy_code_hash")?,
         beam_source_slot: config.beam_source_slot,
         ws_period_epochs: config.ws_period_epochs,
+        vetkd_key_name,
     })
 }
 
@@ -321,24 +374,23 @@ fn schedule_daily() {
     });
 }
 
-fn schedule_key(delay: Duration) {
-    ic_cdk_timers::set_timer(delay, async move {
-        match fetch_public_key().await {
-            Ok(key) => {
-                let before = snapshot();
-                STATE.with(|state| state.borrow_mut().public_key = Some(key));
-                commit(&before);
-            }
-            Err(e) => {
-                ic_cdk::println!("finality public key fetch failed: {e}");
-                let next = if delay.is_zero() {
-                    Duration::from_secs(1)
-                } else {
-                    delay.saturating_mul(2).min(Duration::from_secs(3600))
-                };
-                schedule_key(next);
-            }
+fn schedule_warmup() {
+    finality_falcon::schedule_warmup(Duration::ZERO, || async {
+        if !FinalitySigner::is_ready(&stable::EthHedgeStore) {
+            return Ok(());
         }
+        let key_name = vetkd_key_name();
+        if signer().has_cached_keypair(&stable::EthHedgeStore, &key_name) {
+            return Ok(());
+        }
+        if let Err(e) = signer()
+            .ensure_keypair(&stable::EthHedgeStore, &key_name, FinalityChain::Ethereum)
+            .await
+        {
+            ic_cdk::println!("finality key warmup failed: {e}");
+            return Err(e);
+        }
+        Ok(())
     });
 }
 
@@ -622,19 +674,8 @@ fn http_ok(response: HttpRequestResult) -> Result<Vec<u8>, String> {
     }
 }
 
-async fn fetch_public_key() -> Result<Vec<u8>, String> {
-    let args = ic_cdk_management_canister::SchnorrPublicKeyArgs {
-        canister_id: None,
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-    };
-    let result = schnorr_public_key(&args)
-        .await
-        .map_err(|e| format!("System error: Schnorr public key: {e}"))?;
-    Ok(result.public_key)
-}
-
 async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u8>, String> {
+    FinalitySigner::require_ready(&stable::EthHedgeStore)?;
     let header = STATE
         .with(|state| {
             state
@@ -648,13 +689,23 @@ async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u
     {
         return Ok(signature);
     }
-    let quote = signature_quote(&message)?;
-    let cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), quote)?;
+    let cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
     let accepted = ic_cdk::api::msg_cycles_accept(cycles);
     if accepted < cycles {
         return Err("Input error: could not accept cycles for signing".into());
     }
-    let signature = sign_message(&message).await?;
+    let key_name = vetkd_key_name();
+    let signature = signer()
+        .sign(
+            &stable::EthHedgeStore,
+            &key_name,
+            FinalityChain::Ethereum,
+            &message,
+        )
+        .await?;
+    if signature.len() != finality_falcon::SIGNATURE_LEN {
+        return Err("System error: signature length".into());
+    }
     let before = snapshot();
     STATE.with(|state| {
         let state = &mut *state.borrow_mut();
@@ -688,51 +739,6 @@ fn commit(before: &Persisted) {
     });
 }
 
-fn signature_quote(message: &[u8; 32]) -> Result<u128, String> {
-    cost_sign_with_schnorr(&schnorr_args(message))
-        .map_err(|e| format!("System error: signature cost: {e}"))
-}
-
-async fn sign_message(message: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let result = sign_with_schnorr(&schnorr_args(message))
-        .await
-        .map_err(|e| format!("System error: signing: {e}"))?;
-    if result.signature.len() != 64 {
-        return Err("System error: signature length".into());
-    }
-    Ok(result.signature)
-}
-
-fn schnorr_args(message: &[u8; 32]) -> SignWithSchnorrArgs {
-    SignWithSchnorrArgs {
-        message: message.to_vec(),
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-        aux: None,
-    }
-}
-
-fn derivation_path() -> Vec<Vec<u8>> {
-    vec![
-        b"scrolls".to_vec(),
-        b"ethereum".to_vec(),
-        b"finality".to_vec(),
-    ]
-}
-
-fn key_id() -> SchnorrKeyId {
-    SchnorrKeyId {
-        algorithm: SchnorrAlgorithm::Ed25519,
-        name: "key_1".into(),
-    }
-}
-
-register_custom_getrandom!(custom_getrandom);
-
-fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
-}
-
 ::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
 
 /// Pointer to a C string of this canister's Candid interface.
@@ -743,9 +749,29 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 }
 
 #[cfg(test)]
-mod candid_export {
+mod tests {
+    use charms_client::{
+        ethereum_tx::finality_message as client_ethereum_finality_message,
+        finality::verify_falcon_finality,
+    };
+
+    use super::*;
+
+    fn sample_config(vetkd_key_name: Option<String>) -> DeployConfig {
+        DeployConfig {
+            beacon_api: "https://beacon.example/".into(),
+            execution_api: "https://execution.example/".into(),
+            charms: vec![0x11; 20],
+            implementation: vec![0x22; 20],
+            proxy_code_hash: vec![0x33; 32],
+            beam_source_slot: 7,
+            ws_period_epochs: 3532,
+            vetkd_key_name,
+        }
+    }
+
     #[test]
-    fn did_file_matches_the_service() {
+    fn candid_interface_matches_did() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scrolls_ethereum.did");
         let on_disk = std::fs::read_to_string(path).unwrap();
         assert_eq!(on_disk, super::__export_service());
@@ -756,5 +782,54 @@ mod candid_export {
         let src = include_str!("lib.rs");
         let hook = ["pre", "_upgrade"].concat();
         assert!(!src.contains(&hook), "upgrade hook is still present");
+    }
+
+    #[test]
+    fn parse_config_defaults_and_validates_vetkd_key_name() {
+        let default_chain = parse_config(sample_config(None)).unwrap();
+        assert_eq!(default_chain.vetkd_key_name, DEFAULT_VETKD_KEY_NAME);
+
+        let custom_chain = parse_config(sample_config(Some("test_key_1".into()))).unwrap();
+        assert_eq!(custom_chain.vetkd_key_name, "test_key_1");
+
+        assert!(parse_config(sample_config(Some(String::new()))).is_err());
+        assert!(parse_config(sample_config(Some("key 1".into()))).is_err());
+    }
+
+    #[test]
+    fn falcon_finality_signature_verifies_with_charms_client() {
+        let charms = [0x11u8; 20];
+        let eth_tx_id = [0x22u8; 32];
+        let message = light::finality_message(&charms, &eth_tx_id);
+        let client_message = client_ethereum_finality_message(light::CHAIN_ID, &charms, &eth_tx_id);
+        assert_eq!(message, client_message);
+
+        let seed0 = [0x33u8; 32];
+        let hedge = [0x44u8; 32];
+        let raw_rand = [0x55u8; 32];
+        let (public_key, signature) =
+            finality_falcon::sign_from_parts(&seed0, &hedge, &message, &raw_rand).unwrap();
+
+        assert_eq!(public_key.len(), finality_falcon::PUBLIC_KEY_LEN);
+        assert_eq!(signature.len(), finality_falcon::SIGNATURE_LEN);
+        assert!(verify_falcon_finality(
+            Some(&public_key),
+            &client_message,
+            &signature
+        ));
+
+        let wrong_message = client_ethereum_finality_message(light::CHAIN_ID, &charms, &[0x99; 32]);
+        assert!(!verify_falcon_finality(
+            Some(&public_key),
+            &wrong_message,
+            &signature
+        ));
+        let mut tampered = signature;
+        tampered[0] ^= 1;
+        assert!(!verify_falcon_finality(
+            Some(&public_key),
+            &client_message,
+            &tampered
+        ));
     }
 }
