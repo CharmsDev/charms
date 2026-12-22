@@ -108,16 +108,18 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          cache-workspaces: scrolls
+          cache-workspaces: |
+            scrolls
+            scrolls/src/charms_blobs/pocket-tests
           target: wasm32-unknown-unknown
           # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
           rustflags: ''
           build-warnings: warn
 
-      - name: Test charms_metadata, scrolls_ethereum, and the finality canisters
+      - name: Test charms_metadata, charms_blobs, scrolls_ethereum, and the finality canisters
         run: >-
           cargo test --locked --manifest-path scrolls/Cargo.toml
-          -p charms_metadata -p scrolls_ethereum
+          -p charms_metadata -p charms_blobs -p scrolls_ethereum
           -p finality_bitcoin -p finality_litecoin -p finality_cardano
 
       # dfx 0.30.1's Rust builder runs this command from the scrolls workspace
@@ -129,6 +131,16 @@ jobs:
           env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID
           cargo build --target wasm32-unknown-unknown --release
           --manifest-path scrolls/Cargo.toml -p scrolls_bitcoin --locked
+
+      - name: Build the charms_blobs wasm
+        run: >-
+          cargo build --target wasm32-unknown-unknown --release
+          --manifest-path scrolls/Cargo.toml -p charms_blobs --locked
+
+      - name: Run charms_blobs PocketIC integration tests
+        env:
+          CHARMS_BLOBS_WASM: scrolls/target/wasm32-unknown-unknown/release/charms_blobs.wasm
+        run: cargo test --locked --manifest-path scrolls/src/charms_blobs/pocket-tests/Cargo.toml
 
       - name: Build the finality canister wasm
         run: >-

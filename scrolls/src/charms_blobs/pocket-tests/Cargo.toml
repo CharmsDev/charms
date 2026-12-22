@@ -1,0 +1,19 @@
+[package]
+name = "charms-blobs-pocket-tests"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Standalone workspace so `scrolls/Cargo.toml`'s `[patch.crates-io]` stubs do not affect PocketIC.
+[workspace]
+
+[dev-dependencies]
+blake3 = "1.8.9"
+candid = "0.10.42"
+hex = "0.4.3"
+ic-http-certification = "4.0.2"
+pocket-ic = "16.1.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"
+wat = "1.264.0"
