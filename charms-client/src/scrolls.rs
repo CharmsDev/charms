@@ -564,22 +564,84 @@ mod tests {
 
     #[test]
     fn spend_input_round_trips_through_cbor() {
-        for pubkey in [vec![7u8; 32], vec![2u8; 33]] {
-            for spell in [None, Some(vec![0xaa, 0xbb, 0xcc])] {
-                let input = ScrollsSpendInput {
-                    spending_tx: vec![1, 2, 3],
-                    input_index: 1,
-                    creating_tx: vec![4, 5],
-                    prevouts: vec![(10_000, vec![0x51, 0x20])],
-                    scrolls_pubkey: pubkey.clone(),
-                    spell,
-                };
-                let bytes = charms_data::util::write(&input).unwrap();
-                assert_eq!(
-                    charms_data::util::read::<ScrollsSpendInput, _>(bytes.as_slice()).unwrap(),
-                    input
-                );
-            }
+        #[serde_as]
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct LegacySchnorrScrollsSpendInput {
+            #[serde_as(as = "Bytes")]
+            spending_tx: Vec<u8>,
+            input_index: u32,
+            #[serde_as(as = "Bytes")]
+            creating_tx: Vec<u8>,
+            #[serde_as(as = "Vec<(_, Bytes)>")]
+            prevouts: Vec<(u64, Vec<u8>)>,
+            #[serde_as(as = "Bytes")]
+            scrolls_pubkey: [u8; 32],
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde_as(as = "Option<Bytes>")]
+            spell: Option<Vec<u8>>,
+        }
+
+        let legacy_cbor_without_spell = hex!(
+            "a56b7370656e64696e675f7478430102036b696e7075745f696e646578016b6372656174696e675f747842\
+             040568707265766f75747381821927104251206e7363726f6c6c735f7075626b6579582007070707070707\
+             07070707070707070707070707070707070707070707070707"
+        );
+        let legacy_cbor_with_spell = hex!(
+            "a66b7370656e64696e675f7478430102036b696e7075745f696e646578016b6372656174696e675f747842\
+             040568707265766f75747381821927104251206e7363726f6c6c735f7075626b6579582007070707070707\
+             07070707070707070707070707070707070707070707070707657370656c6c43aabbcc"
+        );
+
+        for (spell, expected_legacy_bytes) in [
+            (None, legacy_cbor_without_spell.as_slice()),
+            (Some(vec![0xaa, 0xbb, 0xcc]), legacy_cbor_with_spell.as_slice()),
+        ] {
+            let legacy = LegacySchnorrScrollsSpendInput {
+                spending_tx: vec![1, 2, 3],
+                input_index: 1,
+                creating_tx: vec![4, 5],
+                prevouts: vec![(10_000, vec![0x51, 0x20])],
+                scrolls_pubkey: [7; 32],
+                spell: spell.clone(),
+            };
+            let legacy_bytes = charms_data::util::write(&legacy).unwrap();
+            assert_eq!(legacy_bytes.as_slice(), expected_legacy_bytes);
+
+            let input = ScrollsSpendInput {
+                spending_tx: vec![1, 2, 3],
+                input_index: 1,
+                creating_tx: vec![4, 5],
+                prevouts: vec![(10_000, vec![0x51, 0x20])],
+                scrolls_pubkey: vec![7u8; 32],
+                spell,
+            };
+            let new_bytes = charms_data::util::write(&input).unwrap();
+            assert_eq!(new_bytes, legacy_bytes);
+            assert_eq!(
+                charms_data::util::read::<ScrollsSpendInput, _>(expected_legacy_bytes).unwrap(),
+                input
+            );
+            assert_eq!(
+                charms_data::util::read::<LegacySchnorrScrollsSpendInput, _>(new_bytes.as_slice())
+                    .unwrap(),
+                legacy
+            );
+        }
+
+        for spell in [None, Some(vec![0xaa, 0xbb, 0xcc])] {
+            let input = ScrollsSpendInput {
+                spending_tx: vec![1, 2, 3],
+                input_index: 1,
+                creating_tx: vec![4, 5],
+                prevouts: vec![(10_000, vec![0x51, 0x20])],
+                scrolls_pubkey: vec![2u8; 33],
+                spell,
+            };
+            let bytes = charms_data::util::write(&input).unwrap();
+            assert_eq!(
+                charms_data::util::read::<ScrollsSpendInput, _>(bytes.as_slice()).unwrap(),
+                input
+            );
         }
     }
 

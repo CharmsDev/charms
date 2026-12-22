@@ -22,6 +22,17 @@ use teevm_core::SignatureScheme;
 /// Maximum Scrolls `public_keys` lookups a single prove request may trigger.
 pub const MAX_SCROLLS_LOOKUPS: usize = 64;
 
+fn optional_scrolls_vk(pins: &V16DeploymentPins, chain: Chain) -> anyhow::Result<Option<[u8; 32]>> {
+    match chain {
+        Chain::Bitcoin => Ok(pins.scrolls_bitcoin_vk),
+        Chain::Litecoin => Ok(pins.scrolls_litecoin_vk),
+        Chain::Dogecoin => Ok(pins.scrolls_dogecoin_vk),
+        Chain::Cardano | Chain::Ethereum => {
+            bail!("{} has no Scrolls outputs", chain.as_ref())
+        }
+    }
+}
+
 /// The pinned Scrolls module VK for `chain`.
 pub fn scrolls_vk(pins: &V16DeploymentPins, chain: Chain) -> anyhow::Result<[u8; 32]> {
     match chain {
@@ -126,6 +137,9 @@ pub async fn detect_scrolls_inputs<T: TeeVmTransport>(
         tx.input.len()
     );
     let scheme = scrolls_scheme(chain)?;
+    let Some(vk) = optional_scrolls_vk(pins, chain)? else {
+        return Ok(BTreeMap::new());
+    };
     let mut detected = BTreeMap::new();
     let mut keys_by_nonce: BTreeMap<[u8; 32], ScrollsPubkey> = BTreeMap::new();
     for (index, tx_in) in tx.input.iter().enumerate() {
@@ -154,11 +168,7 @@ pub async fn detect_scrolls_inputs<T: TeeVmTransport>(
             Some(&cached) => cached,
             None => {
                 let attestation = transport
-                    .public_keys(
-                        &scrolls_vk(pins, chain)?,
-                        &signing_nonce,
-                        BTreeSet::from([scheme]),
-                    )
+                    .public_keys(&vk, &signing_nonce, BTreeSet::from([scheme]))
                     .await?;
                 let key = attested_key(&attestation, scheme)?;
                 keys_by_nonce.insert(signing_nonce, key);
@@ -822,5 +832,37 @@ mod tests {
         assert_eq!(err.to_string(), "SCROLLS_BITCOIN_VK is not pinned");
         let err = scrolls_vk(&V16DeploymentPins::default(), Chain::Dogecoin).unwrap_err();
         assert_eq!(err.to_string(), "SCROLLS_DOGECOIN_VK is not pinned");
+    }
+
+    #[tokio::test]
+    async fn detect_scrolls_inputs_skips_when_scrolls_vk_is_unpinned() {
+        let teevm = FakeTeeVm::new(&[]);
+        let p2pkh = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([0x11; 20]));
+        let creator = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&[UtxoId(TxId([0x21; 32]), 0)]),
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000_000),
+                script_pubkey: p2pkh,
+            }],
+        };
+        let creator = Tx::Dogecoin(charms_client::bitcoin_tx::DogecoinTx::Simple(creator));
+        let spending = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&[UtxoId(creator.tx_id(), 0)]),
+            output: vec![],
+        };
+        let prev_txs = by_txid(&[creator]);
+
+        let mut pins = pins();
+        pins.scrolls_dogecoin_vk = None;
+        let detected =
+            detect_scrolls_inputs(&teevm, &pins, Chain::Dogecoin, &spending, &prev_txs)
+                .await
+                .unwrap();
+        assert!(detected.is_empty());
+        assert!(teevm.calls.lock().unwrap().is_empty());
     }
 }

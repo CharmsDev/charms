@@ -1306,4 +1306,62 @@ app_public_inputs: {}
             "{calls:?}"
         );
     }
+
+    #[tokio::test]
+    async fn ordinary_dogecoin_spell_proves_when_scrolls_vk_is_unpinned() {
+        let mut pins = pins();
+        pins.scrolls_dogecoin_vk = None;
+        let prover = ProveSpellTxImpl::new(
+            TeeVmSpellProver::new(FakeTeeVm::new(pins.teevm_canister_id()), pins.clone())
+                .with_test_attestation_key(
+                    crate::spell::prove::test_transport::falcon_keypair()
+                        .1
+                        .clone(),
+                ),
+        );
+
+        let user_funding = dogecoin_tx(
+            spending([0x46; 32], 0),
+            TxOut {
+                value: Amount::from_sat(20_000_000),
+                script_pubkey: doge_p2pkh(0x46),
+            },
+        );
+        let first_input = UtxoId(user_funding.tx_id(), 0);
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![first_input.clone()]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 5_000_000,
+            dest: doge_p2pkh(0x47).to_bytes(),
+            content: None,
+        }]);
+        let mut req = request(spell.clone(), vec![user_funding.clone()], Chain::Dogecoin);
+        req.change_address = doge_change_address(0x48);
+        req.fee_rate = 1.0;
+
+        let txs = prover.prove_spell_tx(req).await.unwrap();
+        let [Tx::Dogecoin(tx)] = txs.as_slice() else {
+            panic!("one Dogecoin transaction: {txs:?}");
+        };
+        assert!(tx.inner().input[0].script_sig.is_empty());
+        assert!(
+            prover
+                .prover
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call.0 != "public_keys")
+        );
+
+        spell.tx.scrolls = Some(BTreeSet::from([0]));
+        spell.tx.coins.as_mut().unwrap()[0].dest.clear();
+        let mut scroll_req = request(spell, vec![user_funding], Chain::Dogecoin);
+        scroll_req.change_address = doge_change_address(0x48);
+        scroll_req.fee_rate = 1.0;
+        let err = prover.prove_spell_tx(scroll_req).await.unwrap_err();
+        assert_eq!(err.to_string(), "SCROLLS_DOGECOIN_VK is not pinned");
+    }
 }
