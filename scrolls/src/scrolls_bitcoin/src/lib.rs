@@ -993,16 +993,16 @@ fn check_fee(
 ) -> anyhow::Result<()> {
     let expected_fee_script_pubkey = configured_fee_script_pubkey(network);
 
-    let fee: u64 = tx
+    let fee = tx
         .output
         .iter()
-        .filter(|&o| o.script_pubkey == expected_fee_script_pubkey)
-        .map(|o| o.value.to_sat())
-        .sum();
+        .filter(|o| o.script_pubkey == expected_fee_script_pubkey)
+        .try_fold(0u128, |acc, o| acc.checked_add(u128::from(o.value.to_sat())))
+        .ok_or_else(|| anyhow!("Input error: fee output sum overflow"))?;
 
     let inputs_count = signable_inputs(tx);
 
-    let expected_fee = compute_expected_fee(inputs_count, prev_txs, tx);
+    let expected_fee = compute_expected_fee(inputs_count, prev_txs, tx)?;
 
     ensure!(fee >= expected_fee, "Input error: insufficient fee");
     Ok(())
@@ -1012,22 +1012,40 @@ fn compute_expected_fee(
     inputs_count: usize,
     prev_txs: &BTreeMap<Txid, Transaction>,
     tx: &Transaction,
-) -> u64 {
-    let input_sats: u64 = tx.input[..]
-        .iter()
-        .map(|tx_in| {
-            let out_point = tx_in.previous_output;
-            prev_txs[&out_point.txid].output[out_point.vout as usize]
-                .value
-                .to_sat()
-        })
-        .sum();
-    // Use saturating arithmetic to prevent overflow
-    input_sats
-        .saturating_mul(CONFIG.fee_basis_points)
-        .saturating_div(10000)
-        .saturating_add(CONFIG.fee_per_input.saturating_mul(inputs_count as u64))
-        .saturating_add(CONFIG.fixed_cost)
+) -> anyhow::Result<u128> {
+    let input_sats = tx.input.iter().try_fold(0u128, |acc, tx_in| {
+        let out_point = tx_in.previous_output;
+        let prev_tx = prev_txs
+            .get(&out_point.txid)
+            .ok_or_else(|| anyhow!("Input error: missing prev_tx for txid: {}", out_point.txid))?;
+        let tx_out = prev_tx
+            .output
+            .get(out_point.vout as usize)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Input error: prev_tx for txid: {} missing output with index: {}",
+                    out_point.txid,
+                    out_point.vout
+                )
+            })?;
+        acc.checked_add(u128::from(tx_out.value.to_sat()))
+            .ok_or_else(|| anyhow!("Input error: input sum overflow"))
+    })?;
+
+    let variable_fee = input_sats
+        .checked_mul(u128::from(CONFIG.fee_basis_points))
+        .ok_or_else(|| anyhow!("Input error: fee calculation overflow"))?
+        / 10_000;
+    let inputs_count_u128 = u128::try_from(inputs_count)
+        .map_err(|_| anyhow!("Input error: input count overflow"))?;
+    let per_input_fee = u128::from(CONFIG.fee_per_input)
+        .checked_mul(inputs_count_u128)
+        .ok_or_else(|| anyhow!("Input error: fee calculation overflow"))?;
+
+    variable_fee
+        .checked_add(per_input_fee)
+        .and_then(|sum| sum.checked_add(u128::from(CONFIG.fixed_cost)))
+        .ok_or_else(|| anyhow!("Input error: fee calculation overflow"))
 }
 
 fn signable_inputs(tx: &Transaction) -> usize {
@@ -1231,9 +1249,17 @@ fn txid_to_tx(
 
 #[cfg(test)]
 mod tests {
-    use super::{addresses_impl, is_tx_already_exists_error};
+    use super::{
+        addresses_impl, check_fee, compute_expected_fee, configured_fee_script_pubkey,
+        is_tx_already_exists_error,
+    };
+    use bitcoin::{
+        Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+        absolute::LockTime, transaction::Version,
+    };
     use charms_data::{TxId, UtxoId, is_null_outpoint};
     use std::{
+        collections::BTreeMap,
         future::Future,
         pin::pin,
         task::{Context, Poll, Waker},
@@ -1291,6 +1317,68 @@ mod tests {
     fn rejects_broad_already_exists_substring_without_rpc_code() {
         let body = "UTXO already exists in set";
         assert!(!is_tx_already_exists_error(400, body));
+    }
+
+    #[test]
+    fn check_fee_handles_sums_exceeding_u64_max_without_overflow() {
+        let prev_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: ScriptBuf::new(),
+                },
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: ScriptBuf::new(),
+                },
+            ],
+        };
+        let prev_txid = prev_tx.compute_txid();
+        let mut prev_txs = BTreeMap::new();
+        prev_txs.insert(prev_txid, prev_tx);
+
+        let fee_spk = configured_fee_script_pubkey(Network::Bitcoin);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint {
+                        txid: prev_txid,
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                },
+                TxIn {
+                    previous_output: OutPoint {
+                        txid: prev_txid,
+                        vout: 1,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: fee_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: fee_spk,
+                },
+            ],
+        };
+
+        let expected = compute_expected_fee(tx.input.len(), &prev_txs, &tx).unwrap();
+        assert!(expected > 0);
+        assert!(check_fee(Network::Bitcoin, &prev_txs, &tx).is_ok());
     }
 }
 

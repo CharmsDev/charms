@@ -22,7 +22,7 @@ use charms_client::{
         EthereumTx, PlaceholderRequest, V16_METADATA_VERSION_BIT, eth_verifier_digest,
         metadata_v16_digest, plan_placeholder, record_with_proof,
     },
-    finality::bitcoin_finality_message,
+    finality::{FinalityCert, bitcoin_finality_message},
     scrolls::{
         ScrollsSpendInput, coinbase_utxo_id, scrolls_p2tr_script_pubkey, scrolls_signing_nonce,
         scrolls_signing_nonce_from_creating_tx, scrolls_tapscript_sighash, scrolls_witness,
@@ -45,7 +45,6 @@ use cml_chain::{
 };
 use teevm_core::SignatureScheme;
 use cml_core::serialization::RawBytesEncoding;
-use ed25519_dalek::Signer;
 use teevm_pocket_tests::teevm::{Run, TeeVm};
 
 use crate::{
@@ -189,6 +188,7 @@ pub fn scrolls_stdin(
             .map(|out| (out.value.to_sat(), out.script_pubkey.to_bytes()))
             .collect(),
         scrolls_pubkey: pubkey.serialize(),
+        spell: None,
     })
     .unwrap()
 }
@@ -231,11 +231,14 @@ pub fn verify_bip340(pubkey: &[u8; 32], digest: &[u8; 32], signature: &[u8]) -> 
 /// `tx` with a Bitcoin finality certificate for `block_height` from the test finality key.
 pub fn certified(tx: Transaction, block_height: u64) -> BitcoinTx {
     let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), block_height);
-    BitcoinTx::WithFinalityCert {
+    BitcoinTx::extended(
         tx,
-        block_height,
-        signature: finality_key(BITCOIN_FINALITY).sign(&message).to_bytes(),
-    }
+        None,
+        Some(FinalityCert {
+            block_height,
+            signature: sign_finality(BITCOIN_FINALITY, &message),
+        }),
+    )
 }
 
 pub fn signature_bytes<const N: usize>(run: &Run, scheme: SignatureScheme) -> [u8; N] {

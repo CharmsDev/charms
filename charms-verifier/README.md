@@ -2,7 +2,7 @@
 
 Extract a spell from a chain transaction and verify it. The crate builds as an `rlib` for Rust callers and as a `wasm32-wasip3` component for browsers and Node.
 
-Default features verify released v0 to v15 Groth16 proofs (`pre-v16-groth16`) and compile the Litecoin scrypt header-chain checker (`spv`). Pass `--no-default-features` to leave those checks out.
+Default features verify released v0 to v15 Groth16 proofs (`pre-v16-groth16`). Pass `--no-default-features` to leave those checks out.
 
 This crate does not prove spells. Proving is the `charms` component calling teeVM.
 

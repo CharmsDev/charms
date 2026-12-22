@@ -3,7 +3,7 @@
 use crate::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, V15,
     attestation::FALCON_1024_SIG_LEN,
-    finality::verify_ed25519_finality,
+    finality::{FinalityCert, verify_falcon_finality},
     tx::{self, EnchantedTx, Tx, VerificationPins},
     utxo_id_hash_with_nonce,
 };
@@ -71,11 +71,10 @@ pub struct EthereumTx {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde_as(as = "Option<IfIsHumanReadable<Hex>>")]
     pub salt: Option<[u8; 32]>,
-    /// Ed25519 signature from `scrolls_ethereum`. Absent on a record that is not final.
-    /// Omitted from CBOR when empty, so an existing envelope still decodes.
+    /// Falcon-1024 finality certificate from the Ethereum finality canister. Absent on a record
+    /// that is not final. Omitted from CBOR when empty, so an existing envelope still decodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde_as(as = "Option<IfIsHumanReadable<Hex, serde_with::Bytes>>")]
-    pub signature: Option<[u8; 64]>,
+    pub finality: Option<FinalityCert>,
     /// Creating records of a native spell's inputs. Empty on other paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_sources: Vec<InputSource>,
@@ -108,20 +107,20 @@ pub struct Opening {
     pub pins: BTreeMap<B32, VersionedApp>,
 }
 
-/// Chain, Charms proxy, and Ed25519 key a finality signature is checked against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Chain, Charms proxy, and Falcon-1024 key a finality certificate is checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EthereumFinality {
-    /// Ed25519 verification key. All zeros never verifies.
-    pub vkey: [u8; 32],
-    /// Ethereum chain id the signature is bound to.
+    /// Falcon-1024 verification key. `None` never verifies.
+    pub vkey: Option<Vec<u8>>,
+    /// Ethereum chain id the certificate is bound to.
     pub chain_id: u64,
-    /// Charms proxy address the signature is bound to. All zeros never verifies.
+    /// Charms proxy address the certificate is bound to. All zeros never verifies.
     pub charms: [u8; 20],
 }
 
 /// Production Ethereum finality pin: mainnet chain id 1 and the deployed Charms proxy.
 pub const ETHEREUM_FINALITY: EthereumFinality = EthereumFinality {
-    vkey: hex!("864bdfb6bbfc5497e23314caab4accda88f6adb34c7e33b278961a6f5c9d2514"),
+    vkey: None,
     chain_id: 1,
     charms: hex!("7f7ab9224782de7a20e89e6fc0de52ff6b48d8f0"),
 };
@@ -367,7 +366,7 @@ pub fn plan_native(spell: &NormalizedSpell, prev: &[Tx]) -> anyhow::Result<Nativ
         spell_vk: None,
         caller: None,
         salt: None,
-        signature: None,
+        finality: None,
         input_sources: sources,
     };
     let call = transact_call(&record)?;
@@ -870,8 +869,8 @@ impl EnchantedTx for EthereumTx {
     }
 
     fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool {
-        self.signature.is_some_and(|signature| {
-            signature_proves_final(self, &signature, &pins.finality_vkeys.ethereum)
+        self.finality.as_ref().is_some_and(|finality| {
+            signature_proves_final(self, finality, &pins.finality_vkeys.ethereum)
         })
     }
 }
@@ -888,21 +887,21 @@ pub fn finality_message(chain_id: u64, charms: &[u8; 20], eth_tx_id: &[u8; 32]) 
     hasher.finalize().into()
 }
 
-/// True when `signature` is an Ed25519 signature of [`finality_message`] under `params`.
-/// A zero verification key or a zero Charms address is unset and is not final.
+/// True when `finality` carries a Falcon-1024 signature of [`finality_message`] under `params`.
+/// A `None` verification key or a zero Charms address is unset and is not final.
 pub fn signature_proves_final(
     tx: &EthereumTx,
-    signature: &[u8; 64],
+    finality: &FinalityCert,
     params: &EthereumFinality,
 ) -> bool {
-    if params.vkey == [0u8; 32] || params.charms == [0u8; 20] {
+    if params.charms == [0u8; 20] {
         return false;
     }
     if tx.chain_id != params.chain_id || tx.charms != params.charms {
         return false;
     }
     let message = finality_message(tx.chain_id, &tx.charms, &tx.eth_tx_id());
-    verify_ed25519_finality(&params.vkey, &message, signature)
+    verify_falcon_finality(params.vkey.as_deref(), &message, &finality.signature)
 }
 
 /// What `ETH_VERIFIER_VK` signs and `CharmsApply._verifyProof` checks:
@@ -1061,7 +1060,7 @@ pub fn record_with_proof(
         spell_vk: Some(spell_vk),
         caller: None,
         salt: None,
-        signature: None,
+        finality: None,
         input_sources: Vec::new(),
     })
 }
@@ -1083,7 +1082,7 @@ pub fn plan_placeholder(
         spell_vk: None,
         caller: Some(request.caller),
         salt: Some(request.salt),
-        signature: None,
+        finality: None,
         input_sources: Vec::new(),
     };
     let tx_id = record.tx_id();
@@ -1797,7 +1796,7 @@ app_public_inputs: {}
             spell_vk: None,
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
         };
         let err = record.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
@@ -1818,7 +1817,7 @@ app_public_inputs: {}
             spell_vk: None,
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
         };
         let err = record.extract_and_verify_spell(&[0u8; 32]).unwrap_err();
@@ -2191,7 +2190,7 @@ app_public_inputs: {}
             spell_vk: Some([0; 32]),
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
         }
     }
@@ -2497,7 +2496,7 @@ app_public_inputs: {}
             spell_vk: None,
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
         }
     }
@@ -2521,20 +2520,21 @@ app_public_inputs: {}
             spell_vk: None,
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: vec![source_of(creator)],
         }
     }
 
     #[test]
     fn a_bitcoin_spell_claims_a_proof_free_ethereum_beam_out() {
+        use crate::attestation::test_support::{keygen_falcon_1024, sign_falcon_1024};
         use crate::{BeamSource, utxo_id_hash_with_nonce};
         use bitcoin::absolute::LockTime;
         use bitcoin::hashes::Hash;
         use bitcoin::{
             Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
         };
-        use ed25519_dalek::{Signer, SigningKey};
+        use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
         let charms = [0x33; 20];
         let creator = creator_record(8_000, [0x44; 20], [9; 32], charms);
@@ -2573,15 +2573,15 @@ app_public_inputs: {}
         assert!(plan.call.data.starts_with("0x27485a93"));
         assert_eq!(plan.call.value, "0");
 
-        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let mut rng = ChaCha20Rng::seed_from_u64(707);
+        let (sk, pk) = keygen_falcon_1024(&mut rng);
         let message = finality_message(beam.chain_id, &beam.charms, &beam.eth_tx_id());
-        let signature = signing.sign(&message).to_bytes();
-        assert!(!signature_proves_final(
-            &beam,
-            &signature,
-            &ETHEREUM_FINALITY
-        ));
-        beam.signature = Some(signature);
+        let cert = FinalityCert {
+            block_height: 20_000_000,
+            signature: sign_falcon_1024(&sk, &message, &mut rng).unwrap(),
+        };
+        assert!(!signature_proves_final(&beam, &cert, &ETHEREUM_FINALITY));
+        beam.finality = Some(cert);
         assert!(!beam.proven_final());
 
         let mut claim = NormalizedSpell::default();
@@ -2597,7 +2597,7 @@ app_public_inputs: {}
         let pins = VerificationPins {
             finality_vkeys: FinalityVkeys {
                 ethereum: EthereumFinality {
-                    vkey: signing.verifying_key().to_bytes(),
+                    vkey: Some(pk),
                     chain_id: 1,
                     charms,
                 },
@@ -2718,7 +2718,7 @@ app_public_inputs: {}
         transfer.tx.coins = Some(vec![eth_coin([0x55; 20]), eth_coin([0x66; 20])]);
         let transfer_record = native_record(&transfer, &creator);
         assert!(native_spell(&transfer, &transfer_record.input_sources).is_ok());
-        assert!(transfer_record.signature.is_none());
+        assert!(transfer_record.finality.is_none());
 
         let mut spend = NormalizedSpell::default();
         spend.app_public_inputs.insert(token_app(), Data::empty());
@@ -2779,24 +2779,28 @@ app_public_inputs: {}
 
     #[test]
     fn a_finality_signature_binds_the_chain_the_proxy_and_the_id() {
-        use ed25519_dalek::{Signer, SigningKey};
+        use crate::attestation::test_support::{keygen_falcon_1024, sign_falcon_1024};
+        use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
         let mut record = plan_placeholder(&spell(1), &request(None)).unwrap().record;
-        assert!(record.signature.is_none());
+        assert!(record.finality.is_none());
         assert!(!record.proven_final());
         let without = Tx::Ethereum(record.clone()).hex();
 
-        let signing = SigningKey::from_bytes(&[7u8; 32]);
-        let vkey = signing.verifying_key().to_bytes();
+        let mut rng = ChaCha20Rng::seed_from_u64(708);
+        let (sk, vkey) = keygen_falcon_1024(&mut rng);
         let params = EthereumFinality {
-            vkey,
+            vkey: Some(vkey.clone()),
             chain_id: record.chain_id,
             charms: record.charms,
         };
         let message = finality_message(record.chain_id, &record.charms, &record.eth_tx_id());
-        let signature = signing.sign(&message).to_bytes();
-        assert!(signature_proves_final(&record, &signature, &params));
-        record.signature = Some(signature);
+        let cert = FinalityCert {
+            block_height: 20_000_001,
+            signature: sign_falcon_1024(&sk, &message, &mut rng).unwrap(),
+        };
+        assert!(signature_proves_final(&record, &cert, &params));
+        record.finality = Some(cert.clone());
         assert!(!record.proven_final());
         assert_ne!(Tx::Ethereum(record.clone()).hex(), without);
 
@@ -2808,38 +2812,43 @@ app_public_inputs: {}
         let Tx::Ethereum(from_json) = serde_json::from_str(&json).unwrap() else {
             panic!("json prev tx is ethereum");
         };
-        assert_eq!(from_json.signature, Some(signature));
+        assert_eq!(from_json.finality, Some(cert.clone()));
+        let yaml = serde_yaml::to_string(&Tx::Ethereum(record.clone())).unwrap();
+        assert_eq!(
+            serde_yaml::from_str::<Tx>(&yaml).unwrap(),
+            Tx::Ethereum(record.clone())
+        );
 
-        let mut other_chain = params;
+        let mut other_chain = params.clone();
         other_chain.chain_id += 1;
-        assert!(!signature_proves_final(&record, &signature, &other_chain));
-        let mut other_proxy = params;
+        assert!(!signature_proves_final(&record, &cert, &other_chain));
+        let mut other_proxy = params.clone();
         other_proxy.charms[0] ^= 1;
-        assert!(!signature_proves_final(&record, &signature, &other_proxy));
-        let mut other_key = params;
-        other_key.vkey[0] ^= 1;
-        assert!(!signature_proves_final(&record, &signature, &other_key));
-        let mut tampered = signature;
-        tampered[0] ^= 1;
+        assert!(!signature_proves_final(&record, &cert, &other_proxy));
+        let mut other_key = params.clone();
+        other_key.vkey.as_mut().unwrap()[0] ^= 1;
+        assert!(!signature_proves_final(&record, &cert, &other_key));
+        let mut tampered = cert.clone();
+        tampered.signature[0] ^= 1;
         assert!(!signature_proves_final(&record, &tampered, &params));
         let mut moved = record.clone();
         moved.spell.push(0);
-        moved.signature = None;
-        assert!(!signature_proves_final(&moved, &signature, &params));
+        moved.finality = None;
+        assert!(!signature_proves_final(&moved, &cert, &params));
         assert!(!signature_proves_final(
             &record,
-            &signature,
+            &cert,
             &EthereumFinality {
-                vkey: [0u8; 32],
+                vkey: None,
                 chain_id: record.chain_id,
                 charms: record.charms,
             }
         ));
         assert!(!signature_proves_final(
             &record,
-            &signature,
+            &cert,
             &EthereumFinality {
-                vkey,
+                vkey: Some(vkey),
                 chain_id: record.chain_id,
                 charms: [0u8; 20],
             }

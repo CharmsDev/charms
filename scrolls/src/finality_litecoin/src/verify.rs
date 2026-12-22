@@ -3,8 +3,11 @@ use bitcoin::{
     BlockHash, CompactTarget, MerkleBlock, Target, Transaction, Work, block::Header,
     consensus::serialize, hashes::Hash,
 };
-use charms_client::litecoin_tx::LITECOIN_NBITS_3206445;
 use finality_pow::{block_height, chain_work};
+
+/// Compact `nBits` of Litecoin block 3,206,445. Six blocks of that work are the Litecoin
+/// proof-of-work finality threshold.
+const LITECOIN_NBITS_3206445: u32 = 0x192b_8d45;
 
 /// The BIP34 height of the block holding `tx`, once that block and the `headers` extending it
 /// carry at least `min_work` of scrypt proof of work.

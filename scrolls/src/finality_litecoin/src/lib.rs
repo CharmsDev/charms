@@ -213,13 +213,8 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 mod tests {
     use super::*;
     use bitcoin::consensus::encode::deserialize_hex;
-    use charms_client::{
-        bitcoin_tx::LitecoinTx,
-        finality::verify_ed25519_finality,
-        litecoin_tx::{LitecoinCarried, LitecoinFinalityCert},
-        tx::{EnchantedTx, VerificationPins},
-    };
-    use ed25519_dalek::SigningKey;
+    use charms_client::bitcoin_tx::LitecoinTx;
+    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
     use std::task::{Context, Poll, Waker};
     use verify::tests::{MAINNET_COINBASE, MAINNET_HEADERS, MAINNET_HEIGHT, MAINNET_PROOF};
 
@@ -259,25 +254,25 @@ mod tests {
             .unwrap();
         let signature: [u8; 64] = cert.signature.try_into().unwrap();
         let tx = LitecoinTx::new(deserialize_hex(MAINNET_COINBASE).unwrap());
-        let message =
-            litecoin_finality_message(&tx.inner().compute_txid().to_byte_array(), MAINNET_HEIGHT);
-        assert!(verify_ed25519_finality(
-            &finality_vkey,
-            &message,
-            &signature
-        ));
+        let txid = tx.inner().compute_txid().to_byte_array();
+        let message = litecoin_finality_message(&txid, MAINNET_HEIGHT);
+        let verifying_key = VerifyingKey::from_bytes(&finality_vkey).unwrap();
+        let sig = Signature::from_bytes(&signature);
+        assert!(verifying_key.verify_strict(&message, &sig).is_ok());
 
-        let mut pins = VerificationPins::default();
-        pins.finality_vkeys.litecoin = finality_vkey;
-        let certified = LitecoinCarried::WithFinalityCert(LitecoinFinalityCert {
-            tx,
-            block_height: cert.block_height,
-            signature,
-        });
-        assert!(certified.proven_final_with_pins(&pins));
-        pins.finality_vkeys.bitcoin = finality_vkey;
-        pins.finality_vkeys.litecoin = [0; 32];
-        assert!(!certified.proven_final_with_pins(&pins));
+        let wrong_height_message = litecoin_finality_message(&txid, cert.block_height + 1);
+        assert!(
+            verifying_key
+                .verify_strict(&wrong_height_message, &sig)
+                .is_err()
+        );
+        let bitcoin_message =
+            charms_client::finality::bitcoin_finality_message(&txid, MAINNET_HEIGHT);
+        assert!(
+            verifying_key
+                .verify_strict(&bitcoin_message, &sig)
+                .is_err()
+        );
     }
 
     #[test]

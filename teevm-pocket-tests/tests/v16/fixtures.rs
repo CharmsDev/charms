@@ -13,6 +13,7 @@ use bitcoin::{
 };
 use charms_client::{
     NormalizedCharms, NormalizedSpell,
+    attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
     bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
     ethereum_tx::ETHEREUM_FINALITY as ETHEREUM_FINALITY_PIN,
     tx::{Tx, extract_spell_for_display},
@@ -21,7 +22,7 @@ pub use charms_cardano_guest::CardanoSignInput;
 use charms_data::{App, AppInput, B32, Data, NFT, SCROLL, TOKEN, TxId, UtxoId, util};
 pub use charms_eth_verifier_guest::EthVerifierInput;
 pub use charms_metadata_guest::MetadataGuestInput;
-use ed25519_dalek::SigningKey;
+use rand_chacha_03::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -272,15 +273,23 @@ pub fn committed(tx: Transaction, host: fn(Transaction) -> Tx) -> NormalizedSpel
     extract_spell_for_display(&host(tx)).unwrap()
 }
 
-/// Ed25519 key of a test finality canister.
-pub fn finality_key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+/// Falcon-1024 `(secret_key, public_key)` of a test finality canister.
+pub fn finality_keypair(seed: u8) -> (Vec<u8>, Vec<u8>) {
+    keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(u64::from(seed)))
+}
+
+/// Sign `message` with a test finality canister's Falcon-1024 secret key.
+pub fn sign_finality(seed: u8, message: &[u8; 32]) -> Vec<u8> {
+    let (sk, _) = finality_keypair(seed);
+    let mut rng = ChaCha20Rng::seed_from_u64(u64::from(seed) ^ 0x516e_516e);
+    sign_falcon_1024(&sk, message, &mut rng).expect("the finality key signs")
 }
 
 pub const BITCOIN_FINALITY: u8 = 0x41;
 pub const LITECOIN_FINALITY: u8 = 0x42;
 pub const CARDANO_FINALITY: u8 = 0x43;
 pub const ETHEREUM_FINALITY: u8 = 0x44;
+pub const DOGECOIN_FINALITY: u8 = 0x45;
 
 pub fn schnorr() -> BTreeSet<teevm_core::SignatureScheme> {
     BTreeSet::from([teevm_core::SignatureScheme::Schnorr_Secp256k1])

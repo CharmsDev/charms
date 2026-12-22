@@ -32,7 +32,8 @@ use teevm_pocket_tests::{
 };
 
 use crate::fixtures::{
-    BITCOIN_FINALITY, CARDANO_FINALITY, ETHEREUM_FINALITY, LITECOIN_FINALITY, finality_key,
+    BITCOIN_FINALITY, CARDANO_FINALITY, DOGECOIN_FINALITY, ETHEREUM_FINALITY, LITECOIN_FINALITY,
+    finality_keypair,
 };
 
 pub const HEDGE_SECRET: [u8; 32] = [0x11; 32];
@@ -195,6 +196,7 @@ impl World {
             metadata_vk: Some(dev.metadata.vk()),
             bitcoin_finality_vkey: Some(finality_vkey(BITCOIN_FINALITY)),
             litecoin_finality_vkey: Some(finality_vkey(LITECOIN_FINALITY)),
+            dogecoin_finality_vkey: Some(finality_vkey(DOGECOIN_FINALITY)),
             cardano_finality_vkey: Some(finality_vkey(CARDANO_FINALITY)),
             ethereum_finality_vkey: Some(finality_vkey(ETHEREUM_FINALITY)),
             ..Default::default()
@@ -339,8 +341,8 @@ fn attested_key(
     (key, attestation)
 }
 
-fn finality_vkey(seed: u8) -> [u8; 32] {
-    finality_key(seed).verifying_key().to_bytes()
+fn finality_vkey(seed: u8) -> Vec<u8> {
+    finality_keypair(seed).1
 }
 
 /// Fails unless the guest refused its input by trapping or exiting non-zero, so teeVM signed

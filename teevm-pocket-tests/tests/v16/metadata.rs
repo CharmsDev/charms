@@ -4,11 +4,10 @@
 use bitcoin::hashes::Hash;
 use charms_client::{
     SpellProverInput, bitcoin_tx::BitcoinTx, ethereum_tx::metadata_v16_digest,
-    finality::bitcoin_finality_message, tx::to_serialized_pv,
+    finality::{FinalityCert, bitcoin_finality_message}, tx::to_serialized_pv,
 };
 use charms_data::{App, B32, Data, TOKEN, util};
 use charms_metadata_guest::{Pins, process};
-use ed25519_dalek::Signer;
 
 use crate::{
     fixtures::*,
@@ -57,7 +56,7 @@ fn metadata_vk_refuses_uncertified_or_forged_certificates_and_other_vks() {
     let tx = flow.proven.tx.clone();
     let txid = tx.compute_txid().to_byte_array();
     let message = bitcoin_finality_message(&txid, FINAL_HEIGHT);
-    let forged_signature = finality_key(LITECOIN_FINALITY).sign(&message).to_bytes();
+    let forged_signature = sign_finality(LITECOIN_FINALITY, &message);
 
     let foreign_proof = {
         let input = SpellProverInput {
@@ -91,11 +90,14 @@ fn metadata_vk_refuses_uncertified_or_forged_certificates_and_other_vks() {
         (
             "a certificate by another key",
             input(
-                BitcoinTx::WithFinalityCert {
-                    tx: tx.clone(),
-                    block_height: FINAL_HEIGHT,
-                    signature: forged_signature,
-                },
+                BitcoinTx::extended(
+                    tx.clone(),
+                    None,
+                    Some(FinalityCert {
+                        block_height: FINAL_HEIGHT,
+                        signature: forged_signature,
+                    }),
+                ),
                 metadata_token(),
             ),
             uncertified,
@@ -103,11 +105,14 @@ fn metadata_vk_refuses_uncertified_or_forged_certificates_and_other_vks() {
         (
             "a certificate for another height",
             input(
-                BitcoinTx::WithFinalityCert {
-                    tx: tx.clone(),
-                    block_height: FINAL_HEIGHT + 1,
-                    signature: finality_key(BITCOIN_FINALITY).sign(&message).to_bytes(),
-                },
+                BitcoinTx::extended(
+                    tx.clone(),
+                    None,
+                    Some(FinalityCert {
+                        block_height: FINAL_HEIGHT + 1,
+                        signature: sign_finality(BITCOIN_FINALITY, &message),
+                    }),
+                ),
                 metadata_token(),
             ),
             uncertified,

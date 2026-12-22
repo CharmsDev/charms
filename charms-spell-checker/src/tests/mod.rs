@@ -15,7 +15,7 @@ use charms_client::{
         PublicKeyAttestation,
         test_support::{keygen_falcon_1024, sign_falcon_1024, sign_public_keys_attestation},
     },
-    bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
+    bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER, spell_commitment_op_return},
     ethereum_tx::EthereumFinality,
     finality::FinalityVkeys,
     tx::{Tx, extract_spell_for_display},
@@ -93,18 +93,37 @@ fn v16_key_attestation() -> PublicKeyAttestation {
     attest(&SELF_VK, &[0; 32], falcon_keys())
 }
 
-/// Ed25519 key of a dedicated finality canister, or of the Cardano co-signer.
+/// Ed25519 key of the Cardano co-signer.
 fn ed25519_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-const BITCOIN_CANISTER: u8 = 0x41;
-const LITECOIN_CANISTER: u8 = 0x42;
-const CARDANO_CANISTER: u8 = 0x43;
-const ETHEREUM_CANISTER: u8 = 0x44;
+const BITCOIN_CANISTER: u64 = 0x41;
+const LITECOIN_CANISTER: u64 = 0x42;
+const CARDANO_CANISTER: u64 = 0x43;
+const ETHEREUM_CANISTER: u64 = 0x44;
+const DOGECOIN_CANISTER: u64 = 0x45;
 
-fn finality_vkey(seed: u8) -> [u8; 32] {
-    ed25519_key(seed).verifying_key().to_bytes()
+/// Falcon-1024 `(secret_key, public_key)` of a dedicated finality canister.
+fn finality_key(canister: u64) -> &'static (Vec<u8>, Vec<u8>) {
+    static BITCOIN: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static LITECOIN: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static CARDANO: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static ETHEREUM: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static DOGECOIN: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    let cell = match canister {
+        BITCOIN_CANISTER => &BITCOIN,
+        LITECOIN_CANISTER => &LITECOIN,
+        CARDANO_CANISTER => &CARDANO,
+        ETHEREUM_CANISTER => &ETHEREUM,
+        DOGECOIN_CANISTER => &DOGECOIN,
+        other => panic!("unknown finality canister seed {other}"),
+    };
+    cell.get_or_init(|| falcon_key(canister))
+}
+
+fn finality_vkey(canister: u64) -> Vec<u8> {
+    finality_key(canister).1.clone()
 }
 
 fn pins() -> Pins {
@@ -115,11 +134,12 @@ fn pins() -> Pins {
         cardano_vkey_hash: cardano::vkey_hash(&cardano::cosigner()),
         v16_cardano_script: cardano::v16_script(),
         finality_vkeys: FinalityVkeys {
-            bitcoin: finality_vkey(BITCOIN_CANISTER),
-            litecoin: finality_vkey(LITECOIN_CANISTER),
-            cardano: finality_vkey(CARDANO_CANISTER),
+            bitcoin: Some(finality_vkey(BITCOIN_CANISTER)),
+            litecoin: Some(finality_vkey(LITECOIN_CANISTER)),
+            dogecoin: Some(finality_vkey(DOGECOIN_CANISTER)),
+            cardano: Some(finality_vkey(CARDANO_CANISTER)),
             ethereum: EthereumFinality {
-                vkey: finality_vkey(ETHEREUM_CANISTER),
+                vkey: Some(finality_vkey(ETHEREUM_CANISTER)),
                 chain_id: ETH_CHAIN_ID,
                 charms: ETH_CHARMS,
             },
@@ -259,6 +279,15 @@ fn with_spell(mut tx: Transaction, carried: &NormalizedSpell, proof: &[u8]) -> T
     tx
 }
 
+/// `tx` with a trailing 39-byte BLAKE3 commitment `OP_RETURN` for `spell_cbor`.
+fn with_commitment(mut tx: Transaction, spell_cbor: &[u8]) -> Transaction {
+    tx.output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: spell_commitment_op_return(spell_cbor),
+    });
+    tx
+}
+
 /// The spell `tx` commits to, with inputs and coins filled by the client code.
 fn committed(tx: &Transaction) -> NormalizedSpell {
     extract_spell_for_display(&btc(tx.clone())).unwrap()
@@ -270,12 +299,27 @@ fn proven(tx: Transaction, carried: &NormalizedSpell, spell_vk: &[u8; 32]) -> Tr
     with_spell(tx, carried, &prove(spell_vk, &committed))
 }
 
+/// `(tx, spell_cbor)` where `tx` carries a 39-byte BLAKE3 commitment to `spell_cbor`.
+fn proven_commitment(
+    tx: Transaction,
+    carried: &NormalizedSpell,
+    spell_vk: &[u8; 32],
+) -> (Transaction, Vec<u8>) {
+    let committed = committed(&with_spell(tx.clone(), carried, &[]));
+    let spell_cbor = util::write(&(carried, prove(spell_vk, &committed))).unwrap();
+    (with_commitment(tx, &spell_cbor), spell_cbor)
+}
+
 fn btc(tx: Transaction) -> Tx {
     Tx::Bitcoin(BitcoinTx::Simple(tx))
 }
 
 fn ltc(tx: Transaction) -> Tx {
-    Tx::from(LitecoinTx::new(tx))
+    Tx::Litecoin(LitecoinTx::new(tx))
+}
+
+fn doge(tx: Transaction) -> Tx {
+    Tx::Dogecoin(DogecoinTx::new(tx))
 }
 
 fn utxo(tx: &Transaction, vout: u32) -> UtxoId {

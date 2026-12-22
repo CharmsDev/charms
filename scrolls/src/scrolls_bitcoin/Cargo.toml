@@ -16,7 +16,7 @@ bitcoin = { version = "0.32" }
 candid = { version = "0.10.42" }
 hex = { version = "0.4" }
 charms-data = { version = "16.0.0", path = "../../../charms-data" }
-charms-verifier = { version = "16.0.0", path = "../../../charms-verifier", features = ["pre-v16-groth16", "spv"] }
+charms-verifier = { version = "16.0.0", path = "../../../charms-verifier", features = ["pre-v16-groth16"] }
 getrandom = { version = "0.2", features = ["custom"] }
 ic-cdk = { version = "0.20.4" }
 ic-cdk-management-canister = { version = "0.1" }

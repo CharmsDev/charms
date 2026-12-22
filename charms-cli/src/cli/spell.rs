@@ -267,7 +267,8 @@ impl Prove for SpellCli {
     }
 }
 
-/// Bitcoin and Litecoin: a JSON array of transaction hexes. Cardano: a Ledger CDDL envelope.
+/// Bitcoin, Litecoin, and Dogecoin: a JSON array of transaction hexes. Cardano: a Ledger CDDL
+/// envelope.
 #[cfg(feature = "component")]
 fn format_transactions(
     chain: Chain,
@@ -275,7 +276,9 @@ fn format_transactions(
     fee: Option<&Eip1559Fee>,
 ) -> Result<String> {
     match chain {
-        Chain::Bitcoin | Chain::Litecoin => Ok(serde_json::to_string(transactions)?),
+        Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin => {
+            Ok(serde_json::to_string(transactions)?)
+        }
         Chain::Cardano => {
             let [tx] = transactions else {
                 bail!("a Cardano spell is one transaction");

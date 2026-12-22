@@ -1,4 +1,4 @@
-//! Bitcoin and Litecoin spell transactions: coin outputs, the spell `OP_RETURN`, and change.
+//! Bitcoin, Litecoin, and Dogecoin spell transactions: coin outputs, the spell `OP_RETURN`, and change.
 
 use crate::spell::prove::clear_inputs_and_coins;
 use anyhow::{Context, anyhow, bail, ensure};
@@ -12,7 +12,10 @@ use bitcoin::{
 use charms_client::{
     NormalizedSpell, NormalizedTransaction,
     attestation::FALCON_1024_SIG_LEN,
-    bitcoin_tx::{BitcoinTx, LitecoinTx, SPELL_MARKER},
+    bitcoin_tx::{
+        BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER, checked_output_sum,
+        spell_commitment_op_return,
+    },
     scrolls::{SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell},
     tx::{Chain, Tx},
 };
@@ -20,15 +23,25 @@ use charms_data::{TxId, UtxoId, util};
 use std::{collections::BTreeMap, str::FromStr};
 
 pub(crate) const DUST_LIMIT: Amount = Amount::from_sat(300);
+pub(crate) const DOGECOIN_DUST_LIMIT: Amount = Amount::from_sat(1_000_000);
 
 /// Witness of a Taproot key-path spend by the user's wallet.
 pub const KEY_PATH_WITNESS_WEIGHT_UNITS: u64 = 65;
+/// Legacy P2PKH `script_sig` (~107 bytes) at 4 weight units per byte.
+pub const LEGACY_P2PKH_INPUT_WEIGHT_UNITS: u64 = 107 * 4;
 pub(crate) const CHANGE_OUTPUT_WEIGHT_UNITS: u64 = 172;
 
 const LTC_MAIN_PUBKEY_VERSION: u8 = 48;
 const LTC_MAIN_SCRIPT_VERSIONS: [u8; 2] = [5, 50];
 const LTC_TEST_PUBKEY_VERSION: u8 = 111;
 const LTC_TEST_SCRIPT_VERSIONS: [u8; 2] = [196, 58];
+
+const DOGE_MAIN_PUBKEY_VERSION: u8 = 30;
+const DOGE_MAIN_SCRIPT_VERSION: u8 = 22;
+const DOGE_TEST_PUBKEY_VERSION: u8 = 113;
+const DOGE_TEST_SCRIPT_VERSION: u8 = 196;
+const DOGE_REGTEST_PUBKEY_VERSION: u8 = 111;
+const DOGE_REGTEST_SCRIPT_VERSION: u8 = 196;
 
 const LITECOIN_DUST_RELAY_TX_FEE: u64 = 30_000;
 const LITECOIN_WITNESS_INPUT_SIZE: u64 = 32 + 4 + 1 + (107 / 4) + 4;
@@ -189,10 +202,95 @@ pub(crate) fn litecoin_output_script_ok(script: &Script) -> bool {
     WitnessProgram::new(version, &script.as_bytes()[2..]).is_ok()
 }
 
+struct DogecoinChainParams {
+    fee_key: &'static str,
+    pubkey_version: u8,
+    script_version: u8,
+}
+
+const DOGECOIN_CHAINS: [DogecoinChainParams; 3] = [
+    DogecoinChainParams {
+        fee_key: "main",
+        pubkey_version: DOGE_MAIN_PUBKEY_VERSION,
+        script_version: DOGE_MAIN_SCRIPT_VERSION,
+    },
+    DogecoinChainParams {
+        fee_key: "test",
+        pubkey_version: DOGE_TEST_PUBKEY_VERSION,
+        script_version: DOGE_TEST_SCRIPT_VERSION,
+    },
+    DogecoinChainParams {
+        fee_key: "regtest",
+        pubkey_version: DOGE_REGTEST_PUBKEY_VERSION,
+        script_version: DOGE_REGTEST_SCRIPT_VERSION,
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// A decoded Dogecoin address.
+pub struct DogecoinAddress {
+    /// Script pubkey of the address.
+    pub script_pubkey: ScriptBuf,
+    /// Networks this address encoding is valid on.
+    pub networks: Vec<&'static str>,
+}
+
+/// Decode a Dogecoin Base58Check address to its script pubkey.
+pub fn decode_dogecoin_address(address: &str) -> anyhow::Result<DogecoinAddress> {
+    let payload =
+        base58ck::decode_check(address).map_err(|_| anyhow!("invalid Dogecoin address"))?;
+    if payload.len() != 21 {
+        bail!("invalid Dogecoin address");
+    }
+    let (version, hash) = payload.split_first().expect("length checked");
+    let hash: [u8; 20] = hash.try_into().expect("length checked");
+    let mut script_pubkey = None;
+    let mut networks = Vec::new();
+    for chain in &DOGECOIN_CHAINS {
+        if *version == chain.pubkey_version {
+            script_pubkey = Some(ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array(hash)));
+            networks.push(chain.fee_key);
+        } else if *version == chain.script_version {
+            script_pubkey = Some(ScriptBuf::new_p2sh(&ScriptHash::from_byte_array(hash)));
+            networks.push(chain.fee_key);
+        }
+    }
+    let Some(script_pubkey) = script_pubkey else {
+        bail!("invalid Dogecoin address");
+    };
+    Ok(DogecoinAddress {
+        script_pubkey,
+        networks,
+    })
+}
+
+pub(crate) fn dogecoin_output_script_ok(script: &Script) -> bool {
+    script.is_p2pkh() || script.is_p2sh()
+}
+
+pub(crate) fn ensure_dogecoin_coin_dust(spell: &NormalizedSpell) -> anyhow::Result<()> {
+    let coins = spell
+        .tx
+        .coins
+        .as_ref()
+        .ok_or_else(|| anyhow!("coins must be present"))?;
+    let dust = DOGECOIN_DUST_LIMIT.to_sat();
+    for (i, coin) in coins.iter().enumerate() {
+        if coin.amount < dust {
+            bail!(
+                "coins[{i}].amount {} is below the Dogecoin dust limit {dust}",
+                coin.amount
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prevout(prev: &Tx, vout: u32) -> Option<&TxOut> {
     let outputs = match prev {
         Tx::Bitcoin(tx) => &tx.inner().output,
         Tx::Litecoin(tx) => &tx.inner().output,
+        Tx::Dogecoin(tx) => &tx.inner().output,
         Tx::Cardano(_) | Tx::Ethereum(_) => return None,
     };
     outputs.get(vout as usize)
@@ -226,6 +324,10 @@ pub(crate) fn change_script(
             let dust = litecoin_dust(&decoded.script_pubkey);
             Ok((decoded.script_pubkey, dust))
         }
+        Chain::Dogecoin => {
+            let decoded = decode_dogecoin_address(change_address)?;
+            Ok((decoded.script_pubkey, DOGECOIN_DUST_LIMIT))
+        }
         Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
     }
 }
@@ -238,7 +340,7 @@ pub(crate) fn bitcoin_network(
         .find(|&network| address.is_valid_for_network(network))
 }
 
-/// `OP_RETURN "spell" <spell_data>`.
+/// `OP_RETURN 💎 <spell_data>`.
 pub fn spell_op_return(spell_data: &[u8]) -> anyhow::Result<ScriptBuf> {
     let spell_marker = PushBytesBuf::try_from(SPELL_MARKER.to_vec())
         .map_err(|_| anyhow!("failed to create spell marker"))?;
@@ -251,7 +353,9 @@ pub fn spell_op_return(spell_data: &[u8]) -> anyhow::Result<ScriptBuf> {
         .into_script())
 }
 
-/// `OP_RETURN` payload of `spell` with a Falcon-1024-sized placeholder proof.
+/// Placeholder CBOR `(NormalizedSpell, Proof)` payload with a Falcon-1024-sized proof.
+/// [`make_transaction`] commits to `spell_data` with a fixed 39-byte BLAKE3 `OP_RETURN`, so fee
+/// sizing is independent of the payload length.
 pub fn estimated_spell_data(spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> {
     let proof = vec![0xff; FALCON_1024_SIG_LEN];
     Ok(util::write(&(
@@ -260,9 +364,12 @@ pub fn estimated_spell_data(spell: &NormalizedSpell) -> anyhow::Result<Vec<u8>> 
     ))?)
 }
 
-/// Appends the spell `OP_RETURN` and, when at least `change_dust`, the change output. The fee
-/// covers `scrolls_inputs` Scrolls witnesses (see [`compute_change_amount`]).
+/// Appends the 39-byte BLAKE3 spell commitment `OP_RETURN` and, when at least `change_dust`, the
+/// change output. The fee covers `scrolls_inputs` Scrolls witnesses on Bitcoin/Litecoin or legacy
+/// P2PKH input scripts on Dogecoin (see [`compute_change_amount`]).
+#[allow(clippy::too_many_arguments)]
 pub fn add_spell(
+    chain: Chain,
     mut tx: Transaction,
     spell_data: &[u8],
     change_pubkey: ScriptBuf,
@@ -273,9 +380,9 @@ pub fn add_spell(
 ) -> anyhow::Result<Transaction> {
     tx.output.push(TxOut {
         value: Amount::ZERO,
-        script_pubkey: spell_op_return(spell_data)?,
+        script_pubkey: spell_commitment_op_return(spell_data),
     });
-    let change_amount = compute_change_amount(fee_rate, &tx, prev_txs, scrolls_inputs)?;
+    let change_amount = compute_change_amount(chain, fee_rate, &tx, prev_txs, scrolls_inputs)?;
     if change_amount >= change_dust {
         tx.output.push(TxOut {
             value: change_amount,
@@ -285,25 +392,42 @@ pub fn add_spell(
     Ok(tx)
 }
 
-/// Inputs minus outputs minus the fee for `tx` with its witnesses and a change output:
-/// [`SCROLLS_WITNESS_WEIGHT_UNITS`] per Scrolls input and [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per
-/// other input.
+/// Inputs minus outputs minus the fee for `tx` with its input signatures and a change output:
+/// [`LEGACY_P2PKH_INPUT_WEIGHT_UNITS`] per input on Dogecoin, or [`SCROLLS_WITNESS_WEIGHT_UNITS`]
+/// per Scrolls input and [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per other input on Bitcoin and Litecoin.
 pub fn compute_change_amount(
+    chain: Chain,
     fee_rate: FeeRate,
     tx: &Transaction,
     prev_txs: &BTreeMap<TxId, Tx>,
     scrolls_inputs: usize,
 ) -> anyhow::Result<Amount> {
-    let key_path_inputs = tx
-        .input
-        .len()
-        .checked_sub(scrolls_inputs)
-        .ok_or_else(|| anyhow!("more Scrolls inputs than inputs"))?;
-    let witness_weight = Weight::from_wu(SCROLLS_WITNESS_WEIGHT_UNITS)
-        .checked_mul(scrolls_inputs as u64)
-        .zip(Weight::from_wu(KEY_PATH_WITNESS_WEIGHT_UNITS).checked_mul(key_path_inputs as u64))
-        .and_then(|(scrolls, key_path)| scrolls.checked_add(key_path))
-        .ok_or_else(|| anyhow!("witness weight overflow"))?;
+    let witness_weight = match chain {
+        Chain::Dogecoin => {
+            ensure!(
+                scrolls_inputs == 0,
+                "Dogecoin does not support Scrolls inputs"
+            );
+            Weight::from_wu(LEGACY_P2PKH_INPUT_WEIGHT_UNITS)
+                .checked_mul(tx.input.len() as u64)
+                .ok_or_else(|| anyhow!("input signature weight overflow"))?
+        }
+        _ => {
+            let key_path_inputs = tx
+                .input
+                .len()
+                .checked_sub(scrolls_inputs)
+                .ok_or_else(|| anyhow!("more Scrolls inputs than inputs"))?;
+            Weight::from_wu(SCROLLS_WITNESS_WEIGHT_UNITS)
+                .checked_mul(scrolls_inputs as u64)
+                .zip(
+                    Weight::from_wu(KEY_PATH_WITNESS_WEIGHT_UNITS)
+                        .checked_mul(key_path_inputs as u64),
+                )
+                .and_then(|(scrolls, key_path)| scrolls.checked_add(key_path))
+                .ok_or_else(|| anyhow!("witness weight overflow"))?
+        }
+    };
     let total_weight = (tx.weight().checked_add(witness_weight))
         .and_then(|weight| weight.checked_add(Weight::from_wu(CHANGE_OUTPUT_WEIGHT_UNITS)))
         .ok_or_else(|| anyhow!("transaction weight overflow"))?;
@@ -313,41 +437,42 @@ pub fn compute_change_amount(
 
     let amount_in = tx_total_amount_in(prev_txs, tx)?;
     let amount_out = tx_total_amount_out(tx)?;
-    amount_in
+    let fee_sats = u128::from(fee.to_sat());
+    let change_sats = amount_in
         .checked_sub(amount_out)
-        .and_then(|change| change.checked_sub(fee))
+        .and_then(|change| change.checked_sub(fee_sats))
         .ok_or_else(|| {
             anyhow!(
                 "spell inputs must have sufficient value to cover outputs and fees: \
-                 in {amount_in}, out {amount_out}, fee {fee}"
+                 in {amount_in}, out {amount_out}, fee {fee_sats}"
             )
-        })
+        })?;
+    let change_sats = u64::try_from(change_sats)
+        .map_err(|_| anyhow!("change amount {change_sats} exceeds u64::MAX"))?;
+    Ok(Amount::from_sat(change_sats))
 }
 
-/// Sum of the previous outputs `tx` spends, looked up in `prev_txs`.
+/// Sum of the previous outputs `tx` spends, looked up in `prev_txs`, in `u128` satoshis/koinu
+/// without Bitcoin's 21M `MAX_MONEY` cap.
 pub fn tx_total_amount_in(
     prev_txs: &BTreeMap<TxId, Tx>,
     tx: &Transaction,
-) -> anyhow::Result<Amount> {
-    tx.input.iter().try_fold(Amount::ZERO, |total, tx_in| {
+) -> anyhow::Result<u128> {
+    tx.input.iter().try_fold(0u128, |total, tx_in| {
         let out_point = tx_in.previous_output;
         let amount = prev_txs
             .get(&TxId(out_point.txid.to_byte_array()))
             .and_then(|prev| prevout_amount(prev, out_point.vout))
             .ok_or_else(|| anyhow!("utxo not found in prev_txs: {out_point}"))?;
         total
-            .checked_add(amount)
+            .checked_add(u128::from(amount.to_sat()))
             .ok_or_else(|| anyhow!("total input amount overflow"))
     })
 }
 
-/// Sum of `tx` output values.
-pub fn tx_total_amount_out(tx: &Transaction) -> anyhow::Result<Amount> {
-    tx.output.iter().try_fold(Amount::ZERO, |total, tx_out| {
-        total
-            .checked_add(tx_out.value)
-            .ok_or_else(|| anyhow!("total output amount overflow"))
-    })
+/// Sum of `tx` output values in `u128` satoshis/koinu without Bitcoin's 21M `MAX_MONEY` cap.
+pub fn tx_total_amount_out(tx: &Transaction) -> anyhow::Result<u128> {
+    checked_output_sum(&tx.output)
 }
 
 /// Bitcoin outputs for `tx.coins`.
@@ -404,8 +529,8 @@ pub fn from_spell(spell: &NormalizedSpell) -> anyhow::Result<Transaction> {
     })
 }
 
-/// The v16 Bitcoin or Litecoin transaction: coin outputs, the spell `OP_RETURN` and change.
-/// A coinbase-hosted spell yields the miner's coinbase template without change.
+/// The v16 Bitcoin, Litecoin, or Dogecoin transaction: coin outputs, the spell `OP_RETURN` and
+/// change. A coinbase-hosted spell yields the miner's coinbase template without change.
 /// `scrolls_inputs` counts the inputs spending Scrolls outputs.
 pub fn make_transaction(
     chain: Chain,
@@ -416,8 +541,10 @@ pub fn make_transaction(
     fee_rate: f64,
     scrolls_inputs: usize,
 ) -> anyhow::Result<Tx> {
-    if chain == Chain::Litecoin {
-        ensure_litecoin_coin_dust(spell)?;
+    match chain {
+        Chain::Litecoin => ensure_litecoin_coin_dust(spell)?,
+        Chain::Dogecoin => ensure_dogecoin_coin_dust(spell)?,
+        _ => {}
     }
     let tx = from_spell(spell)?;
     let tx = match tx.is_coinbase() {
@@ -425,7 +552,7 @@ pub fn make_transaction(
             let mut tx = tx;
             tx.output.push(TxOut {
                 value: Amount::ZERO,
-                script_pubkey: spell_op_return(spell_data)?,
+                script_pubkey: spell_commitment_op_return(spell_data),
             });
             tx
         }
@@ -434,6 +561,7 @@ pub fn make_transaction(
             ensure!(fee_rate >= 0.0, "fee rate must not be negative");
             let fee_rate = FeeRate::from_sat_per_kwu((fee_rate * 250.0) as u64);
             add_spell(
+                chain,
                 tx,
                 spell_data,
                 change_pubkey,
@@ -444,9 +572,11 @@ pub fn make_transaction(
             )?
         }
     };
+    let spell = Some(spell_data.to_vec());
     Ok(match chain {
-        Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(tx)),
-        Chain::Litecoin => Tx::Litecoin(LitecoinTx::new(tx).into()),
+        Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::extended(tx, spell, None)),
+        Chain::Litecoin => Tx::Litecoin(LitecoinTx::extended(tx, spell, None)),
+        Chain::Dogecoin => Tx::Dogecoin(DogecoinTx::extended(tx, spell, None)),
         Chain::Cardano | Chain::Ethereum => bail!("unsupported chain"),
     })
 }
@@ -487,19 +617,21 @@ mod tests {
         }
     }
 
-    fn assert_spell_op_return(script: &Script, payload: &[u8]) {
+    fn assert_spell_commitment_op_return(script: &Script, spell_data: &[u8]) {
+        assert_eq!(script.len(), 39);
+        assert_eq!(script, spell_commitment_op_return(spell_data).as_script());
         let mut instructions = script.instructions();
         assert_eq!(
             instructions.next().unwrap().unwrap(),
             Instruction::Op(OP_RETURN)
         );
         match instructions.next().unwrap().unwrap() {
-            Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), b"spell"),
+            Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), SPELL_MARKER),
             other => panic!("spell marker: {other:?}"),
         }
         match instructions.next().unwrap().unwrap() {
-            Instruction::PushBytes(bytes) => assert_eq!(bytes.as_bytes(), payload),
-            other => panic!("spell payload: {other:?}"),
+            Instruction::PushBytes(bytes) => assert_eq!(bytes.len(), 32),
+            other => panic!("spell commitment: {other:?}"),
         }
         assert!(instructions.next().is_none());
     }
@@ -539,12 +671,20 @@ mod tests {
         .unwrap() else {
             panic!("a bitcoin tx");
         };
+        assert!(matches!(
+            &built,
+            BitcoinTx::Extended {
+                spell: Some(bytes),
+                finality: None,
+                ..
+            } if bytes == &spell_data
+        ));
         let tx = built.inner();
         assert_eq!(tx.output.len(), 3);
         assert_eq!(tx.output[0].script_pubkey, coin_script);
         assert_eq!(tx.output[0].value.to_sat(), 50_000);
         assert_eq!(tx.output[1].value, Amount::ZERO);
-        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_data);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, &spell_data);
         let (change, _) = change_script(Chain::Bitcoin, &regtest_change).unwrap();
         assert_eq!(tx.output[2].script_pubkey, change);
 
@@ -621,7 +761,7 @@ mod tests {
         );
         let tx = from_spell(&spell).unwrap();
         let fee_rate = FeeRate::from_sat_per_kwu(1_000);
-        let change = compute_change_amount(fee_rate, &tx, &prev_txs, 1).unwrap();
+        let change = compute_change_amount(Chain::Bitcoin, fee_rate, &tx, &prev_txs, 1).unwrap();
         let expected_weight = tx.weight().to_wu()
             + SCROLLS_WITNESS_WEIGHT_UNITS
             + KEY_PATH_WITNESS_WEIGHT_UNITS
@@ -634,7 +774,8 @@ mod tests {
                     .unwrap()
                     .to_sat()
         );
-        let all_key_path = compute_change_amount(fee_rate, &tx, &prev_txs, 0).unwrap();
+        let all_key_path =
+            compute_change_amount(Chain::Bitcoin, fee_rate, &tx, &prev_txs, 0).unwrap();
         assert_eq!(change + Amount::from_sat(70), all_key_path);
     }
 
@@ -660,9 +801,11 @@ mod tests {
         .unwrap() else {
             panic!("a bitcoin tx");
         };
+        assert_eq!(built.spell_bytes(), Some(b"spell-bytes".as_slice()));
         let tx = built.inner();
         assert!(tx.is_coinbase());
         assert_eq!(tx.output.len(), 2);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, b"spell-bytes");
         assert_eq!(
             charms_client::bitcoin_tx::spell_ins_for_spell(tx).unwrap(),
             vec![coinbase_utxo_id(840_000)]
@@ -692,7 +835,7 @@ mod tests {
         let built = |input_sats| {
             let prev = funding_tx(input_sats, ScriptBuf::new());
             let txid = TxId(prev.compute_txid().to_byte_array());
-            let prev_txs = BTreeMap::from([(txid, Tx::Litecoin(LitecoinTx::new(prev).into()))]);
+            let prev_txs = BTreeMap::from([(txid, Tx::Litecoin(LitecoinTx::Simple(prev)))]);
             let spell = coin_spell(
                 vec![UtxoId(txid, 0)],
                 vec![NativeOutput {
@@ -715,14 +858,20 @@ mod tests {
 
         let kept = built(coin_sats + legacy_dust);
         let json = serde_json::to_value(&kept).unwrap();
-        assert!(json.get("litecoin").and_then(|v| v.as_str()).is_some());
+        let ltc_obj = json.get("litecoin").and_then(|v| v.as_object()).unwrap();
+        assert!(ltc_obj.get("tx").and_then(|v| v.as_str()).is_some());
+        assert_eq!(
+            ltc_obj.get("spell").and_then(|v| v.as_str()),
+            Some(hex::encode(&spell_cbor).as_str())
+        );
         let Tx::Litecoin(litecoin_tx) = &kept else {
             panic!("litecoin tx");
         };
+        assert_eq!(litecoin_tx.spell_bytes(), Some(spell_cbor.as_slice()));
         let tx = litecoin_tx.inner();
         assert_eq!(tx.output.len(), 3);
         assert_eq!(tx.output[0].script_pubkey, coin_script);
-        assert_spell_op_return(&tx.output[1].script_pubkey, &spell_cbor);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, &spell_cbor);
         assert_eq!(tx.output[2].script_pubkey, change_script);
         assert_eq!(tx.output[2].value.to_sat(), legacy_dust);
 
@@ -742,7 +891,8 @@ mod tests {
         let witnessed = witness_only_spell();
         let extracted = witnessed.extract_and_verify_spell(&[9u8; 32]).unwrap_err();
         let parsed = parse_spell_and_proof_from_op_return(witnessed.inner()).unwrap_err();
-        assert_eq!(extracted.to_string(), parsed.to_string());
+        assert!(extracted.to_string().contains("OP_RETURN"), "{extracted}");
+        assert!(parsed.to_string().contains("OP_RETURN"), "{parsed}");
 
         fn witness_only_spell() -> LitecoinTx {
             let spell_bytes = util::write(&(NormalizedSpell::default(), vec![1u8, 2, 3])).unwrap();
@@ -809,5 +959,270 @@ mod tests {
         exempt.tx.scrolls = Some(BTreeSet::from([0]));
         exempt.tx.coins.as_mut().unwrap()[0].dest.clear();
         ensure_litecoin_coin_dust(&exempt).unwrap();
+    }
+
+    fn dogecoin_base58(version: u8, hash: [u8; 20]) -> String {
+        let mut payload = vec![version];
+        payload.extend_from_slice(&hash);
+        base58ck::encode_check(&payload)
+    }
+
+    #[test]
+    fn dogecoin_address_decoding_and_output_scripts() {
+        let hash = [0x42; 20];
+        let p2pkh = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array(hash));
+        let p2sh = ScriptBuf::new_p2sh(&ScriptHash::from_byte_array(hash));
+
+        let cases = [
+            (DOGE_MAIN_PUBKEY_VERSION, p2pkh.clone(), vec!["main"]),
+            (DOGE_MAIN_SCRIPT_VERSION, p2sh.clone(), vec!["main"]),
+            (DOGE_TEST_PUBKEY_VERSION, p2pkh.clone(), vec!["test"]),
+            (DOGE_REGTEST_PUBKEY_VERSION, p2pkh.clone(), vec!["regtest"]),
+            (
+                DOGE_TEST_SCRIPT_VERSION,
+                p2sh.clone(),
+                vec!["test", "regtest"],
+            ),
+        ];
+        for (version, expected_script, expected_networks) in cases {
+            let addr = dogecoin_base58(version, hash);
+            let decoded = decode_dogecoin_address(&addr).unwrap();
+            assert_eq!(decoded.script_pubkey, expected_script);
+            assert_eq!(decoded.networks, expected_networks);
+            let (script, dust) = change_script(Chain::Dogecoin, &addr).unwrap();
+            assert_eq!(script, expected_script);
+            assert_eq!(dust, DOGECOIN_DUST_LIMIT);
+        }
+
+        // SegWit and unknown version prefixes are rejected on Dogecoin.
+        assert!(decode_dogecoin_address(&change_address(Network::Bitcoin)).is_err());
+        assert!(decode_dogecoin_address(&dogecoin_base58(0x00, hash)).is_err());
+        assert!(decode_dogecoin_address("not-a-dogecoin-address").is_err());
+
+        assert!(dogecoin_output_script_ok(&p2pkh));
+        assert!(dogecoin_output_script_ok(&p2sh));
+        assert!(!dogecoin_output_script_ok(&ScriptBuf::new_p2wpkh(
+            &WPubkeyHash::from_byte_array(hash)
+        )));
+    }
+
+    #[test]
+    fn dogecoin_make_transaction_and_dust_limit() {
+        let change_addr = dogecoin_base58(DOGE_MAIN_PUBKEY_VERSION, [0x22; 20]);
+        let change_spk = decode_dogecoin_address(&change_addr).unwrap().script_pubkey;
+        let coin_spk = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x33; 20]));
+        let spell_cbor = b"dogecoin spell payload 9f3ac7e1-cbor".to_vec();
+        let coin_koinu = 5_000_000u64;
+        let dust = DOGECOIN_DUST_LIMIT.to_sat();
+
+        let built = |input_koinu: u64, out_koinu: u64| {
+            let prev = funding_tx(input_koinu, ScriptBuf::new());
+            let txid = TxId(prev.compute_txid().to_byte_array());
+            let prev_txs = BTreeMap::from([(txid, Tx::Dogecoin(DogecoinTx::Simple(prev)))]);
+            let spell = coin_spell(
+                vec![UtxoId(txid, 0)],
+                vec![NativeOutput {
+                    amount: out_koinu,
+                    dest: coin_spk.to_bytes(),
+                    content: None,
+                }],
+            );
+            make_transaction(
+                Chain::Dogecoin,
+                &spell,
+                &change_addr,
+                &prev_txs,
+                &spell_cbor,
+                0.0,
+                0,
+            )
+        };
+
+        // Below Dogecoin dust limit is rejected.
+        let err = built(coin_koinu + dust, dust - 1).unwrap_err();
+        assert!(
+            err.to_string().contains("below the Dogecoin dust limit"),
+            "{err}"
+        );
+
+        // Exact dust change is kept.
+        let kept = built(coin_koinu + dust, coin_koinu).unwrap();
+        let json = serde_json::to_value(&kept).unwrap();
+        let doge_obj = json.get("dogecoin").and_then(|v| v.as_object()).unwrap();
+        assert!(doge_obj.get("tx").and_then(|v| v.as_str()).is_some());
+        assert_eq!(
+            doge_obj.get("spell").and_then(|v| v.as_str()),
+            Some(hex::encode(&spell_cbor).as_str())
+        );
+        let Tx::Dogecoin(doge_tx) = &kept else {
+            panic!("dogecoin tx");
+        };
+        assert_eq!(doge_tx.spell_bytes(), Some(spell_cbor.as_slice()));
+        let tx = doge_tx.inner();
+        assert_eq!(tx.output.len(), 3);
+        assert_eq!(tx.output[0].script_pubkey, coin_spk);
+        assert_eq!(tx.output[0].value.to_sat(), coin_koinu);
+        assert_spell_commitment_op_return(&tx.output[1].script_pubkey, &spell_cbor);
+        assert_eq!(tx.output[2].script_pubkey, change_spk);
+        assert_eq!(tx.output[2].value.to_sat(), dust);
+
+        // Change below dust is omitted.
+        let Tx::Dogecoin(omitted) = built(coin_koinu + dust - 1, coin_koinu).unwrap() else {
+            panic!("dogecoin tx");
+        };
+        assert_eq!(omitted.inner().output.len(), 2);
+    }
+
+    #[test]
+    fn dogecoin_fee_sizing_reserves_legacy_p2pkh_input_weight() {
+        assert_eq!(LEGACY_P2PKH_INPUT_WEIGHT_UNITS, 428);
+        let change_addr = dogecoin_base58(DOGE_MAIN_PUBKEY_VERSION, [0x44; 20]);
+        let coin_spk = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x55; 20]));
+
+        let prev_a = funding_tx(50_000_000, coin_spk.clone());
+        let prev_b = funding_tx(50_000_000, coin_spk.clone());
+        let id_a = TxId(prev_a.compute_txid().to_byte_array());
+        let id_b = TxId(prev_b.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([
+            (id_a, Tx::Dogecoin(DogecoinTx::Simple(prev_a))),
+            (id_b, Tx::Dogecoin(DogecoinTx::Simple(prev_b))),
+        ]);
+
+        let spell = coin_spell(
+            vec![UtxoId(id_a, 0), UtxoId(id_b, 0)],
+            vec![NativeOutput {
+                amount: 10_000_000,
+                dest: coin_spk.to_bytes(),
+                content: None,
+            }],
+        );
+        let requested_fee_rate = 10.0;
+        let Tx::Dogecoin(built) = make_transaction(
+            Chain::Dogecoin,
+            &spell,
+            &change_addr,
+            &prev_txs,
+            b"doge-fee-sizing-test",
+            requested_fee_rate,
+            0,
+        )
+        .unwrap() else {
+            panic!("dogecoin tx");
+        };
+        let mut signed = built.inner().clone();
+        assert_eq!(signed.output.len(), 3);
+
+        // Verify reserved weight matches LEGACY_P2PKH_INPUT_WEIGHT_UNITS per input.
+        let mut without_change = signed.clone();
+        without_change.output.pop();
+        let expected_weight = without_change.weight().to_wu()
+            + 2 * LEGACY_P2PKH_INPUT_WEIGHT_UNITS
+            + CHANGE_OUTPUT_WEIGHT_UNITS;
+        let expected_fee = FeeRate::from_sat_per_kwu((requested_fee_rate * 250.0) as u64)
+            .fee_wu(Weight::from_wu(expected_weight))
+            .unwrap()
+            .to_sat();
+        let paid_fee = 100_000_000 - signed.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+        assert_eq!(paid_fee, expected_fee);
+
+        // Simulate signing both inputs with a 107-byte legacy P2PKH script_sig (72B DER sig + 33B pubkey + 2 push bytes).
+        let p2pkh_script_sig = ScriptBuf::from_bytes(vec![0xaa; 107]);
+        for input in &mut signed.input {
+            input.script_sig = p2pkh_script_sig.clone();
+        }
+        let signed_bytes = serialize(&signed).len() as f64;
+        let actual_fee_rate = paid_fee as f64 / signed_bytes;
+        assert!(
+            actual_fee_rate >= requested_fee_rate,
+            "actual fee rate {actual_fee_rate} must be >= requested {requested_fee_rate}"
+        );
+    }
+
+    #[test]
+    fn u128_amount_sums_handle_values_above_btc_max_money_and_u64_max() {
+        let change_addr = dogecoin_base58(DOGE_MAIN_PUBKEY_VERSION, [0x77; 20]);
+        let coin_spk = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x88; 20]));
+
+        // Each input exceeds Bitcoin's 21M MAX_MONEY (2.1e15) and together they exceed u64::MAX (~1.84e19).
+        let in_a: u64 = 10_000_000_000_000_000_000;
+        let in_b: u64 = 12_000_000_000_000_000_000;
+        assert!(in_a > Amount::MAX_MONEY.to_sat());
+        assert!(in_a.checked_add(in_b).is_none());
+
+        let prev_a = funding_tx(in_a, ScriptBuf::new());
+        let prev_b = funding_tx(in_b, ScriptBuf::new());
+        let id_a = TxId(prev_a.compute_txid().to_byte_array());
+        let id_b = TxId(prev_b.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([
+            (id_a, Tx::Dogecoin(DogecoinTx::Simple(prev_a))),
+            (id_b, Tx::Dogecoin(DogecoinTx::Simple(prev_b))),
+        ]);
+
+        // Two outputs whose sum also exceeds u64::MAX, leaving change that fits in u64 (> MAX_MONEY).
+        let out_a: u64 = 10_000_000_000_000_000_000;
+        let out_b: u64 = 9_000_000_000_000_000_000;
+        assert!(out_a.checked_add(out_b).is_none());
+        let expected_change: u64 = 3_000_000_000_000_000_000;
+        assert!(expected_change > Amount::MAX_MONEY.to_sat());
+
+        let spell = coin_spell(
+            vec![UtxoId(id_a, 0), UtxoId(id_b, 0)],
+            vec![
+                NativeOutput {
+                    amount: out_a,
+                    dest: coin_spk.to_bytes(),
+                    content: None,
+                },
+                NativeOutput {
+                    amount: out_b,
+                    dest: coin_spk.to_bytes(),
+                    content: None,
+                },
+            ],
+        );
+        let unsigned = from_spell(&spell).unwrap();
+        assert_eq!(
+            tx_total_amount_in(&prev_txs, &unsigned).unwrap(),
+            u128::from(in_a) + u128::from(in_b)
+        );
+        assert_eq!(
+            tx_total_amount_out(&unsigned).unwrap(),
+            u128::from(out_a) + u128::from(out_b)
+        );
+
+        let Tx::Dogecoin(built) = make_transaction(
+            Chain::Dogecoin,
+            &spell,
+            &change_addr,
+            &prev_txs,
+            b"doge-huge-spell-payload-32-bytes!",
+            0.0,
+            0,
+        )
+        .unwrap() else {
+            panic!("dogecoin tx");
+        };
+        let tx = built.inner();
+        assert_eq!(tx.output.len(), 4);
+        assert_eq!(tx.output[3].value.to_sat(), expected_change);
+
+        // If change itself exceeds u64::MAX, return an error instead of truncating or panicking.
+        let small_out_spell = coin_spell(
+            vec![UtxoId(id_a, 0), UtxoId(id_b, 0)],
+            vec![NativeOutput {
+                amount: DOGECOIN_DUST_LIMIT.to_sat(),
+                dest: coin_spk.to_bytes(),
+                content: None,
+            }],
+        );
+        let err = compute_change_amount(
+            Chain::Dogecoin,
+            FeeRate::ZERO,
+            &from_spell(&small_out_spell).unwrap(),
+            &prev_txs,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds u64::MAX"), "{err}");
     }
 }

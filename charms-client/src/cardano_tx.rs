@@ -3,7 +3,7 @@
 use crate::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, Proof, V10, V16, beamed_out_to_hash,
     charms,
-    finality::{cardano_finality_message, verify_ed25519_finality},
+    finality::{FinalityCert, cardano_finality_message, verify_falcon_finality},
     tx,
     tx::{EnchantedTx, VerificationPins},
 };
@@ -23,7 +23,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use hex_literal::hex;
 use pallas_codec::minicbor;
 use pallas_crypto::hash::Hasher;
-use serde_with::{hex::Hex, serde_as};
+use serde_with::serde_as;
 use std::collections::{BTreeMap, BTreeSet};
 
 serde_with::serde_conv!(
@@ -37,20 +37,18 @@ serde_with::serde_conv!(
 /// A Cardano transaction, optionally carrying a finality certificate.
 #[serde_as]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum CardanoTx {
     /// Bare Cardano transaction with no finality attachment.
     Simple(#[serde_as(as = "TransactionHex")] Transaction),
-    /// Carries a Cardano finality canister Ed25519 signature over
+    /// Carries a Cardano finality canister Falcon-1024 certificate over
     /// [`cardano_finality_message`] of the original body hash.
     WithFinalityCert {
         /// The Cardano transaction.
         #[serde_as(as = "TransactionHex")]
         tx: Transaction,
-
-        /// Ed25519 signature of [`cardano_finality_message`] of the original body hash.
-        #[serde_as(as = "Hex")]
-        signature: [u8; 64],
+        /// Falcon-1024 finality certificate issued by the Cardano finality canister.
+        finality: FinalityCert,
     },
 }
 
@@ -59,7 +57,20 @@ impl PartialEq for CardanoTx {
         if std::ptr::eq(self, other) {
             return true;
         }
-        self.inner().to_cbor_bytes() == other.inner().to_cbor_bytes()
+        match (self, other) {
+            (CardanoTx::Simple(a), CardanoTx::Simple(b)) => a.to_cbor_bytes() == b.to_cbor_bytes(),
+            (
+                CardanoTx::WithFinalityCert {
+                    tx: a,
+                    finality: fa,
+                },
+                CardanoTx::WithFinalityCert {
+                    tx: b,
+                    finality: fb,
+                },
+            ) => a.to_cbor_bytes() == b.to_cbor_bytes() && fa == fb,
+            _ => false,
+        }
     }
 }
 
@@ -249,10 +260,10 @@ impl EnchantedTx for CardanoTx {
     fn proven_final_with_pins(&self, pins: &VerificationPins) -> bool {
         match self {
             CardanoTx::Simple(_) => false,
-            CardanoTx::WithFinalityCert { tx, signature } => verify_ed25519_finality(
-                &pins.finality_vkeys.cardano,
+            CardanoTx::WithFinalityCert { tx, finality } => verify_falcon_finality(
+                pins.finality_vkeys.cardano.as_deref(),
                 &cardano_finality_message(&original_tx_body_hash(tx)),
-                signature,
+                &finality.signature,
             ),
         }
     }
@@ -1684,21 +1695,29 @@ mod tests {
 
     #[test]
     fn a_finality_cert_signs_the_original_body_hash() {
+        use crate::attestation::test_support::{keygen_falcon_1024, sign_falcon_1024};
+        use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+
         let tx = unsigned_tx(1, vec![output(key_address(1), MultiAsset::new())]);
-        let canister = SigningKey::from_bytes(&[0x23; 32]);
+        let mut rng = ChaCha20Rng::seed_from_u64(23);
+        let (sk, pk) = keygen_falcon_1024(&mut rng);
         let message = cardano_finality_message(&original_tx_body_hash(&tx));
-        let signature = canister.sign(&message).to_bytes();
+        let signature = sign_falcon_1024(&sk, &message, &mut rng).unwrap();
         let pins = VerificationPins {
             finality_vkeys: FinalityVkeys {
-                cardano: canister.verifying_key().to_bytes(),
+                cardano: Some(pk),
                 ..Default::default()
             },
             ..Default::default()
         };
 
+        let finality = FinalityCert {
+            block_height: 100,
+            signature: signature.clone(),
+        };
         let certified = CardanoTx::WithFinalityCert {
             tx: tx.clone(),
-            signature,
+            finality: finality.clone(),
         };
         assert!(certified.proven_final_with_pins(&pins));
         assert!(!certified.proven_final_with_pins(&VerificationPins::default()));
@@ -1707,15 +1726,28 @@ mod tests {
         forged[0] ^= 1;
         let forged = CardanoTx::WithFinalityCert {
             tx: tx.clone(),
-            signature: forged,
+            finality: FinalityCert {
+                block_height: 100,
+                signature: forged,
+            },
         };
         assert!(!forged.proven_final_with_pins(&pins));
 
         let json = serde_json::to_string(&certified).unwrap();
         let decoded: CardanoTx = serde_json::from_str(&json).unwrap();
-        assert!(matches!(
-            decoded,
-            CardanoTx::WithFinalityCert { signature: s, .. } if s == signature
-        ));
+        assert_eq!(decoded, certified);
+        let yaml = serde_yaml::to_string(&certified).unwrap();
+        let decoded_yaml: CardanoTx = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(decoded_yaml, certified);
+        let cbor = util::write(&certified).unwrap();
+        let decoded_cbor: CardanoTx = util::read(cbor.as_slice()).unwrap();
+        assert_eq!(decoded_cbor, certified);
+
+        // Legacy `{tx, signature}` shape is rejected by `deny_unknown_fields`.
+        let legacy = serde_json::json!({
+            "tx": hex::encode(tx.to_cbor_bytes()),
+            "signature": "00".repeat(64),
+        });
+        assert!(serde_json::from_value::<CardanoTx>(legacy).is_err());
     }
 }

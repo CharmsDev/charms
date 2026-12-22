@@ -175,6 +175,11 @@ pub struct ScrollsSpendInput {
     /// X-only Scrolls public key of the output being spent.
     #[serde_as(as = "Bytes")]
     pub scrolls_pubkey: [u8; 32],
+    /// Raw CBOR bytes of `(NormalizedSpell, Proof)` when `spending_tx`'s `OP_RETURN` holds a
+    /// 32-byte BLAKE3 spell commitment. `None` for inline `OP_RETURN` spells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<Bytes>")]
+    pub spell: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -412,17 +417,20 @@ mod tests {
 
     #[test]
     fn spend_input_round_trips_through_cbor() {
-        let input = ScrollsSpendInput {
-            spending_tx: vec![1, 2, 3],
-            input_index: 1,
-            creating_tx: vec![4, 5],
-            prevouts: vec![(10_000, vec![0x51, 0x20])],
-            scrolls_pubkey: [7; 32],
-        };
-        let bytes = charms_data::util::write(&input).unwrap();
-        assert_eq!(
-            charms_data::util::read::<ScrollsSpendInput, _>(bytes.as_slice()).unwrap(),
-            input
-        );
+        for spell in [None, Some(vec![0xaa, 0xbb, 0xcc])] {
+            let input = ScrollsSpendInput {
+                spending_tx: vec![1, 2, 3],
+                input_index: 1,
+                creating_tx: vec![4, 5],
+                prevouts: vec![(10_000, vec![0x51, 0x20])],
+                scrolls_pubkey: [7; 32],
+                spell,
+            };
+            let bytes = charms_data::util::write(&input).unwrap();
+            assert_eq!(
+                charms_data::util::read::<ScrollsSpendInput, _>(bytes.as_slice()).unwrap(),
+                input
+            );
+        }
     }
 }

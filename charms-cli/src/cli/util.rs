@@ -2,7 +2,10 @@
 
 use crate::cli::DestParams;
 use charms::spell::deployment_pins;
-use charms::tx::{bitcoin_tx::decode_litecoin_address, cardano_tx::v16_spend_address};
+use charms::tx::{
+    bitcoin_tx::{decode_dogecoin_address, decode_litecoin_address},
+    cardano_tx::v16_spend_address,
+};
 use anyhow::{bail, ensure};
 use charms_client::{cardano_tx::proxy_script_hash, tx::Chain};
 use cml_core::serialization::RawBytesEncoding;
@@ -21,7 +24,10 @@ pub fn dest(params: DestParams) -> anyhow::Result<()> {
     if has_apps {
         match params.chain {
             Some(Chain::Cardano) | None => {}
-            Some(Chain::Bitcoin) | Some(Chain::Litecoin) | Some(Chain::Ethereum) => {
+            Some(Chain::Bitcoin)
+            | Some(Chain::Litecoin)
+            | Some(Chain::Dogecoin)
+            | Some(Chain::Ethereum) => {
                 bail!("--apps only works with Cardano");
             }
         }
@@ -41,6 +47,7 @@ fn dest_from_addr(addr: &str, chain: Option<Chain>) -> anyhow::Result<Vec<u8>> {
     match chain {
         Some(Chain::Bitcoin) => bitcoin_dest(addr),
         Some(Chain::Cardano) => cardano_dest(addr),
+        Some(Chain::Dogecoin) => dogecoin_dest(addr),
         Some(Chain::Ethereum) => ethereum_dest(addr),
         Some(Chain::Litecoin) => litecoin_dest(addr),
         None => {
@@ -69,6 +76,10 @@ fn ethereum_dest(addr: &str) -> anyhow::Result<Vec<u8>> {
 
 fn litecoin_dest(addr: &str) -> anyhow::Result<Vec<u8>> {
     Ok(decode_litecoin_address(addr)?.script_pubkey.to_bytes())
+}
+
+fn dogecoin_dest(addr: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(decode_dogecoin_address(addr)?.script_pubkey.to_bytes())
 }
 
 fn bitcoin_dest(addr: &str) -> anyhow::Result<Vec<u8>> {
@@ -120,5 +131,18 @@ mod tests {
             hex::encode(bytes),
             "0102030405060708090a0b0c0d0e0f1011121314"
         );
+    }
+
+    #[test]
+    fn dogecoin_dest_decodes_base58_and_rejects_segwit() {
+        let mut payload = vec![30u8];
+        payload.extend_from_slice(&[0x42; 20]);
+        let addr = bitcoin::base58::encode_check(&payload);
+        let bytes = dest_from_addr(&addr, Some(Chain::Dogecoin)).unwrap();
+        assert_eq!(
+            hex::encode(bytes),
+            "76a914424242424242424242424242424242424242424288ac"
+        );
+        assert!(dest_from_addr("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Some(Chain::Dogecoin)).is_err());
     }
 }

@@ -24,7 +24,6 @@ serde_json = "1.0"
 
 [dev-dependencies]
 charms-client = { path = "../charms-client", default-features = false, features = ["pre-v16-groth16", "test-support"] }
-ed25519-dalek = "2"
 rand_chacha = "0.3.1"
 serde_json = "1.0"
 

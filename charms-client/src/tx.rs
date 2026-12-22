@@ -6,12 +6,11 @@ use crate::{
     V8_SPELL_VK, V9, V9_SPELL_VK, V10, V10_SPELL_VK, V11, V11_SPELL_VK, V12, V12_SPELL_VK, V13,
     V13_SPELL_VK, V14, V14_SPELL_VK, V15, V15_SPELL_VK,
     attestation::{FALCON_1024_SIG_LEN, PublicKeyAttestation},
-    bitcoin_tx::{self, BitcoinTx, LitecoinTx},
     cardano_tx::{CardanoTx, PRE_V16_BURN_SCRIPT_HASH},
     ethereum_tx::{ETHEREUM_FINALITY, EthereumTx},
     finality::FinalityVkeys,
-    litecoin_tx::LitecoinCarried,
     pins::V16DeploymentPins,
+    utxo_tx::{BitcoinTx, DogecoinTx, LitecoinTx},
 };
 use anyhow::{anyhow, bail, ensure};
 use charms_data::{NativeOutput, TxId, UtxoId, util};
@@ -58,7 +57,7 @@ pub struct VerificationPins {
     pub v16_cardano_script: Vec<u8>,
     /// Script hash that locks retired pre-v16 Cardano native tokens.
     pub pre_v16_burn_script_hash: [u8; 28],
-    /// Ed25519 keys of the Bitcoin, Litecoin, Cardano, and Ethereum finality canisters.
+    /// Falcon-1024 keys of the Bitcoin, Litecoin, Dogecoin, Cardano, and Ethereum finality canisters.
     pub finality_vkeys: FinalityVkeys,
 }
 
@@ -97,15 +96,13 @@ impl VerificationPins {
                 .pre_v16_burn_script_hash
                 .unwrap_or(defaults.pre_v16_burn_script_hash),
             finality_vkeys: FinalityVkeys {
-                bitcoin: pins.bitcoin_finality_vkey.unwrap_or_default(),
-                litecoin: pins.litecoin_finality_vkey.unwrap_or_default(),
-                cardano: pins.cardano_finality_vkey.unwrap_or_default(),
-                ethereum: match pins.ethereum_finality_vkey {
-                    Some(vkey) => crate::ethereum_tx::EthereumFinality {
-                        vkey,
-                        ..ETHEREUM_FINALITY
-                    },
-                    None => ETHEREUM_FINALITY,
+                bitcoin: pins.bitcoin_finality_vkey.clone(),
+                litecoin: pins.litecoin_finality_vkey.clone(),
+                dogecoin: pins.dogecoin_finality_vkey.clone(),
+                cardano: pins.cardano_finality_vkey.clone(),
+                ethereum: crate::ethereum_tx::EthereumFinality {
+                    vkey: pins.ethereum_finality_vkey.clone(),
+                    ..ETHEREUM_FINALITY
                 },
             },
         }
@@ -177,7 +174,7 @@ pub trait EnchantedTx {
     }
 }
 
-/// A Charms-hosting transaction on Bitcoin, Cardano, Ethereum, or Litecoin.
+/// A Charms-hosting transaction on Bitcoin, Cardano, Dogecoin, Ethereum, or Litecoin.
 #[enum_dispatch(EnchantedTx)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, EnumDiscriminants)]
 #[serde(rename_all = "snake_case")]
@@ -188,20 +185,16 @@ pub trait EnchantedTx {
     strum(serialize_all = "snake_case")
 )]
 pub enum Tx {
-    /// Bitcoin transaction, optionally with a finality certificate.
+    /// Bitcoin transaction, optionally with off-chain spell bytes and/or a finality certificate.
     Bitcoin(BitcoinTx),
     /// Cardano transaction, optionally with a finality certificate.
     Cardano(CardanoTx),
+    /// Dogecoin transaction, optionally with off-chain spell bytes and/or a finality certificate.
+    Dogecoin(DogecoinTx),
     /// Ethereum Charms record.
     Ethereum(EthereumTx),
-    /// Litecoin transaction, optionally with a finality certificate.
-    Litecoin(LitecoinCarried),
-}
-
-impl From<LitecoinTx> for Tx {
-    fn from(tx: LitecoinTx) -> Self {
-        Tx::Litecoin(tx.into())
-    }
+    /// Litecoin transaction, optionally with off-chain spell bytes and/or a finality certificate.
+    Litecoin(LitecoinTx),
 }
 
 impl TryFrom<&str> for Tx {
@@ -232,6 +225,7 @@ impl Tx {
         match self {
             Tx::Bitcoin(tx) => tx.hex(),
             Tx::Cardano(tx) => tx.hex(),
+            Tx::Dogecoin(tx) => tx.hex(),
             Tx::Ethereum(tx) => tx.hex(),
             Tx::Litecoin(tx) => tx.hex(),
         }
@@ -264,8 +258,9 @@ pub fn extended_normalized_spell(
 /// never feed the result into verification or state.
 pub fn extract_spell_for_display(tx: &Tx) -> anyhow::Result<NormalizedSpell> {
     match tx {
-        Tx::Bitcoin(tx) => bitcoin_tx::spell_for_display(tx.inner()),
-        Tx::Litecoin(tx) => bitcoin_tx::spell_for_display(tx.inner()),
+        Tx::Bitcoin(tx) => tx.spell_for_display(),
+        Tx::Litecoin(tx) => tx.spell_for_display(),
+        Tx::Dogecoin(tx) => tx.spell_for_display(),
         Tx::Cardano(tx) => tx.spell_for_display(),
         Tx::Ethereum(tx) => tx.decode(),
     }
@@ -654,16 +649,22 @@ mod tests {
             v16_falcon_pubkey: Some(vec![1; 1793]),
             scrolls_bitcoin_vk: Some([2; 32]),
             cardano_vkey_hash: Some([3; 28]),
-            bitcoin_finality_vkey: Some([4; 32]),
-            ethereum_finality_vkey: Some([5; 32]),
+            bitcoin_finality_vkey: Some(vec![4; 1793]),
+            litecoin_finality_vkey: Some(vec![5; 1793]),
+            dogecoin_finality_vkey: Some(vec![6; 1793]),
+            cardano_finality_vkey: Some(vec![7; 1793]),
+            ethereum_finality_vkey: Some(vec![8; 1793]),
             ..Default::default()
         };
         let pins = VerificationPins::from_deployment_pins(&deployment);
         assert_eq!(pins.v16_falcon_pubkey, Some(vec![1; 1793]));
         assert_eq!(pins.scrolls_bitcoin_vk, [2; 32]);
         assert_eq!(pins.cardano_vkey_hash, [3; 28]);
-        assert_eq!(pins.finality_vkeys.bitcoin, [4; 32]);
-        assert_eq!(pins.finality_vkeys.ethereum.vkey, [5; 32]);
+        assert_eq!(pins.finality_vkeys.bitcoin, Some(vec![4; 1793]));
+        assert_eq!(pins.finality_vkeys.litecoin, Some(vec![5; 1793]));
+        assert_eq!(pins.finality_vkeys.dogecoin, Some(vec![6; 1793]));
+        assert_eq!(pins.finality_vkeys.cardano, Some(vec![7; 1793]));
+        assert_eq!(pins.finality_vkeys.ethereum.vkey, Some(vec![8; 1793]));
         assert_eq!(
             pins.finality_vkeys.ethereum.charms,
             ETHEREUM_FINALITY.charms
@@ -674,12 +675,18 @@ mod tests {
     fn chain_names() {
         assert_eq!(Chain::Bitcoin.as_ref(), "bitcoin");
         assert_eq!(Chain::Cardano.as_ref(), "cardano");
+        assert_eq!(Chain::Dogecoin.as_ref(), "dogecoin");
+        assert_eq!(Chain::Ethereum.as_ref(), "ethereum");
+        assert_eq!(Chain::Litecoin.as_ref(), "litecoin");
     }
 
     #[test]
     fn chain_name_from_str() {
         assert_eq!(Chain::from_str("bitcoin").unwrap(), Chain::Bitcoin);
         assert_eq!(Chain::from_str("cardano").unwrap(), Chain::Cardano);
+        assert_eq!(Chain::from_str("dogecoin").unwrap(), Chain::Dogecoin);
+        assert_eq!(Chain::from_str("ethereum").unwrap(), Chain::Ethereum);
+        assert_eq!(Chain::from_str("litecoin").unwrap(), Chain::Litecoin);
     }
 
     #[test]

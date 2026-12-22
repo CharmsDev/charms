@@ -116,3 +116,65 @@ fn the_released_v15_proof_verifies_under_v15_spell_vk() {
     assert!(verify_spell_proof(&proof, &tampered, &V15_SPELL_VK, 15, None).is_err());
     assert!(verify_spell_proof(&proof, &public_values, &SELF_VK, 16, Some(&falcon().1)).is_err());
 }
+
+#[test]
+fn a_commitment_op_return_prev_tx_verifies_and_rejects_missing_or_mismatched_spell() {
+    let (source, spell_cbor) = proven_commitment(
+        bitcoin_tx(vec![spending(&utxo(&funding(0xaa), 0))], vec![plain(5_000)]),
+        &token_spell(&[1000]),
+        &SELF_VK,
+    );
+    assert_eq!(source.output.last().unwrap().script_pubkey.len(), 39);
+    let spell = hosted(&[utxo(&source, 0)], &token_spell(&[1000]));
+
+    for prev_tx in [
+        Tx::Bitcoin(BitcoinTx::extended(
+            source.clone(),
+            Some(spell_cbor.clone()),
+            None,
+        )),
+        Tx::Litecoin(LitecoinTx::extended(
+            source.clone(),
+            Some(spell_cbor.clone()),
+            None,
+        )),
+        Tx::Dogecoin(DogecoinTx::extended(
+            source.clone(),
+            Some(spell_cbor.clone()),
+            None,
+        )),
+    ] {
+        check(&prover_input(spell.clone(), vec![prev_tx])).unwrap();
+    }
+
+    // Missing Extended.spell (both Simple and Extended { spell: None }) must fail closed.
+    for missing in [
+        btc(source.clone()),
+        ltc(source.clone()),
+        doge(source.clone()),
+        Tx::Bitcoin(BitcoinTx::extended(source.clone(), None, None)),
+        Tx::Dogecoin(DogecoinTx::extended(source.clone(), None, None)),
+    ] {
+        assert_rejected(
+            &prover_input(spell.clone(), vec![missing]),
+            "missing off-chain spell bytes",
+        );
+    }
+
+    // Mismatched BLAKE3 preimage must fail closed.
+    let mut wrong_cbor = spell_cbor;
+    wrong_cbor[0] ^= 0xff;
+    for mismatched in [
+        Tx::Bitcoin(BitcoinTx::extended(
+            source.clone(),
+            Some(wrong_cbor.clone()),
+            None,
+        )),
+        Tx::Dogecoin(DogecoinTx::extended(source, Some(wrong_cbor), None)),
+    ] {
+        assert_rejected(
+            &prover_input(spell.clone(), vec![mismatched]),
+            "does not match OP_RETURN commitment",
+        );
+    }
+}

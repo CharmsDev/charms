@@ -6,14 +6,15 @@ use charms_client::{
     BeamSource,
     cardano_tx::{CardanoTx, original_tx_body_hash},
     ethereum_tx::{EthereumTx, finality_message, record_with_proof},
-    finality::{bitcoin_finality_message, cardano_finality_message, litecoin_finality_message},
-    litecoin_tx::{LitecoinCarried, LitecoinFinalityCert},
+    finality::{
+        FinalityCert, bitcoin_finality_message, cardano_finality_message,
+        dogecoin_finality_message, litecoin_finality_message,
+    },
     tx::EnchantedTx,
     utxo_id_hash,
 };
 use charms_data::NativeOutput;
 use cml_chain::assets::MultiAsset;
-use ed25519_dalek::Signer;
 
 const NOT_FINAL: &str = "beaming_txs_have_finality_proofs";
 
@@ -42,8 +43,13 @@ fn claim(source: Tx) -> SpellProverInput {
     }
 }
 
-fn finality_signature(canister: u8, message: &[u8; 32]) -> [u8; 64] {
-    ed25519_key(canister).sign(message).to_bytes()
+fn finality_signature(canister: u64, message: &[u8; 32]) -> Vec<u8> {
+    sign_falcon_1024(
+        &finality_key(canister).0,
+        message,
+        &mut ChaCha20Rng::seed_from_u64(canister),
+    )
+    .unwrap()
 }
 
 fn bitcoin_source() -> Transaction {
@@ -60,11 +66,14 @@ fn a_bitcoin_beam_source_needs_a_bitcoin_finality_cert() {
     let txid = tx.compute_txid().to_byte_array();
     let certified = |canister, signed_height| {
         let message = bitcoin_finality_message(&txid, signed_height);
-        Tx::Bitcoin(BitcoinTx::WithFinalityCert {
-            tx: tx.clone(),
-            block_height: 900_000,
-            signature: finality_signature(canister, &message),
-        })
+        Tx::Bitcoin(BitcoinTx::extended(
+            tx.clone(),
+            None,
+            Some(FinalityCert {
+                block_height: 900_000,
+                signature: finality_signature(canister, &message),
+            }),
+        ))
     };
     check(&claim(certified(BITCOIN_CANISTER, 900_000))).unwrap();
     assert_rejected(&claim(btc(tx.clone())), NOT_FINAL);
@@ -77,11 +86,14 @@ fn a_litecoin_beam_source_needs_a_litecoin_finality_cert() {
     let tx = bitcoin_source();
     let txid = tx.compute_txid().to_byte_array();
     let certified = |canister, message: [u8; 32]| {
-        Tx::Litecoin(LitecoinCarried::WithFinalityCert(LitecoinFinalityCert {
-            tx: LitecoinTx::new(tx.clone()),
-            block_height: 3_000_000,
-            signature: finality_signature(canister, &message),
-        }))
+        Tx::Litecoin(LitecoinTx::extended(
+            tx.clone(),
+            None,
+            Some(FinalityCert {
+                block_height: 3_000_000,
+                signature: finality_signature(canister, &message),
+            }),
+        ))
     };
     let litecoin = litecoin_finality_message(&txid, 3_000_000);
     check(&claim(certified(LITECOIN_CANISTER, litecoin))).unwrap();
@@ -89,6 +101,33 @@ fn a_litecoin_beam_source_needs_a_litecoin_finality_cert() {
     assert_rejected(&claim(certified(BITCOIN_CANISTER, litecoin)), NOT_FINAL);
     let bitcoin = bitcoin_finality_message(&txid, 3_000_000);
     assert_rejected(&claim(certified(LITECOIN_CANISTER, bitcoin)), NOT_FINAL);
+}
+
+#[test]
+fn a_dogecoin_beam_source_needs_a_dogecoin_finality_cert() {
+    let tx = bitcoin_source();
+    let txid = tx.compute_txid().to_byte_array();
+    let certified = |canister, message: [u8; 32]| {
+        Tx::Dogecoin(DogecoinTx::extended(
+            tx.clone(),
+            None,
+            Some(FinalityCert {
+                block_height: 5_000_000,
+                signature: finality_signature(canister, &message),
+            }),
+        ))
+    };
+    let dogecoin = dogecoin_finality_message(&txid, 5_000_000);
+    check(&claim(certified(DOGECOIN_CANISTER, dogecoin))).unwrap();
+    assert_rejected(&claim(doge(tx.clone())), NOT_FINAL);
+    assert_rejected(&claim(certified(BITCOIN_CANISTER, dogecoin)), NOT_FINAL);
+    let bitcoin = bitcoin_finality_message(&txid, 5_000_000);
+    assert_rejected(&claim(certified(DOGECOIN_CANISTER, bitcoin)), NOT_FINAL);
+    let wrong_height = dogecoin_finality_message(&txid, 4_999_999);
+    assert_rejected(
+        &claim(certified(DOGECOIN_CANISTER, wrong_height)),
+        NOT_FINAL,
+    );
 }
 
 #[test]
@@ -101,7 +140,10 @@ fn a_cardano_beam_source_needs_a_cardano_finality_cert() {
         let message = cardano_finality_message(&original_tx_body_hash(tx));
         Tx::Cardano(CardanoTx::WithFinalityCert {
             tx: tx.clone(),
-            signature: finality_signature(canister, &message),
+            finality: FinalityCert {
+                block_height: 0,
+                signature: finality_signature(canister, &message),
+            },
         })
     };
     check(&claim(certified(CARDANO_CANISTER, &tx))).unwrap();
@@ -109,12 +151,12 @@ fn a_cardano_beam_source_needs_a_cardano_finality_cert() {
     assert_rejected(&claim(certified(BITCOIN_CANISTER, &tx)), NOT_FINAL);
     let mut other = tx.clone();
     other.body.fee += 1;
-    let Tx::Cardano(CardanoTx::WithFinalityCert { signature, .. }) =
+    let Tx::Cardano(CardanoTx::WithFinalityCert { finality, .. }) =
         certified(CARDANO_CANISTER, &other)
     else {
         unreachable!()
     };
-    let misattributed = Tx::Cardano(CardanoTx::WithFinalityCert { tx, signature });
+    let misattributed = Tx::Cardano(CardanoTx::WithFinalityCert { tx, finality });
     assert_rejected(&claim(misattributed), NOT_FINAL);
 }
 
@@ -135,7 +177,10 @@ fn an_ethereum_beam_source_needs_an_ethereum_finality_cert() {
     let signed = |record: EthereumTx, canister| {
         let message = finality_message(record.chain_id, &record.charms, &record.eth_tx_id());
         Tx::Ethereum(EthereumTx {
-            signature: Some(finality_signature(canister, &message)),
+            finality: Some(FinalityCert {
+                block_height: 0,
+                signature: finality_signature(canister, &message),
+            }),
             ..record
         })
     };

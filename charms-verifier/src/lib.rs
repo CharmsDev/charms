@@ -2,9 +2,8 @@
 //!
 //! [`extract_and_verify_spell`] uses the [`SPELL_VK`] and pins compiled into this build.
 //! The `wasm32-wasip3` component, built with `--features component`, exports the same check as
-//! `extract-and-verify-spell`. Default features verify released v0 to v15 Groth16 proofs. They also
-//! compile the Litecoin scrypt header-chain checker. Build with `--no-default-features`
-//! to leave those checks out.
+//! `extract-and-verify-spell`. Default features verify released v0 to v15 Groth16 proofs.
+//! Build with `--no-default-features` to leave those checks out.
 //! This crate does not prove spells.
 
 #![warn(missing_docs)]
@@ -12,7 +11,7 @@
 use charms_client::tx::Tx;
 pub use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, NormalizedTransaction, VerificationPins,
-    bitcoin_tx, cardano_tx, pins::V16DeploymentPins, request, tx,
+    bitcoin_tx, cardano_tx, pins::V16DeploymentPins, request, tx, utxo_tx,
 };
 
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
@@ -145,19 +144,96 @@ mod tests {
         serde_json::to_string(&data).expect_err("JSON rejects byte-string map keys");
     }
 
-    #[cfg(feature = "spv")]
     #[test]
-    fn a_litecoin_scrypt_header_chain_is_final() {
-        let json = include_str!("../test/litecoin-block-proof.json");
-        let carried: charms_client::litecoin_tx::LitecoinCarried =
-            serde_json::from_str(json).unwrap();
-        assert!(carried.scrypt_chain_is_final());
+    fn v16_utxo_commitment_op_return_verifies_for_bitcoin_and_dogecoin() {
+        fn encode_hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
 
-        let mut short: serde_json::Value = serde_json::from_str(json).unwrap();
-        short["headers"].as_array_mut().unwrap().pop();
-        let short: charms_client::litecoin_tx::LitecoinCarried =
-            serde_json::from_value(short).unwrap();
-        assert!(!short.scrypt_chain_is_final());
+        let prev_txid = [0x11u8; 32];
+        // P2PKH output script: OP_DUP OP_HASH160 PUSH20(<hash>) OP_EQUALVERIFY OP_CHECKSIG
+        let mut coin_script = vec![0x76, 0xa9, 0x14];
+        coin_script.extend_from_slice(&[0x22; 20]);
+        coin_script.extend_from_slice(&[0x88, 0xac]);
+        let coin_amount: u64 = 10_000_000;
+
+        let mut carried = NormalizedSpell::default();
+        carried.tx.outs = vec![NormalizedCharms::new()];
+
+        let mut committed = carried.clone();
+        committed.tx.ins = Some(vec![UtxoId(TxId(prev_txid), 0)]);
+        committed.tx.coins = Some(vec![NativeOutput {
+            amount: coin_amount,
+            dest: coin_script.clone(),
+            content: None,
+        }]);
+
+        let spell_vk = [0x16; 32];
+        let mut rng = ChaCha20Rng::seed_from_u64(42);
+        let (secret_key, public_key) = keygen_falcon_1024(&mut rng);
+        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, &committed);
+        let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
+        let spell_cbor = charms_data::util::write(&(&carried, proof)).unwrap();
+
+        let commitment_script = utxo_tx::spell_commitment_op_return(&spell_cbor);
+        assert_eq!(commitment_script.len(), 39);
+
+        let mut raw_tx = Vec::new();
+        raw_tx.extend_from_slice(&2u32.to_le_bytes()); // version 2
+        raw_tx.push(1); // 1 input
+        raw_tx.extend_from_slice(&prev_txid);
+        raw_tx.extend_from_slice(&0u32.to_le_bytes()); // vout 0
+        raw_tx.push(0); // empty script_sig
+        raw_tx.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+        raw_tx.push(2); // 2 outputs
+        raw_tx.extend_from_slice(&coin_amount.to_le_bytes());
+        raw_tx.push(coin_script.len() as u8);
+        raw_tx.extend_from_slice(&coin_script);
+        raw_tx.extend_from_slice(&0u64.to_le_bytes());
+        raw_tx.push(commitment_script.len() as u8);
+        raw_tx.extend_from_slice(commitment_script.as_bytes());
+        raw_tx.extend_from_slice(&0u32.to_le_bytes()); // locktime
+
+        let tx_hex = encode_hex(&raw_tx);
+        let bitcoin_inner = utxo_tx::BitcoinTx::from_hex(&tx_hex).unwrap();
+        let dogecoin_inner = utxo_tx::DogecoinTx::from_hex(&tx_hex).unwrap();
+
+        let pins = VerificationPins {
+            v16_falcon_pubkey: Some(public_key),
+            ..compiled_pins()
+        };
+
+        for tx in [
+            Tx::Bitcoin(utxo_tx::BitcoinTx::extended(
+                bitcoin_inner.inner().clone(),
+                Some(spell_cbor.clone()),
+                None,
+            )),
+            Tx::Dogecoin(utxo_tx::DogecoinTx::extended(
+                dogecoin_inner.inner().clone(),
+                Some(spell_cbor.clone()),
+                None,
+            )),
+        ] {
+            let verified = extract_and_verify_spell_with_pins(&tx, &spell_vk, &pins).unwrap();
+            assert_eq!(verified, committed);
+
+            let roundtripped: Tx =
+                serde_json::from_str(&serde_json::to_string(&tx).unwrap()).unwrap();
+            assert_eq!(
+                extract_and_verify_spell_with_pins(&roundtripped, &spell_vk, &pins).unwrap(),
+                committed
+            );
+
+            extract_and_verify_spell_with_pins(&tx, &[0x17; 32], &pins)
+                .expect_err("another spell VK");
+            extract_and_verify_spell_with_pins(&tx, &spell_vk, &VerificationPins::default())
+                .expect_err("no V16_FALCON_PUBKEY");
+        }
+
+        // Missing off-chain spell bytes for a 32-byte commitment must fail.
+        extract_and_verify_spell_with_pins(&Tx::Dogecoin(dogecoin_inner), &spell_vk, &pins)
+            .expect_err("missing off-chain spell bytes");
     }
 
     #[test]

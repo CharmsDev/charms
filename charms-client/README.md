@@ -12,9 +12,8 @@ charms-client = "16.0.0"
 Default features:
 
 - `pre-v16-groth16` verifies released v0 to v15 Groth16 proofs with `ark-bn254`.
-- `spv` checks proof-of-work header chains for the finality canisters and legacy metadata.
 
-Pass `--no-default-features` to leave those checks out.
+Pass `--no-default-features` to leave that check out.
 
 ```sh
 cargo test --locked -p charms-client

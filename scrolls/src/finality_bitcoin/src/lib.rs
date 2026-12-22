@@ -9,7 +9,7 @@ mod verify;
 
 use bitcoin::{MerkleBlock, Transaction, block::Header, consensus::deserialize, hashes::Hash};
 use candid::{CandidType, Deserialize};
-use charms_client::{bitcoin_tx::FINALITY_TARGET_BITS, finality::bitcoin_finality_message};
+use charms_client::finality::bitcoin_finality_message;
 #[cfg(test)]
 use ed25519_dalek::Signer;
 use getrandom::register_custom_getrandom;
@@ -19,6 +19,10 @@ use ic_cdk_management_canister::{
     cost_sign_with_schnorr, schnorr_public_key, sign_with_schnorr,
 };
 use verify::verify_bitcoin_finality;
+
+/// Compact target whose work is the Bitcoin proof-of-work finality threshold, about six
+/// mainnet blocks at `0x16507000`.
+const FINALITY_TARGET_BITS: u32 = 0x1650_7000;
 
 const MAX_HEADERS: usize = 256;
 const MAX_TX_BYTES: usize = 1_000_000;
@@ -221,12 +225,7 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 mod tests {
     use super::*;
     use bitcoin::consensus::serialize;
-    use charms_client::{
-        bitcoin_tx::BitcoinTx,
-        finality::verify_ed25519_finality,
-        tx::{EnchantedTx, VerificationPins},
-    };
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
     use std::task::{Context, Poll, Waker};
     use verify::tests::{SIX_REGTEST_BLOCKS_BITS, fixture};
 
@@ -264,27 +263,18 @@ mod tests {
             .try_into()
             .unwrap();
         let signature: [u8; 64] = cert.signature.try_into().unwrap();
-        let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), 840_000);
-        assert!(verify_ed25519_finality(
-            &finality_vkey,
-            &message,
-            &signature
-        ));
+        let txid = tx.compute_txid().to_byte_array();
+        let message = bitcoin_finality_message(&txid, 840_000);
+        let verifying_key = VerifyingKey::from_bytes(&finality_vkey).unwrap();
+        let sig = Signature::from_bytes(&signature);
+        assert!(verifying_key.verify_strict(&message, &sig).is_ok());
 
-        let mut pins = VerificationPins::default();
-        pins.finality_vkeys.bitcoin = finality_vkey;
-        let certified = BitcoinTx::WithFinalityCert {
-            tx: tx.clone(),
-            block_height: cert.block_height,
-            signature,
-        };
-        assert!(certified.proven_final_with_pins(&pins));
-        let wrong_height = BitcoinTx::WithFinalityCert {
-            tx,
-            block_height: cert.block_height + 1,
-            signature,
-        };
-        assert!(!wrong_height.proven_final_with_pins(&pins));
+        let wrong_height_message = bitcoin_finality_message(&txid, cert.block_height + 1);
+        assert!(
+            verifying_key
+                .verify_strict(&wrong_height_message, &sig)
+                .is_err()
+        );
     }
 
     #[test]

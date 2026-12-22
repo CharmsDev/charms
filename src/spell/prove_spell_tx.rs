@@ -69,7 +69,7 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
                 }
                 detected
             }
-            Chain::Cardano | Chain::Ethereum => Default::default(),
+            Chain::Cardano | Chain::Dogecoin | Chain::Ethereum => Default::default(),
         };
 
         let ProveRequest {
@@ -135,12 +135,30 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
                     &mut inner,
                     &prev_txs_by_id,
                     &scrolls_inputs,
+                    Some(spell_data.as_slice()),
                 )
                 .await?;
                 Ok(vec![match chain {
-                    Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(inner)),
-                    _ => Tx::Litecoin(LitecoinTx::new(inner).into()),
+                    Chain::Bitcoin => {
+                        Tx::Bitcoin(BitcoinTx::extended(inner, Some(spell_data), None))
+                    }
+                    _ => Tx::Litecoin(LitecoinTx::extended(inner, Some(spell_data), None)),
                 }])
+            }
+            Chain::Dogecoin => {
+                input.spell = norm_spell.clone();
+                let proof = prover.prove(input).await?;
+                let spell_data = util::write(&(clear_inputs_and_coins(norm_spell.clone()), proof))?;
+                let tx = bitcoin_tx::make_transaction(
+                    chain,
+                    &norm_spell,
+                    &change_address,
+                    &prev_txs_by_id,
+                    &spell_data,
+                    fee_rate,
+                    0,
+                )?;
+                Ok(vec![tx])
             }
             Chain::Cardano => {
                 let v16 = V16Cardano::from_pins(&prover.pins)?;
@@ -219,14 +237,15 @@ pub(crate) mod tests {
         CHANGE_OUTPUT_WEIGHT_UNITS, KEY_PATH_WITNESS_WEIGHT_UNITS, prevout,
     };
     use bitcoin::{
-        Amount, FeeRate, Network, OutPoint, ScriptBuf, TxIn, TxOut, Txid, WPubkeyHash, Weight,
-        Witness,
+        Amount, FeeRate, Network, OutPoint, PubkeyHash, ScriptBuf, TxIn, TxOut, Txid, WPubkeyHash,
+        Weight, Witness,
         hashes::Hash,
         script::Builder,
         secp256k1::{Keypair, Message, Secp256k1, SecretKey},
     };
     use charms_client::{
         NormalizedCharms, NormalizedSpell, VerificationPins,
+        bitcoin_tx::{DogecoinTx, spell_commitment_op_return},
         ethereum_tx::{EthereumTx, PlaceholderRequest, eth_verifier_digest, plan_placeholder},
         is_correct_with_pins, plain_cardano_prev_txids,
         scrolls::{
@@ -291,7 +310,7 @@ pub(crate) mod tests {
             spell_vk: None,
             caller: None,
             salt: None,
-            signature: None,
+            finality: None,
             input_sources: Vec::new(),
         };
         let expected = format!(
@@ -421,6 +440,14 @@ app_public_inputs: {}
         let [Tx::Bitcoin(tx)] = txs.as_slice() else {
             panic!("one Bitcoin transaction: {txs:?}");
         };
+        assert!(matches!(
+            tx,
+            BitcoinTx::Extended {
+                spell: Some(_),
+                finality: None,
+                ..
+            }
+        ));
         let outputs = &tx.inner().output;
         assert_eq!(outputs.len(), 4, "coins, then the spell, then change");
         assert_eq!(outputs[0].script_pubkey, p2wpkh(2));
@@ -433,6 +460,11 @@ app_public_inputs: {}
             scrolls_p2tr_script_pubkey(&scroll_key)
         );
         assert!(outputs[2].script_pubkey.is_op_return());
+        assert_eq!(outputs[2].script_pubkey.len(), 39);
+        assert_eq!(
+            outputs[2].script_pubkey,
+            spell_commitment_op_return(tx.spell_bytes().unwrap())
+        );
         assert_eq!(outputs[3].script_pubkey, p2wpkh(3));
         let verified = Tx::Bitcoin(tx.clone())
             .extract_and_verify_spell_with_pins(
@@ -558,6 +590,25 @@ app_public_inputs: {}
         let [Tx::Bitcoin(tx)] = txs.as_slice() else {
             panic!("one Bitcoin transaction: {txs:?}");
         };
+        assert!(matches!(
+            tx,
+            BitcoinTx::Extended {
+                spell: Some(_),
+                finality: None,
+                ..
+            }
+        ));
+        assert_eq!(tx.inner().output[1].script_pubkey.len(), 39);
+        assert_eq!(
+            tx.inner().output[1].script_pubkey,
+            spell_commitment_op_return(tx.spell_bytes().unwrap())
+        );
+        Tx::Bitcoin(tx.clone())
+            .extract_and_verify_spell_with_pins(
+                &SPELL_VK,
+                &VerificationPins::from_deployment_pins(&pins()),
+            )
+            .unwrap();
         let tx = tx.inner().clone();
         assert_eq!(tx.output.last().unwrap().script_pubkey, p2wpkh(3));
         let mut unsigned = tx.clone();
@@ -914,5 +965,65 @@ app_public_inputs: {}
                 .is_empty(),
             "oversized inputs must be rejected before calling teeVM"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dogecoin_spell_is_proven_built_without_scrolls_and_verifies() {
+        let p2pkh_in = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x11; 20]));
+        let p2pkh_out = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x22; 20]));
+        let mut change_payload = vec![30u8];
+        change_payload.extend_from_slice(&[0x33; 20]);
+        let change_addr = base58ck::encode_check(&change_payload);
+
+        let prev = Tx::Dogecoin(DogecoinTx::Simple(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000_000),
+                script_pubkey: p2pkh_in,
+            }],
+        }));
+        let first_input = UtxoId(prev.tx_id(), 0);
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![first_input.clone()]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 4_000_000,
+            dest: p2pkh_out.to_bytes(),
+            content: None,
+        }]);
+        let mut req = request(spell, vec![prev], Chain::Dogecoin);
+        req.change_address = change_addr;
+        req.fee_rate = 1.0;
+
+        let txs = prove_spell_tx().prove_spell_tx(req).await.unwrap();
+        let [Tx::Dogecoin(tx)] = txs.as_slice() else {
+            panic!("one Dogecoin transaction: {txs:?}");
+        };
+        assert!(matches!(
+            tx,
+            DogecoinTx::Extended {
+                spell: Some(_),
+                finality: None,
+                ..
+            }
+        ));
+        let outputs = &tx.inner().output;
+        assert_eq!(outputs.len(), 3, "coin, then the spell, then change");
+        assert_eq!(outputs[0].script_pubkey, p2pkh_out);
+        assert!(outputs[1].script_pubkey.is_op_return());
+        assert_eq!(outputs[1].script_pubkey.len(), 39);
+        assert_eq!(
+            outputs[1].script_pubkey,
+            spell_commitment_op_return(tx.spell_bytes().unwrap())
+        );
+        let verified = Tx::Dogecoin(tx.clone())
+            .extract_and_verify_spell_with_pins(
+                &SPELL_VK,
+                &VerificationPins::from_deployment_pins(&pins()),
+            )
+            .unwrap();
+        assert_eq!(verified.tx.ins, Some(vec![first_input]));
     }
 }

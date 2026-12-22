@@ -338,20 +338,17 @@ DATA STRUCTURES:
 
   Previous transactions (--prev-txs):
     Each value is one of:
-      - raw hex (auto-detected as Bitcoin or Cardano). Litecoin
-        transactions use that same encoding, so raw hex stays Bitcoin.
-        Select Litecoin with a tag.
+      - raw hex (auto-detected as Bitcoin or Cardano). Other UTXO chains
+        use that same encoding, so raw hex stays Bitcoin.
+        Select another UTXO chain with a tag.
       - YAML-tagged: '!bitcoin <hex>', '!litecoin <hex>', or '!cardano <hex>'
-      - YAML-tagged with a v16 finality certificate:
-          '!bitcoin {tx: <hex>, block_height: <n>, signature: <hex>}'
-          '!litecoin {tx: <hex>, block_height: <n>, signature: <hex>}'
-          '!cardano {tx: <hex>, signature: <hex>}'
-      - YAML-tagged with a proof-of-work header chain (legacy metadata):
-          '!bitcoin {tx: <hex>, proof: <hex>, headers: [<hex>, ...]}'
-          '!litecoin {tx: <hex>, proof: <hex>, headers: [<hex>, ...]}'
+      - YAML-tagged with off-chain spell bytes and/or a v16 finality certificate:
+          '!bitcoin {tx: <hex>, spell: <hex>, finality: {block_height: <n>, signature: <hex>}}'
+          '!litecoin {tx: <hex>, spell: <hex>, finality: {block_height: <n>, signature: <hex>}}'
+          '!cardano {tx: <hex>, finality: {block_height: <n>, signature: <hex>}}'
       - JSON: '{\"bitcoin\": \"<hex>\"}', '{\"litecoin\": \"<hex>\"}', or '{\"cardano\": \"<hex>\"}'
-        An Ethereum record may include \"signature\", the 64-byte
-        scrolls_ethereum signature as hex. Without it the record is not final.
+        An Ethereum record may include \"finality\" ({block_height, signature}).
+        Without it the record is not final.
 
   Beamed-from mapping (--beamed-from):
     YAML/JSON mapping: input_index -> [source_utxo, nonce]

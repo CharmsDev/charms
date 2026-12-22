@@ -1,12 +1,19 @@
 use super::{test_support::*, *};
 use bitcoin::{
-    OutPoint, Txid,
+    OutPoint, Txid, Witness,
     consensus::serialize,
     hashes::Hash,
     key::{Keypair, Secp256k1},
+    opcodes::{
+        OP_FALSE,
+        all::{OP_ENDIF, OP_IF},
+    },
+    script::{PushBytes, PushBytesBuf},
     secp256k1::Message,
 };
-use charms_client::scrolls::scrolls_witness;
+use charms_client::{
+    bitcoin_tx::LEGACY_SPELL_MARKER, scrolls::scrolls_witness, tx::EnchantedTx,
+};
 
 const CHAINS: [ScrollsChain; 2] = [ScrollsChain::Bitcoin, ScrollsChain::Litecoin];
 
@@ -157,17 +164,96 @@ fn the_spending_tx_must_carry_one_v16_spell() {
     let mut no_spell = spend.spending_tx.clone();
     no_spell.output.pop();
     let no_spell = with_input(&spend, |input| input.spending_tx = serialize(&no_spell));
-    assert_rejected(&no_spell, "expected exactly one spell OP_RETURN output");
+    assert_rejected(&no_spell, "expected a spell OP_RETURN output");
 
     let mut two_spells = spend.spending_tx.clone();
     two_spells.output.push(two_spells.output[1].clone());
     let two_spells = with_input(&spend, |input| input.spending_tx = serialize(&two_spells));
-    assert_rejected(&two_spells, "expected exactly one spell OP_RETURN output");
+    assert_rejected(&two_spells, "expected at most one spell OP_RETURN output");
 
     let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
     let mut v15 = empty_spell();
     v15.version = 15;
     let v15 = spend_with(creating_tx(vec![spending(funding)]), &v15);
+    assert_rejected(&v15, "must be v16, got v15");
+}
+
+#[test]
+fn witness_hosted_spell_without_op_return_is_rejected_on_bitcoin() {
+    let spend = spend_commitment();
+    let spell_cbor = spend.input.spell.clone().unwrap();
+
+    // Move the valid, Falcon-proven v16 spell CBOR out of OP_RETURN into the last input's
+    // Taproot script-path witness so BIP-341 TapSighashType::Default would not commit to it.
+    let mut witness_tx = spend.spending_tx.clone();
+    witness_tx.output.pop();
+    let mut script_builder = ScriptBuf::builder()
+        .push_opcode(OP_FALSE)
+        .push_opcode(OP_IF)
+        .push_slice(<&PushBytes>::try_from(LEGACY_SPELL_MARKER).unwrap());
+    for chunk in spell_cbor.chunks(520) {
+        script_builder = script_builder.push_slice(PushBytesBuf::try_from(chunk.to_vec()).unwrap());
+    }
+    let leaf_script = script_builder.push_opcode(OP_ENDIF).into_script();
+    let control_block = [0xc0u8; 33];
+    witness_tx.input.last_mut().unwrap().witness =
+        Witness::from_slice(&[leaf_script.as_bytes(), &control_block]);
+
+    // Sanity check: the witness-hosted spell is genuinely valid under BitcoinTx's fallback path.
+    let verification = VerificationPins {
+        v16_falcon_pubkey: spend.pins.v16_falcon_pubkey.clone(),
+        ..Default::default()
+    };
+    BitcoinTx::Simple(witness_tx.clone())
+        .extract_and_verify_spell_with_pins(&spend.pins.spell_vk, &verification)
+        .expect("witness-hosted v16 spell should parse and verify on BitcoinTx");
+
+    // Scrolls MUST reject it on both Bitcoin and Litecoin because it lacks a spell OP_RETURN.
+    let witness_spend = with_input(&spend, |input| {
+        input.spending_tx = serialize(&witness_tx);
+        input.spell = None;
+    });
+    assert_rejected(&witness_spend, "expected a spell OP_RETURN output");
+}
+
+#[test]
+fn commitment_backed_spends_verify_when_offchain_spell_matches_and_fail_otherwise() {
+    let spend = spend_commitment();
+    assert_eq!(spend.spending_tx.output.last().unwrap().script_pubkey.len(), 39);
+    let pubkey = scrolls_key(0x42).x_only_public_key().0;
+    let expected =
+        scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
+    for chain in CHAINS {
+        assert_eq!(run(&spend, chain).unwrap(), expected);
+    }
+    let sighash = run(&spend, ScrollsChain::Bitcoin).unwrap();
+    consensus_verify(
+        &signed(&spend, sighash, &scrolls_key(0x42)),
+        &spend.prevouts,
+    )
+    .unwrap();
+
+    // Missing off-chain spell bytes fails closed on both chains.
+    let missing = with_input(&spend, |input| input.spell = None);
+    assert_rejected(&missing, "missing off-chain spell bytes");
+
+    // Mismatched BLAKE3 digest fails closed on both chains.
+    let mismatched = with_input(&spend, |input| {
+        input.spell.as_mut().unwrap()[0] ^= 0xff;
+    });
+    assert_rejected(&mismatched, "BLAKE3 digest does not match");
+
+    // Unexpected off-chain spell bytes on an inline OP_RETURN spend fails closed.
+    let inline_with_extra = with_input(&super::test_support::spend(), |input| {
+        input.spell = Some(vec![1, 2, 3]);
+    });
+    assert_rejected(&inline_with_extra, "unexpected off-chain spell attachment");
+
+    // Commitment-backed v15 spell is rejected by the version guard.
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    let mut v15 = empty_spell();
+    v15.version = 15;
+    let v15 = spend_commitment_with(creating_tx(vec![spending(funding)]), &v15);
     assert_rejected(&v15, "must be v16, got v15");
 }
 

@@ -11,7 +11,7 @@ use bitcoin::hashes::Hash;
 use charms_client::{
     bitcoin_tx::BitcoinTx,
     ethereum_tx::metadata_v16_digest,
-    finality::{bitcoin_finality_message, verify_ed25519_finality},
+    finality::{bitcoin_finality_message, verify_falcon_finality},
     pins::V16DeploymentPins,
     tx::{EnchantedTx, Tx, VerificationPins},
 };
@@ -34,8 +34,8 @@ pub struct MetadataGuestInput {
     pub charms_proxy: [u8; 20],
     /// The token whose metadata gets certified.
     pub app: App,
-    /// The transaction creating the token's reference NFT, as
-    /// [`BitcoinTx::WithFinalityCert`].
+    /// The transaction creating the token's reference NFT, carrying a Falcon-1024 finality
+    /// certificate via [`BitcoinTx::Extended`].
     pub tx: BitcoinTx,
 }
 
@@ -46,8 +46,8 @@ pub struct Pins {
     pub spell_vk: [u8; 32],
     /// Falcon-1024 key that v16 spell proofs verify under. `None` until pinned.
     pub v16_falcon_pubkey: Option<Vec<u8>>,
-    /// Ed25519 key of the Bitcoin finality canister. `[0; 32]` until pinned.
-    pub bitcoin_finality_vkey: [u8; 32],
+    /// Falcon-1024 key of the Bitcoin finality canister. `None` until pinned.
+    pub bitcoin_finality_vkey: Option<Vec<u8>>,
 }
 
 impl Pins {
@@ -56,7 +56,7 @@ impl Pins {
         Self {
             spell_vk: pins.spell_vk.unwrap_or_default(),
             v16_falcon_pubkey: pins.v16_falcon_pubkey.clone(),
-            bitcoin_finality_vkey: pins.bitcoin_finality_vkey.unwrap_or_default(),
+            bitcoin_finality_vkey: pins.bitcoin_finality_vkey.clone(),
         }
     }
 }
@@ -74,31 +74,31 @@ pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
     let falcon_pubkey =
         (pins.v16_falcon_pubkey.clone()).context("V16_FALCON_PUBKEY is not pinned")?;
     ensure!(
-        pins.bitcoin_finality_vkey != [0; 32],
+        pins.bitcoin_finality_vkey.is_some(),
         "BITCOIN_FINALITY_VKEY is not pinned"
     );
     let input: MetadataGuestInput =
         util::read(stdin).context("could not decode MetadataGuestInput")?;
     let nft = reference_nft(&input.app)?;
 
-    let BitcoinTx::WithFinalityCert {
-        tx,
-        block_height,
-        signature,
-    } = &input.tx
-    else {
+    let Some(cert) = input.tx.finality() else {
         bail!("the transaction needs a Bitcoin finality certificate");
     };
-    let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), *block_height);
+    let tx = input.tx.inner();
+    let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), cert.block_height);
     ensure!(
-        verify_ed25519_finality(&pins.bitcoin_finality_vkey, &message, signature),
+        verify_falcon_finality(
+            pins.bitcoin_finality_vkey.as_deref(),
+            &message,
+            &cert.signature,
+        ),
         "the Bitcoin finality certificate does not verify"
     );
     ensure!(
-        *block_height < V16_METADATA_VERSION_BIT,
+        cert.block_height < V16_METADATA_VERSION_BIT,
         "block_height must be below 2^63"
     );
-    let version = V16_METADATA_VERSION_BIT + block_height;
+    let version = V16_METADATA_VERSION_BIT + cert.block_height;
 
     let verification = VerificationPins {
         v16_falcon_pubkey: Some(falcon_pubkey),

@@ -11,10 +11,10 @@ use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell,
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
     bitcoin_tx::{SPELL_MARKER, parse_spell_and_proof_from_op_return},
+    finality::FinalityCert,
     tx::{extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::{B32, Data, NFT, TOKEN};
-use ed25519_dalek::{Signer, SigningKey};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::Serialize;
 use serde_json::Value;
@@ -44,26 +44,28 @@ fn hex32(value: &Value) -> [u8; 32] {
 /// `(secret_key, public_key)` of a deterministic Falcon-1024 key.
 fn falcon_key(seed: u64) -> (Vec<u8>, Vec<u8>) {
     static PINNED: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static FINALITY: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
     let generate = || {
         let (secret_key, public_key) = keygen_falcon_1024(&mut ChaCha20Rng::seed_from_u64(seed));
         (secret_key.to_vec(), public_key)
     };
     match seed {
         16 => PINNED.get_or_init(generate).clone(),
+        0x0b => FINALITY.get_or_init(generate).clone(),
         _ => generate(),
     }
 }
 
-/// Holder of `BITCOIN_FINALITY_VKEY`.
-fn finality_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x0b; 32])
+/// Holder of `BITCOIN_FINALITY_VKEY` (Falcon-1024).
+fn finality_key() -> (Vec<u8>, Vec<u8>) {
+    falcon_key(0x0b)
 }
 
 fn pins() -> Pins {
     Pins {
         spell_vk: SPELL_VK,
         v16_falcon_pubkey: Some(falcon_key(16).1),
-        bitcoin_finality_vkey: finality_key().verifying_key().to_bytes(),
+        bitcoin_finality_vkey: Some(finality_key().1),
     }
 }
 
@@ -179,18 +181,23 @@ fn proven(spell: &NormalizedSpell) -> Transaction {
     proven_by(spell, &SPELL_VK, 16)
 }
 
-/// `tx` certified final at `block_height` by `key`.
-fn certified_by(tx: Transaction, block_height: u64, key: &SigningKey) -> BitcoinTx {
+/// `tx` certified final at `block_height` by Falcon-1024 `secret_key`.
+fn certified_by(tx: Transaction, block_height: u64, secret_key: &[u8]) -> BitcoinTx {
     let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), block_height);
-    BitcoinTx::WithFinalityCert {
+    let signature =
+        sign_falcon_1024(secret_key, &message, &mut ChaCha20Rng::seed_from_u64(2)).unwrap();
+    BitcoinTx::extended(
         tx,
-        block_height,
-        signature: key.sign(&message).to_bytes(),
-    }
+        None,
+        Some(FinalityCert {
+            block_height,
+            signature,
+        }),
+    )
 }
 
 fn certified(tx: Transaction) -> BitcoinTx {
-    certified_by(tx, HEIGHT, &finality_key())
+    certified_by(tx, HEIGHT, &finality_key().0)
 }
 
 fn stdin(app: App, tx: BitcoinTx) -> Vec<u8> {
@@ -250,7 +257,7 @@ fn unset_pins_fail_closed() {
         ),
         (
             Pins {
-                bitcoin_finality_vkey: [0; 32],
+                bitcoin_finality_vkey: None,
                 ..pins()
             },
             "BITCOIN_FINALITY_VKEY is not pinned",
@@ -275,33 +282,34 @@ fn only_a_certified_final_transaction_is_accepted() {
         "needs a Bitcoin finality certificate",
     );
     assert_rejected(
-        run(certified_by(
-            tx.clone(),
-            HEIGHT,
-            &SigningKey::from_bytes(&[0x0c; 32]),
-        )),
+        run(BitcoinTx::extended(tx.clone(), None, None)),
+        "needs a Bitcoin finality certificate",
+    );
+    assert_rejected(
+        run(certified_by(tx.clone(), HEIGHT, &falcon_key(0x0c).0)),
         "certificate does not verify",
     );
 
-    let BitcoinTx::WithFinalityCert { signature, .. } = certified(tx.clone()) else {
-        unreachable!()
-    };
-    let lowered = BitcoinTx::WithFinalityCert {
-        tx: tx.clone(),
-        block_height: HEIGHT - 1,
-        signature,
-    };
+    let cert = certified(tx.clone()).finality().unwrap().clone();
+    let lowered = BitcoinTx::extended(
+        tx.clone(),
+        None,
+        Some(FinalityCert {
+            block_height: HEIGHT - 1,
+            signature: cert.signature.clone(),
+        }),
+    );
     assert_rejected(run(lowered), "certificate does not verify");
     let other_tx = proven(&spell_with(&[Some(&example()), None]));
-    let transplanted = BitcoinTx::WithFinalityCert {
-        tx: other_tx,
-        block_height: HEIGHT,
-        signature,
-    };
+    let transplanted = BitcoinTx::extended(other_tx, None, Some(cert));
     assert_rejected(run(transplanted), "certificate does not verify");
 
     assert_rejected(
-        run(certified_by(tx, V16_METADATA_VERSION_BIT, &finality_key())),
+        run(certified_by(
+            tx,
+            V16_METADATA_VERSION_BIT,
+            &finality_key().0,
+        )),
         "below 2^63",
     );
 }
@@ -333,7 +341,7 @@ fn the_digest_binds_chain_contract_and_height() {
             chain_id,
             charms_proxy,
             app: token(),
-            tx: certified_by(tx.clone(), block_height, &finality_key()),
+            tx: certified_by(tx.clone(), block_height, &finality_key().0),
         };
         process(&util::write(&input).unwrap(), &pins()).unwrap()
     };
