@@ -31,7 +31,7 @@ After an upgrade, `post_upgrade` schedules a background warmup timer with expone
 ## Querying and Cycle Pricing
 
 - `vkey : () -> (Result_3) query`: free query returning the 3,586-character hex encoding of the 1,793-byte Falcon-1024 verifying key from heap or stable cache immediately after provisioning and across upgrades.
-- `certify_final`: requires `5_000_000_000` cycles (`VERIFY_CYCLES_FEE`, with no threshold-signing surcharge). Cycles are accepted only after bounds checks, hedge readiness checks, and proof verification succeed.
+- `certify_final`: requires `5_000_000_000` cycles (`VERIFY_CYCLES_FEE`, with no threshold-signing surcharge). Bounds checks, hedge readiness checks, and sufficient-cycle checks run before accepting cycles (returning a full refund if rejected); the verification fee is then accepted before scrypt PoW verification, so rejected proofs still pay the verification fee while excess cycles are refunded.
 
 ```sh
 cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_litecoin
