@@ -324,6 +324,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "bitcoin",
+ "blake3",
  "charms-app-runner",
  "charms-data",
  "cml-chain",

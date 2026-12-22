@@ -15,6 +15,7 @@ const COMPILED: &[&str] = &[
     "pre_v16_burn_script_hash",
     "bitcoin_finality_vkey",
     "litecoin_finality_vkey",
+    "dogecoin_finality_vkey",
     "cardano_finality_vkey",
     "ethereum_finality_vkey",
 ];

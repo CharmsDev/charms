@@ -547,6 +547,7 @@ dependencies = [
  "ark-groth16",
  "bincode",
  "bitcoin",
+ "blake3",
  "charms-app-runner",
  "charms-data",
  "cml-chain",

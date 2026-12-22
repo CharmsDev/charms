@@ -124,7 +124,7 @@ pub fn verify_and_sighash(
 
     let tx = match chain {
         ScrollsChain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(spending_tx.clone())),
-        ScrollsChain::Litecoin => Tx::from(LitecoinTx::new(spending_tx.clone())),
+        ScrollsChain::Litecoin => Tx::Litecoin(LitecoinTx::new(spending_tx.clone())),
     };
     let verification = VerificationPins {
         v16_falcon_pubkey: Some(falcon_pubkey),
