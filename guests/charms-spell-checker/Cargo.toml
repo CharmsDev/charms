@@ -1,0 +1,55 @@
+[package]
+name = "charms-spell-checker"
+readme = "README.md"
+description = "Recursive validation of spells creating Charms"
+
+version = "16.0.0"
+edition = "2024"
+authors = ["Ivan Mikushin <ivan@charms.dev>"]
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+# Allows compiling against a custom TEEVM_ATTESTATION_KEY (PocketIC / non-mainnet builds).
+test-overrides = ["charms-client/test-overrides"]
+
+[dependencies]
+anyhow = "1.0.105"
+charms-client = { path = "../../charms-client", version = "16.0.0", default-features = false, features = ["validate", "pre-v16-groth16"] }
+charms-data = { path = "../../charms-data", version = "16.0.0" }
+
+[build-dependencies]
+charms-client = { path = "../../charms-client", version = "16.0.0", default-features = false }
+serde_json = "1.0"
+
+[dev-dependencies]
+bitcoin = "0.32"
+charms-client = { path = "../../charms-client", version = "16.0.0", default-features = false, features = ["validate", "pre-v16-groth16", "test-support"] }
+cml-chain = { version = "6.2.0", default-features = false }
+cml-core = { version = "6.2.0", default-features = false }
+ed25519-dalek = "2"
+hex = "0.4.3"
+pallas-crypto = "1.5.2"
+rand_chacha = "0.3.1"
+serde_json = "1.0"
+sha2 = "0.10.9"
+teevm-core = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = "z"
+strip = "symbols"
+panic = "abort"
+overflow-checks = true
+
+[profile.release.package.ark-ff]
+opt-level = 3
+
+[profile.release.package.ark-ec]
+opt-level = 3
+
+[profile.release.package.ark-bn254]
+opt-level = 3

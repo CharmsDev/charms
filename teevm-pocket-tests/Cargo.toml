@@ -17,12 +17,12 @@ bitcoinconsensus = "0.106.0"
 blake3 = "1.8.9"
 candid = "0.10"
 # The guests' native builds explain a refusal that reaches teeVM only as a trap.
-charms-cardano-guest = { path = "../charms-cardano-guest" }
+charms-cardano-guest = { path = "../guests/charms-cardano-guest" }
 charms-client = { path = "../charms-client", features = ["pre-v16-groth16", "test-support"] }
 charms-data = { path = "../charms-data" }
-charms-eth-verifier-guest = { path = "../charms-eth-verifier-guest" }
-charms-metadata-guest = { path = "../charms-metadata-guest" }
-charms-scrolls-guest-common = { path = "../charms-scrolls-guest-common" }
+charms-eth-verifier-guest = { path = "../guests/charms-eth-verifier-guest" }
+charms-metadata-guest = { path = "../guests/charms-metadata-guest" }
+charms-scrolls-guest-common = { path = "../guests/charms-scrolls-guest-common" }
 cml-chain = { version = "6.2.0", default-features = false }
 cml-core = { version = "6.2.0", default-features = false }
 ed25519-dalek = "2"

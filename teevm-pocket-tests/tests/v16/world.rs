@@ -224,9 +224,9 @@ impl World {
         pins.spell_vk = Some(spell_vk);
         pins.v16_falcon_pubkey = Some(falcon_pubkey);
         let pins_file = builder.write_pins("chain-guests", &pins).unwrap();
-        let build = |crate_dir: &str| {
-            (builder.build(crate_dir, crate_dir, Some(&pins_file), None, keepalive))
-                .unwrap_or_else(|e| panic!("{crate_dir}: {e:#}"))
+        let build = |crate_name: &str| {
+            (builder.build(crate_name, crate_name, Some(&pins_file), None, keepalive))
+                .unwrap_or_else(|e| panic!("{crate_name}: {e:#}"))
         };
         let guests = Guests {
             scrolls_bitcoin: build("charms-scrolls-bitcoin-guest"),
