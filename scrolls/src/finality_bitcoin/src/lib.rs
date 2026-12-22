@@ -29,10 +29,6 @@ const FINALITY_CHAIN: FinalityChain = FinalityChain::Bitcoin;
 
 const MAX_HEADERS_PER_BATCH: usize = 256;
 #[cfg(not(test))]
-const SUBMIT_CYCLES_BASE: u128 = 500_000_000;
-#[cfg(not(test))]
-const SUBMIT_CYCLES_PER_HEADER: u128 = 50_000_000;
-#[cfg(not(test))]
 const VERIFY_CYCLES_FEE: u128 = 5_000_000_000;
 
 thread_local! {
@@ -123,21 +119,10 @@ fn tip() -> TipInfo {
     TREE.with(|tree| tree.borrow().tip_info())
 }
 
-#[ic_cdk::inspect_message]
-fn inspect_message() {
-    match ic_cdk::api::msg_method_name().as_str() {
-        "submit_headers" | "certify_final" => {
-            ic_cdk::trap("method requires cycles via an inter-canister call");
-        }
-        _ => ic_cdk::api::accept_message(),
-    }
-}
-
 #[ic_cdk::update]
 fn submit_headers(headers: Vec<Vec<u8>>) -> Result<SubmitHeadersResult, String> {
     check_batch_bounds(&headers, MAX_HEADERS_PER_BATCH, PURE_HEADER_LEN)
         .map_err(|e| format!("Input error: {e}"))?;
-    charge_submit_cycles(headers.len())?;
     let refs: Vec<&[u8]> = headers.iter().map(Vec::as_slice).collect();
     let now = verifier_time();
     TREE.with(|tree| tree.borrow_mut().submit_headers(&refs, now))
@@ -167,22 +152,6 @@ fn verifier_time() -> u64 {
 }
 
 #[cfg(not(test))]
-fn charge_submit_cycles(header_count: usize) -> Result<(), String> {
-    let required = SUBMIT_CYCLES_BASE
-        .saturating_add(SUBMIT_CYCLES_PER_HEADER.saturating_mul(header_count as u128));
-    let available = ic_cdk::api::msg_cycles_available();
-    if available < required {
-        return Err(format!(
-            "Input error: submit_headers requires {required} cycles, attached {available}"
-        ));
-    }
-    if ic_cdk::api::msg_cycles_accept(required) < required {
-        return Err("Input error: could not accept cycles for submit_headers".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(test))]
 fn charge_certify_cycles() -> Result<(), String> {
     let available = ic_cdk::api::msg_cycles_available();
     if available < VERIFY_CYCLES_FEE {
@@ -207,11 +176,6 @@ async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 fn verifier_time() -> u64 {
     tests::test_time()
-}
-
-#[cfg(test)]
-fn charge_submit_cycles(_header_count: usize) -> Result<(), String> {
-    Ok(())
 }
 
 #[cfg(test)]

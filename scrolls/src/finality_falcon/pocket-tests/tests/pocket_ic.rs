@@ -52,9 +52,6 @@ use tree_hash::TreeHash;
 const VETKD_KEY_NAME: &str = "test_key_1";
 const INITIAL_CANISTER_CYCLES: u128 = 100_000_000_000_000;
 const POW_CERTIFY_FEE: u128 = 5_000_000_000;
-const POW_SUBMIT_BASE_FEE: u128 = 500_000_000;
-const BTC_SUBMIT_PER_HEADER_FEE: u128 = 50_000_000;
-const SCRYPT_SUBMIT_PER_HEADER_FEE: u128 = 500_000_000;
 const CARDANO_BASE_FEE: u128 = 5_000_000_000;
 const CARDANO_PER_CERT_FEE: u128 = 5_000_000_000;
 const ETH_SIGN_FEE: u128 = 5_000_000_000;
@@ -635,22 +632,13 @@ impl TestEnv {
     fn pow_submit_headers(
         &self,
         id: Principal,
+        sender: Principal,
         headers: Vec<Vec<u8>>,
-        cycles: u128,
-    ) -> (Result<SubmitHeadersResult, String>, u128) {
-        let arg = encode_one(headers).expect("encode Vec<Vec<u8>>");
-        self.forward_with_cycles(id, "submit_headers", arg, cycles)
-    }
-
-    fn pow_submit_fee(kind: FinalityCanister, count: usize) -> u128 {
-        let per_header = match kind {
-            FinalityCanister::Bitcoin => BTC_SUBMIT_PER_HEADER_FEE,
-            FinalityCanister::Litecoin | FinalityCanister::Dogecoin => SCRYPT_SUBMIT_PER_HEADER_FEE,
-            FinalityCanister::Cardano | FinalityCanister::Ethereum => {
-                panic!("not a PoW canister")
-            }
-        };
-        POW_SUBMIT_BASE_FEE + per_header * count as u128
+    ) -> Result<SubmitHeadersResult, String> {
+        let (res,): (Result<SubmitHeadersResult, String>,) =
+            update_candid_as(&self.pic, id, sender, "submit_headers", (headers,))
+                .expect("submit_headers update is not rejected");
+        res
     }
 
     fn forward_with_cycles<R>(
@@ -1422,30 +1410,10 @@ fn finality_bitcoin_header_chain_certify_final_pricing_freshness_and_heap_cache(
     let proof = btc.proof();
     let expected_msg = bitcoin_finality_message(&txid, btc.block_height);
 
-    // Direct zero-cycle ingress `submit_headers` is rejected by `inspect_message`.
-    let ingress_err = update_candid_as::<(Vec<Vec<u8>>,), (Result<SubmitHeadersResult, String>,)>(
-        &env.pic,
-        id,
-        env.stranger,
-        "submit_headers",
-        (headers[..1].to_vec(),),
-    )
-    .expect_err("direct ingress submit_headers must be rejected by inspect_message");
-    assert!(
-        ingress_err.reject_message.contains("requires cycles"),
-        "unexpected inspect_message error: {ingress_err:?}"
-    );
-
-    // Insufficient cycles on `submit_headers` -> rejected with 100% refund.
-    let fee5 = TestEnv::pow_submit_fee(FinalityCanister::Bitcoin, 5);
-    let (res_short, refunded_short) = env.pow_submit_headers(id, headers[..5].to_vec(), fee5 - 1);
-    assert!(res_short.unwrap_err().contains(&fee5.to_string()));
-    assert_eq!(refunded_short, fee5 - 1);
-
-    // Permissionless stranger submits 5 real mainnet headers (depth 5 < k = 6).
-    let (sub5, refunded5) = env.pow_submit_headers(id, headers[..5].to_vec(), fee5 + 1_000_000_000);
-    let sub5 = sub5.expect("submit 5 real mainnet bitcoin headers");
-    assert_eq!(refunded5, 1_000_000_000);
+    // Permissionless stranger submits 5 real mainnet headers with zero cycles (depth 5 < k = 6).
+    let sub5 = env
+        .pow_submit_headers(id, env.stranger, headers[..5].to_vec())
+        .expect("submit 5 real mainnet bitcoin headers");
     assert_eq!(sub5.accepted, 5);
     assert_eq!(sub5.tip_height, 979_781);
 
@@ -1464,10 +1432,9 @@ fn finality_bitcoin_header_chain_certify_final_pricing_freshness_and_heap_cache(
     assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
     // Submit 6th header -> depth 6 and chainwork >= 6 * w_ref.
-    let fee1 = TestEnv::pow_submit_fee(FinalityCanister::Bitcoin, 1);
-    let (sub6, refunded6) = env.pow_submit_headers(id, vec![headers[5].clone()], fee1);
-    let sub6 = sub6.expect("submit 6th bitcoin header");
-    assert_eq!(refunded6, 0);
+    let sub6 = env
+        .pow_submit_headers(id, env.stranger, vec![headers[5].clone()])
+        .expect("submit 6th bitcoin header");
     assert_eq!(sub6.accepted, 1);
     assert_eq!(sub6.tip_height, 979_782);
 
@@ -1522,9 +1489,9 @@ fn finality_bitcoin_header_chain_certify_final_pricing_freshness_and_heap_cache(
     );
 
     // Idempotent duplicate header submission skips already-known headers.
-    let (dup, dup_refunded) = env.pow_submit_headers(id, headers[..5].to_vec(), fee5);
-    let dup = dup.expect("duplicate submission succeeds idempotently");
-    assert_eq!(dup_refunded, 0);
+    let dup = env
+        .pow_submit_headers(id, env.stranger, headers[..5].to_vec())
+        .expect("duplicate submission succeeds idempotently");
     assert_eq!(dup.accepted, 0);
     assert_eq!(dup.tip_height, 979_782);
 
@@ -1592,32 +1559,21 @@ fn finality_litecoin_header_chain_certify_final_pricing_freshness_and_heap_cache
     let proof = ltc.proof();
     let expected_msg = litecoin_finality_message(&txid, ltc.block_height);
 
-    // Junk Scrypt header fails PoW, pays exact fee, and strictly increases canister cycle balance.
+    // Invalid Scrypt header fails PoW without mutating tip.
     let mut junk_ltc = headers[0].clone();
     junk_ltc[79] ^= 0xff;
-    let ltc_fee1 = TestEnv::pow_submit_fee(FinalityCanister::Litecoin, 1);
-    let bal_before_junk = env.pic.cycle_balance(id);
-    let (junk_res, junk_refund) =
-        env.pow_submit_headers(id, vec![junk_ltc], ltc_fee1 + 500_000_000);
-    assert!(junk_res.unwrap_err().contains("Scrypt PoW"));
-    assert_eq!(junk_refund, 500_000_000);
-    assert!(
-        env.pic.cycle_balance(id) > bal_before_junk,
-        "rejected Scrypt submit_headers must not drain canister cycles"
-    );
+    let junk_err = env
+        .pow_submit_headers(id, env.stranger, vec![junk_ltc])
+        .expect_err("invalid scrypt header must fail");
+    assert!(junk_err.contains("Scrypt PoW"), "{junk_err}");
+    assert_eq!(env.pow_tip(id).height, 3_231_648);
 
-    // Submit 23 real mainnet Scrypt headers (depth 23 < k = 24).
-    let ltc_fee23 = TestEnv::pow_submit_fee(FinalityCanister::Litecoin, 23);
-    let bal_before_23 = env.pic.cycle_balance(id);
-    let (sub23, refunded23) = env.pow_submit_headers(id, headers[..23].to_vec(), ltc_fee23);
-    let sub23 = sub23.expect("submit 23 real mainnet litecoin headers");
-    assert_eq!(refunded23, 0);
+    // Submit 23 real mainnet Scrypt headers permissionlessly (depth 23 < k = 24).
+    let sub23 = env
+        .pow_submit_headers(id, env.stranger, headers[..23].to_vec())
+        .expect("submit 23 real mainnet litecoin headers");
     assert_eq!(sub23.accepted, 23);
     assert_eq!(sub23.tip_height, 3_231_671);
-    assert!(
-        env.pic.cycle_balance(id) > bal_before_23,
-        "valid 23-header Scrypt submit_headers must cover its own cycle cost"
-    );
 
     // Insufficient cycles -> rejected with 100% refund.
     let (res, refunded) = env.certify_pow(id, &proof, POW_CERTIFY_FEE - 1);
@@ -1631,9 +1587,9 @@ fn finality_litecoin_header_chain_certify_final_pricing_freshness_and_heap_cache
     assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
     // Submit 24th header -> depth 24 and work >= 24 * w_ref.
-    let (sub24, refunded24) = env.pow_submit_headers(id, vec![headers[23].clone()], ltc_fee1);
-    let sub24 = sub24.expect("submit 24th litecoin header");
-    assert_eq!(refunded24, 0);
+    let sub24 = env
+        .pow_submit_headers(id, env.stranger, vec![headers[23].clone()])
+        .expect("submit 24th litecoin header");
     assert_eq!(sub24.accepted, 1);
     assert_eq!(sub24.tip_height, 3_231_672);
 
@@ -1711,34 +1667,23 @@ fn finality_dogecoin_header_chain_auxpow_certify_final_pricing_freshness_and_hea
     let proof = doge.proof();
     let expected_msg = dogecoin_finality_message(&txid, doge.block_height);
 
-    // Legacy 80-byte header without AuxPoW payload is rejected atomically and pays its fee.
-    let doge_fee1 = TestEnv::pow_submit_fee(FinalityCanister::Dogecoin, 1);
-    let bal_before_legacy = env.pic.cycle_balance(id);
-    let (legacy_res, legacy_refund) =
-        env.pow_submit_headers(id, vec![headers[0][..80].to_vec()], doge_fee1 + 250_000_000);
-    let legacy_err = legacy_res.expect_err("legacy 80-byte dogecoin header must be rejected");
+    // Legacy 80-byte header without AuxPoW payload is rejected atomically.
+    let legacy_err = env
+        .pow_submit_headers(id, env.stranger, vec![headers[0][..80].to_vec()])
+        .expect_err("legacy 80-byte dogecoin header must be rejected");
     assert!(legacy_err.contains("AuxPoW"), "{legacy_err}");
-    assert_eq!(legacy_refund, 250_000_000);
-    assert!(env.pic.cycle_balance(id) > bal_before_legacy);
     assert_eq!(env.pow_tip(id).height, 6_507_432);
 
     // Submit 59 real mainnet AuxPoW + DigiShield headers in two batches (depth 59 < k = 60).
-    let doge_fee30 = TestEnv::pow_submit_fee(FinalityCanister::Dogecoin, 30);
-    let bal_before_30 = env.pic.cycle_balance(id);
-    let (sub_a, refund_a) = env.pow_submit_headers(id, headers[..30].to_vec(), doge_fee30);
-    let sub_a = sub_a.expect("submit first 30 dogecoin AuxPoW headers");
-    assert_eq!(refund_a, 0);
+    let sub_a = env
+        .pow_submit_headers(id, env.stranger, headers[..30].to_vec())
+        .expect("submit first 30 dogecoin AuxPoW headers");
     assert_eq!(sub_a.accepted, 30);
     assert_eq!(sub_a.tip_height, 6_507_462);
-    assert!(
-        env.pic.cycle_balance(id) > bal_before_30,
-        "valid 30-header AuxPoW submit_headers must cover its own cycle cost"
-    );
 
-    let doge_fee29 = TestEnv::pow_submit_fee(FinalityCanister::Dogecoin, 29);
-    let (sub_b, refund_b) = env.pow_submit_headers(id, headers[30..59].to_vec(), doge_fee29);
-    let sub_b = sub_b.expect("submit next 29 dogecoin AuxPoW headers");
-    assert_eq!(refund_b, 0);
+    let sub_b = env
+        .pow_submit_headers(id, env.stranger, headers[30..59].to_vec())
+        .expect("submit next 29 dogecoin AuxPoW headers");
     assert_eq!(sub_b.accepted, 29);
     assert_eq!(sub_b.tip_height, 6_507_491);
 
@@ -1754,9 +1699,9 @@ fn finality_dogecoin_header_chain_auxpow_certify_final_pricing_freshness_and_hea
     assert_eq!(refunded, 15_000_000_000 - POW_CERTIFY_FEE);
 
     // Submit 60th AuxPoW header -> depth 60 and work >= 60 * w_ref.
-    let (sub60, refund60) = env.pow_submit_headers(id, vec![headers[59].clone()], doge_fee1);
-    let sub60 = sub60.expect("submit 60th dogecoin AuxPoW header");
-    assert_eq!(refund60, 0);
+    let sub60 = env
+        .pow_submit_headers(id, env.stranger, vec![headers[59].clone()])
+        .expect("submit 60th dogecoin AuxPoW header");
     assert_eq!(sub60.accepted, 1);
     assert_eq!(sub60.tip_height, 6_507_492);
 
@@ -2079,10 +2024,9 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_five_
     env.set_unix_time_secs(btc_tip_time);
     env.pow_submit_headers(
         btc_id,
+        env.stranger,
         fixtures.bitcoin.header_bytes()[..6].to_vec(),
-        TestEnv::pow_submit_fee(FinalityCanister::Bitcoin, 6),
     )
-    .0
     .expect("sync bitcoin headers before upgrade");
     assert_eq!(env.pow_tip(btc_id).height, 979_782);
 
@@ -2159,10 +2103,9 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_five_
     env.set_unix_time_secs(ltc_tip_time);
     env.pow_submit_headers(
         ltc_id,
+        env.stranger,
         fixtures.litecoin.header_bytes()[..24].to_vec(),
-        TestEnv::pow_submit_fee(FinalityCanister::Litecoin, 24),
     )
-    .0
     .expect("sync litecoin headers before upgrade");
     env.upgrade(ltc_id, FinalityCanister::Litecoin);
     assert_eq!(
@@ -2208,20 +2151,10 @@ fn upgrade_persistence_warmup_lazy_rederivation_and_reinstall_reset_on_all_five_
     // --- Upgrade path A+B: DOGE (advance clock to DOGE tip time) ---
     env.set_unix_time_secs(doge_tip_time);
     let doge_headers = fixtures.dogecoin.header_bytes();
-    env.pow_submit_headers(
-        doge_id,
-        doge_headers[..30].to_vec(),
-        TestEnv::pow_submit_fee(FinalityCanister::Dogecoin, 30),
-    )
-    .0
-    .expect("sync doge headers 1..30 before upgrade");
-    env.pow_submit_headers(
-        doge_id,
-        doge_headers[30..60].to_vec(),
-        TestEnv::pow_submit_fee(FinalityCanister::Dogecoin, 30),
-    )
-    .0
-    .expect("sync doge headers 31..60 before upgrade");
+    env.pow_submit_headers(doge_id, env.stranger, doge_headers[..30].to_vec())
+        .expect("sync doge headers 1..30 before upgrade");
+    env.pow_submit_headers(doge_id, env.stranger, doge_headers[30..60].to_vec())
+        .expect("sync doge headers 31..60 before upgrade");
     env.upgrade(doge_id, FinalityCanister::Dogecoin);
     assert_eq!(
         env.pow_tip(doge_id).height,
