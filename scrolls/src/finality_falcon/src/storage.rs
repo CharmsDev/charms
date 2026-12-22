@@ -20,6 +20,11 @@ const HEDGE_MEMORY_ID: MemoryId = MemoryId::new(0);
 const VETKD_KEY_NAME_MEMORY_ID: MemoryId = MemoryId::new(1);
 const CACHED_PUBLIC_KEY_MEMORY_ID: MemoryId = MemoryId::new(2);
 
+/// First `MemoryId` available for canister-specific stable structures.
+///
+/// `MemoryId(0..=2)` are reserved by [`StableHedgeStore`].
+pub const FIRST_APP_MEMORY_ID: u8 = 3;
+
 const WASM_PAGE_SIZE: u64 = 65_536;
 
 /// Optional canister init / post-upgrade arguments configuring the vetKD key name.
@@ -114,6 +119,18 @@ thread_local! {
 
 fn with_memory<R>(id: MemoryId, f: impl FnOnce(VirtualMemory<DefaultMemoryImpl>) -> R) -> R {
     MEMORY_MANAGER.with(|manager| f(manager.borrow().get(id)))
+}
+
+/// Returns a `VirtualMemory` region from the shared canister `MemoryManager`.
+///
+/// Panics if `id < MemoryId::new(FIRST_APP_MEMORY_ID)` so canister state cannot collide with
+/// [`StableHedgeStore`]'s reserved slots.
+pub fn app_memory(id: MemoryId) -> VirtualMemory<DefaultMemoryImpl> {
+    assert!(
+        id >= MemoryId::new(FIRST_APP_MEMORY_ID),
+        "MemoryId is reserved by StableHedgeStore (must be >= {FIRST_APP_MEMORY_ID})"
+    );
+    MEMORY_MANAGER.with(|manager| manager.borrow().get(id))
 }
 
 fn read_length_prefixed(mem: &VirtualMemory<DefaultMemoryImpl>) -> Option<Vec<u8>> {
@@ -440,5 +457,27 @@ mod tests {
         store.write(&RecordBytes::provisioned(opened.as_bytes()));
         assert!(is_ready(&store));
         assert_eq!(load(&store).unwrap().as_bytes(), &SECRET);
+    }
+
+    #[test]
+    fn app_memory_allocates_above_reserved_slots_without_touching_hedge() {
+        StableHedgeStore::reset_for_tests();
+        let store = StableHedgeStore;
+        store.write(&RecordBytes::provisioned(&SECRET));
+
+        let mem = app_memory(MemoryId::new(FIRST_APP_MEMORY_ID));
+        assert!(mem.grow(1) >= 0);
+        mem.write(0, b"header-tree-test");
+
+        let mut buf = [0u8; 16];
+        mem.read(0, &mut buf);
+        assert_eq!(&buf, b"header-tree-test");
+        assert_eq!(load(&store).unwrap().as_bytes(), &SECRET);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved by StableHedgeStore")]
+    fn app_memory_rejects_reserved_slot() {
+        let _ = app_memory(MemoryId::new(FIRST_APP_MEMORY_ID - 1));
     }
 }

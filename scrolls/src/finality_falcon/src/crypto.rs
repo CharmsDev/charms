@@ -32,6 +32,8 @@ pub enum FinalityChain {
     Bitcoin,
     /// Litecoin finality canister (`finality_litecoin`).
     Litecoin,
+    /// Dogecoin finality canister (`finality_dogecoin`).
+    Dogecoin,
     /// Cardano finality canister (`finality_cardano`).
     Cardano,
     /// Ethereum finality canister (`scrolls_ethereum`).
@@ -44,6 +46,7 @@ impl FinalityChain {
         match self {
             Self::Bitcoin => b"bitcoin",
             Self::Litecoin => b"litecoin",
+            Self::Dogecoin => b"dogecoin",
             Self::Cardano => b"cardano",
             Self::Ethereum => b"ethereum",
         }
@@ -197,6 +200,7 @@ mod tests {
         let chains = [
             FinalityChain::Bitcoin,
             FinalityChain::Litecoin,
+            FinalityChain::Dogecoin,
             FinalityChain::Cardano,
             FinalityChain::Ethereum,
         ];
@@ -204,6 +208,7 @@ mod tests {
         assert_eq!(inputs.len(), chains.len());
         assert_eq!(FinalityChain::Bitcoin.vetkd_input(), b"bitcoin");
         assert_eq!(FinalityChain::Litecoin.vetkd_input(), b"litecoin");
+        assert_eq!(FinalityChain::Dogecoin.vetkd_input(), b"dogecoin");
         assert_eq!(FinalityChain::Cardano.vetkd_input(), b"cardano");
         assert_eq!(FinalityChain::Ethereum.vetkd_input(), b"ethereum");
 

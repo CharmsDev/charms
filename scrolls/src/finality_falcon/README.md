@@ -1,6 +1,6 @@
 # finality_falcon
 
-Shared hedged Falcon-1024 signing library for Charms finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_cardano`, `scrolls_ethereum`).
+Shared hedged Falcon-1024 signing library for Charms finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, `scrolls_ethereum`).
 
 ## Overview
 
@@ -20,3 +20,4 @@ Each finality canister derives a single Falcon-1024 (`fn-dsa` 0.4.0) signing key
 - `MemoryId(0)`: `teevm_hedge::RecordBytes` for the write-once hedge secret `S` (never cached on the heap).
 - `MemoryId(1)`: length-prefixed UTF-8 `vetkd_key_name` (defaults to `"key_1"`).
 - `MemoryId(2)`: length-prefixed `CachedPublicKey` bound to `(check_value(S), vetkd_key_name)`.
+- `MemoryId(3+)`: available to canisters via `app_memory(MemoryId)` (`FIRST_APP_MEMORY_ID = 3`).

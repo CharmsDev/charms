@@ -23,7 +23,10 @@ pub use runtime::{
     FinalitySigner, HedgeStatusResult, ProvisionResult, ProvisioningKeyResult,
     WARMUP_INITIAL_DELAY, WARMUP_MAX_DELAY, next_warmup_delay, schedule_warmup,
 };
-pub use storage::{CachedPublicKey, FinalityHedgeStore, InitArgs, StableHedgeStore};
+pub use storage::{
+    CachedPublicKey, FIRST_APP_MEMORY_ID, FinalityHedgeStore, InitArgs, StableHedgeStore,
+    app_memory,
+};
 pub use teevm_hedge::canister::{HedgeError, HedgeSlot, HedgeState, HedgeStatus};
 pub use teevm_hedge::falcon::{FalconError, IMPL_TAG, KeyPair, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 pub use teevm_hedge::{
