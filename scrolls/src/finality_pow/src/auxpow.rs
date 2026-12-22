@@ -127,13 +127,6 @@ pub fn validate_dogecoin_auxpow_wire(wire: &[u8], target: U256) -> anyhow::Resul
         "AuxPoW parent block cannot have Dogecoin chain ID {DOGECOIN_CHAIN_ID}"
     );
 
-    // Parent Scrypt(1024, 1, 1) PoW must satisfy Dogecoin's target.
-    let parent_pow = U256::from_le_bytes(scrypt_pow_hash(&parent_header.raw));
-    ensure!(
-        parent_pow <= target,
-        "AuxPoW parent Scrypt PoW misses Dogecoin target"
-    );
-
     // Parent coinbase transaction must sit at index 0 of the parent block's Merkle tree.
     let coinbase_txid = coinbase_tx.compute_txid().to_byte_array();
     let computed_parent_root = check_merkle_branch(coinbase_txid, &coinbase_branch, 0);
@@ -188,6 +181,13 @@ pub fn validate_dogecoin_auxpow_wire(wire: &[u8], target: U256) -> anyhow::Resul
     ensure!(
         chain_index == expected_index,
         "AuxPoW chain Merkle index {chain_index} != expected {expected_index}"
+    );
+
+    // Run Scrypt(1024, 1, 1) last so structurally invalid AuxPoW headers fail before hashing.
+    let parent_pow = U256::from_le_bytes(scrypt_pow_hash(&parent_header.raw));
+    ensure!(
+        parent_pow <= target,
+        "AuxPoW parent Scrypt PoW misses Dogecoin target"
     );
 
     Ok(doge_header)

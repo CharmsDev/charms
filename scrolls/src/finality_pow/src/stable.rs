@@ -188,6 +188,10 @@ impl HeaderStore for StableHeaderStore {
         self.side_blocks.remove(&(height, hash));
     }
 
+    fn first_side_block_height(&self) -> Option<u64> {
+        self.side_blocks.first_key_value().map(|((h, _), _)| h)
+    }
+
     fn side_blocks_sorted(&self) -> Vec<(u64, [u8; 32])> {
         self.side_blocks.keys().collect()
     }

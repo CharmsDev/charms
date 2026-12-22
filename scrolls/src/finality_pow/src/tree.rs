@@ -183,6 +183,9 @@ pub trait HeaderStore {
     /// Removes a block from the side-branch pruning index.
     fn remove_side_block(&mut self, height: u64, hash: [u8; 32]);
 
+    /// Returns the lowest height currently present in the side-branch index, in O(1).
+    fn first_side_block_height(&self) -> Option<u64>;
+
     /// Returns all currently indexed side-branch `(height, hash)` entries in ascending height order.
     fn side_blocks_sorted(&self) -> Vec<(u64, [u8; 32])>;
 }
@@ -254,6 +257,10 @@ impl HeaderStore for InMemoryStore {
         self.side_blocks.remove(&(height, hash));
     }
 
+    fn first_side_block_height(&self) -> Option<u64> {
+        self.side_blocks.first().map(|(h, _)| *h)
+    }
+
     fn side_blocks_sorted(&self) -> Vec<(u64, [u8; 32])> {
         self.side_blocks.iter().copied().collect()
     }
@@ -267,6 +274,8 @@ struct StagedDiff {
     canonical_writes: BTreeMap<u64, Option<[u8; 32]>>,
     side_added: BTreeSet<(u64, [u8; 32])>,
     side_removed: BTreeSet<(u64, [u8; 32])>,
+    /// Loaded lazily at most once per batch when pruning actually expires a side block.
+    cached_side_blocks: Option<BTreeSet<(u64, [u8; 32])>>,
 }
 
 impl StagedDiff {
@@ -278,6 +287,7 @@ impl StagedDiff {
             canonical_writes: BTreeMap::new(),
             side_added: BTreeSet::new(),
             side_removed: BTreeSet::new(),
+            cached_side_blocks: None,
         }
     }
 
@@ -319,22 +329,41 @@ impl StagedDiff {
     fn insert_side_block(&mut self, height: u64, hash: [u8; 32]) {
         self.side_removed.remove(&(height, hash));
         self.side_added.insert((height, hash));
+        if let Some(set) = &mut self.cached_side_blocks {
+            set.insert((height, hash));
+        }
     }
 
     fn remove_side_block(&mut self, height: u64, hash: [u8; 32]) {
         self.side_added.remove(&(height, hash));
         self.side_removed.insert((height, hash));
+        if let Some(set) = &mut self.cached_side_blocks {
+            set.remove(&(height, hash));
+        }
     }
 
-    fn side_blocks_sorted<S: HeaderStore>(&self, base: &S) -> Vec<(u64, [u8; 32])> {
-        let mut set: BTreeSet<(u64, [u8; 32])> = base.side_blocks_sorted().into_iter().collect();
-        for key in &self.side_removed {
-            set.remove(key);
+    fn has_stale_side_blocks<S: HeaderStore>(&self, base: &S, cutoff: u64) -> bool {
+        if let Some(set) = &self.cached_side_blocks {
+            return set.first().is_some_and(|(h, _)| *h < cutoff);
         }
-        for key in &self.side_added {
-            set.insert(*key);
+        if self.side_added.first().is_some_and(|(h, _)| *h < cutoff) {
+            return true;
         }
-        set.into_iter().collect()
+        base.first_side_block_height().is_some_and(|h| h < cutoff)
+    }
+
+    fn ensure_side_blocks_loaded<S: HeaderStore>(&mut self, base: &S) {
+        if self.cached_side_blocks.is_none() {
+            let mut set: BTreeSet<(u64, [u8; 32])> =
+                base.side_blocks_sorted().into_iter().collect();
+            for key in &self.side_removed {
+                set.remove(key);
+            }
+            for key in &self.side_added {
+                set.insert(*key);
+            }
+            self.cached_side_blocks = Some(set);
+        }
     }
 
     fn commit<S: HeaderStore>(self, store: &mut S) {
@@ -528,7 +557,21 @@ impl<S: HeaderStore> HeaderTree<S> {
                 pure_preview.bits
             );
 
-            // 3. Chain-specific PoW (and full AuxPoW for Dogecoin).
+            // 3. Cheap timestamp bounds before expensive PoW: B.time > MTP_11(P) and <= verifier_time + 2h.
+            let mtp = self.mtp_11(&overlay, parent)?;
+            ensure!(
+                u64::from(pure_preview.time) > u64::from(mtp),
+                "header[{idx}]: timestamp {} must exceed MTP(11) {mtp}",
+                pure_preview.time
+            );
+            let max_allowed_time = verifier_time.saturating_add(TWO_HOURS_SECS);
+            ensure!(
+                u64::from(pure_preview.time) <= max_allowed_time,
+                "header[{idx}]: timestamp {} exceeds verifier_time + 2h ({max_allowed_time})",
+                pure_preview.time
+            );
+
+            // 4. Chain-specific PoW (and full AuxPoW for Dogecoin).
             let pure = match self.spec.pow_rule {
                 PowRule::Sha256d => {
                     ensure!(
@@ -548,20 +591,6 @@ impl<S: HeaderStore> HeaderTree<S> {
                 PowRule::DogecoinAuxPow => validate_dogecoin_auxpow_wire(wire, target)
                     .map_err(|e| anyhow!("header[{idx}]: {e}"))?,
             };
-
-            // 4. B.time > MTP_11(P) and B.time <= verifier_time + 2h.
-            let mtp = self.mtp_11(&overlay, parent)?;
-            ensure!(
-                u64::from(pure.time) > u64::from(mtp),
-                "header[{idx}]: timestamp {} must exceed MTP(11) {mtp}",
-                pure.time
-            );
-            let max_allowed_time = verifier_time.saturating_add(TWO_HOURS_SECS);
-            ensure!(
-                u64::from(pure.time) <= max_allowed_time,
-                "header[{idx}]: timestamp {} exceeds verifier_time + 2h ({max_allowed_time})",
-                pure.time
-            );
 
             // 5. Insert the 80-byte pure header with chainwork(B) (AuxPoW payload discarded).
             let block_work = U256::work_from_target(target)
@@ -892,25 +921,43 @@ impl<S: HeaderStore> HeaderTree<S> {
             .tip
             .1
             .saturating_sub(self.spec.finality.max_reorg_depth);
-        let side_blocks = overlay.side_blocks_sorted(&self.store);
+        if !overlay.has_stale_side_blocks(&self.store, cutoff) {
+            return;
+        }
+        overlay.ensure_side_blocks_loaded(&self.store);
+
         let mut pruned: HashSet<[u8; 32]> = HashSet::new();
+        let mut to_remove: Vec<(u64, [u8; 32])> = Vec::new();
+        let mut max_pruned_height: Option<u64> = None;
 
-        for (height, hash) in side_blocks {
-            let should_prune = if height < cutoff {
-                true
-            } else if !pruned.is_empty() {
-                overlay
-                    .get_header(&self.store, &hash)
-                    .is_some_and(|rec| pruned.contains(&rec.header().prev_blockhash))
-            } else {
-                false
-            };
-
-            if should_prune {
-                overlay.remove_side_block(height, hash);
-                overlay.remove_header(&hash);
-                pruned.insert(hash);
+        if let Some(set) = &overlay.cached_side_blocks {
+            for &(height, hash) in set {
+                if height >= cutoff {
+                    let Some(max_h) = max_pruned_height else {
+                        break;
+                    };
+                    if height > max_h.saturating_add(1) {
+                        break;
+                    }
+                }
+                let should_prune = if height < cutoff {
+                    true
+                } else {
+                    overlay
+                        .get_header(&self.store, &hash)
+                        .is_some_and(|rec| pruned.contains(&rec.header().prev_blockhash))
+                };
+                if should_prune {
+                    to_remove.push((height, hash));
+                    pruned.insert(hash);
+                    max_pruned_height = Some(height);
+                }
             }
+        }
+
+        for (height, hash) in to_remove {
+            overlay.remove_side_block(height, hash);
+            overlay.remove_header(&hash);
         }
     }
 }

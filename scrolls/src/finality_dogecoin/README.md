@@ -23,7 +23,7 @@ Controller-only hedge endpoints (`provisioning_key`, `provision`, `hedge_status`
 ## Cycle Pricing
 
 - `vkey` and `tip`: free queries.
-- `submit_headers`: permissionless update (bounded to 64 headers / 100 KB per wire header / 1.5 MB per batch).
+- `submit_headers`: permissionless inter-canister update (bounded to 64 headers / 100 KB per wire header / 1.5 MB per batch) charging `500_000_000 + 500_000_000 * headers.len()` cycles before AuxPoW/Scrypt validation; excess cycles are refunded and `inspect_message` rejects direct zero-cycle ingress calls.
 - `certify_final`: requires `5_000_000_000` cycles (`VERIFY_CYCLES_FEE`). Bounds, signing-readiness, and sufficient-cycle checks run before accepting cycles; excess cycles are refunded.
 
 ```sh
