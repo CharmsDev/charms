@@ -16,7 +16,9 @@ use charms_client::{
         BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER, checked_output_sum,
         spell_commitment_op_return,
     },
-    scrolls::{SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell},
+    scrolls::{
+        SCROLLS_P2PKH_INPUT_WEIGHT_UNITS, SCROLLS_WITNESS_WEIGHT_UNITS, is_coinbase_hosted_spell,
+    },
     tx::{Chain, Tx},
 };
 use charms_data::{TxId, UtxoId, util};
@@ -393,8 +395,9 @@ pub fn add_spell(
 }
 
 /// Inputs minus outputs minus the fee for `tx` with its input signatures and a change output:
-/// [`LEGACY_P2PKH_INPUT_WEIGHT_UNITS`] per input on Dogecoin, or [`SCROLLS_WITNESS_WEIGHT_UNITS`]
-/// per Scrolls input and [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per other input on Bitcoin and Litecoin.
+/// [`SCROLLS_P2PKH_INPUT_WEIGHT_UNITS`] per Scrolls input and [`LEGACY_P2PKH_INPUT_WEIGHT_UNITS`]
+/// per other input on Dogecoin, or [`SCROLLS_WITNESS_WEIGHT_UNITS`] per Scrolls input and
+/// [`KEY_PATH_WITNESS_WEIGHT_UNITS`] per other input on Bitcoin and Litecoin.
 pub fn compute_change_amount(
     chain: Chain,
     fee_rate: FeeRate,
@@ -404,12 +407,18 @@ pub fn compute_change_amount(
 ) -> anyhow::Result<Amount> {
     let witness_weight = match chain {
         Chain::Dogecoin => {
-            ensure!(
-                scrolls_inputs == 0,
-                "Dogecoin does not support Scrolls inputs"
-            );
-            Weight::from_wu(LEGACY_P2PKH_INPUT_WEIGHT_UNITS)
-                .checked_mul(tx.input.len() as u64)
+            let user_inputs = tx
+                .input
+                .len()
+                .checked_sub(scrolls_inputs)
+                .ok_or_else(|| anyhow!("more Scrolls inputs than inputs"))?;
+            Weight::from_wu(SCROLLS_P2PKH_INPUT_WEIGHT_UNITS)
+                .checked_mul(scrolls_inputs as u64)
+                .zip(
+                    Weight::from_wu(LEGACY_P2PKH_INPUT_WEIGHT_UNITS)
+                        .checked_mul(user_inputs as u64),
+                )
+                .and_then(|(scrolls, user)| scrolls.checked_add(user))
                 .ok_or_else(|| anyhow!("input signature weight overflow"))?
         }
         _ => {
@@ -1132,6 +1141,79 @@ mod tests {
         }
         let signed_bytes = serialize(&signed).len() as f64;
         let actual_fee_rate = paid_fee as f64 / signed_bytes;
+        assert!(
+            actual_fee_rate >= requested_fee_rate,
+            "actual fee rate {actual_fee_rate} must be >= requested {requested_fee_rate}"
+        );
+    }
+
+    #[test]
+    fn dogecoin_scrolls_inputs_reserve_p2pkh_script_sig_weight() {
+        assert_eq!(SCROLLS_P2PKH_INPUT_WEIGHT_UNITS, 428);
+        let change_addr = dogecoin_base58(DOGE_MAIN_PUBKEY_VERSION, [0x45; 20]);
+        let coin_spk = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([0x56; 20]));
+
+        let prev_scrolls = funding_tx(50_000_000, coin_spk.clone());
+        let prev_user = funding_tx(50_000_000, coin_spk.clone());
+        let id_scrolls = TxId(prev_scrolls.compute_txid().to_byte_array());
+        let id_user = TxId(prev_user.compute_txid().to_byte_array());
+        let prev_txs = BTreeMap::from([
+            (id_scrolls, Tx::Dogecoin(DogecoinTx::Simple(prev_scrolls))),
+            (id_user, Tx::Dogecoin(DogecoinTx::Simple(prev_user))),
+        ]);
+
+        let spell = coin_spell(
+            vec![UtxoId(id_scrolls, 0), UtxoId(id_user, 0)],
+            vec![NativeOutput {
+                amount: 10_000_000,
+                dest: coin_spk.to_bytes(),
+                content: None,
+            }],
+        );
+        let tx = from_spell(&spell).unwrap();
+        let fee_rate = FeeRate::from_sat_per_kwu(2_500);
+
+        let one_scrolls =
+            compute_change_amount(Chain::Dogecoin, fee_rate, &tx, &prev_txs, 1).unwrap();
+        let all_scrolls =
+            compute_change_amount(Chain::Dogecoin, fee_rate, &tx, &prev_txs, 2).unwrap();
+        let expected_weight = tx.weight().to_wu()
+            + SCROLLS_P2PKH_INPUT_WEIGHT_UNITS
+            + LEGACY_P2PKH_INPUT_WEIGHT_UNITS
+            + CHANGE_OUTPUT_WEIGHT_UNITS;
+        let expected_fee = fee_rate
+            .fee_wu(Weight::from_wu(expected_weight))
+            .unwrap()
+            .to_sat();
+        assert_eq!(one_scrolls.to_sat(), 90_000_000 - expected_fee);
+        assert_eq!(all_scrolls, one_scrolls);
+
+        let err = compute_change_amount(Chain::Dogecoin, fee_rate, &tx, &prev_txs, 3).unwrap_err();
+        assert!(
+            err.to_string().contains("more Scrolls inputs than inputs"),
+            "{err}"
+        );
+
+        let requested_fee_rate = 10.0;
+        let Tx::Dogecoin(built) = make_transaction(
+            Chain::Dogecoin,
+            &spell,
+            &change_addr,
+            &prev_txs,
+            b"doge-scrolls-fee-sizing-test",
+            requested_fee_rate,
+            1,
+        )
+        .unwrap() else {
+            panic!("dogecoin tx");
+        };
+        let mut signed = built.inner().clone();
+        let paid_fee = 100_000_000 - signed.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+        let max_p2pkh_script_sig = ScriptBuf::from_bytes(vec![0xaa; 107]);
+        for input in &mut signed.input {
+            input.script_sig = max_p2pkh_script_sig.clone();
+        }
+        let actual_fee_rate = paid_fee as f64 / serialize(&signed).len() as f64;
         assert!(
             actual_fee_rate >= requested_fee_rate,
             "actual fee rate {actual_fee_rate} must be >= requested {requested_fee_rate}"

@@ -4,7 +4,7 @@ use crate::tx::bitcoin_tx::{
     ensure_litecoin_coin_dust, litecoin_output_script_ok, make_transaction,
 };
 use anyhow::{Context, anyhow, bail, ensure};
-use bitcoin::Script;
+use bitcoin::{PubkeyHash, Script, ScriptBuf, WitnessProgram, WitnessVersion, hashes::Hash};
 use charms_client::{
     BeamSource, CURRENT_VERSION, NormalizedSpell, VerificationPins,
     cardano_tx::OutputContent,
@@ -18,13 +18,15 @@ use std::{
     str::FromStr,
 };
 
-/// A v16 Scrolls output's size before teeVM names its key.
-const P2TR_PLACEHOLDER: [u8; 34] = {
-    let mut script = [0; 34];
-    script[0] = 0x51;
-    script[1] = 0x20;
-    script
-};
+fn unbound_scrolls_script_pubkey(chain: Chain) -> ScriptBuf {
+    match chain {
+        Chain::Dogecoin => ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()),
+        _ => ScriptBuf::new_witness_program(
+            &WitnessProgram::new(WitnessVersion::V1, &[0u8; 32])
+                .expect("32-byte witness v1 program"),
+        ),
+    }
+}
 
 /// Whether `AppRunner::run_all` runs `app`'s binary: it has a public or private input, is not a
 /// simple transfer, or changes version.
@@ -298,7 +300,7 @@ pub fn validate_request_structure(
     pins: &VerificationPins,
 ) -> anyhow::Result<()> {
     let chain = prove_request.chain;
-    if matches!(chain, Chain::Bitcoin | Chain::Litecoin) {
+    if matches!(chain, Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin) {
         let ins_len = prove_request.spell.tx.ins.as_ref().map_or(0, Vec::len);
         ensure!(
             ins_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
@@ -315,17 +317,6 @@ pub fn validate_request_structure(
             scrolls_len <= crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS,
             "spell has {scrolls_len} Scrolls outputs, exceeding maximum {}",
             crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS
-        );
-    }
-    if chain == Chain::Dogecoin {
-        ensure!(
-            prove_request
-                .spell
-                .tx
-                .scrolls
-                .as_ref()
-                .is_none_or(BTreeSet::is_empty),
-            "Dogecoin does not support Scrolls outputs"
         );
     }
     prove_request.prev_txs = charms_client::bind_prev_txs(
@@ -459,7 +450,7 @@ pub(super) fn ensure_hosted_tx_builds(
     let coins = sized.tx.coins.as_mut().context("coins must be present")?;
     for (i, coin) in coins.iter_mut().enumerate() {
         if scrolls.contains(&(i as u32)) && coin.dest.is_empty() {
-            coin.dest = P2TR_PLACEHOLDER.to_vec();
+            coin.dest = unbound_scrolls_script_pubkey(chain).to_bytes();
             continue;
         }
         ensure!(
@@ -1166,14 +1157,37 @@ app_public_inputs: {}
         // Valid Dogecoin P2PKH spell passes.
         validate(&mut make_req(p2pkh.to_bytes(), None, None)).unwrap();
 
-        // Non-empty scrolls rejected on Dogecoin.
-        let err = validate(&mut make_req(
+        validate(&mut make_req(
             p2pkh.to_bytes(),
             None,
             Some(BTreeSet::from([0])),
         ))
+        .unwrap();
+        validate(&mut make_req(
+            Vec::new(),
+            None,
+            Some(BTreeSet::from([0])),
+        ))
+        .unwrap();
+
+        let oversized_scrolls: BTreeSet<u32> =
+            (0..=crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS as u32).collect();
+        let err = validate(&mut make_req(
+            p2pkh.to_bytes(),
+            None,
+            Some(oversized_scrolls),
+        ))
         .unwrap_err();
-        assert!(err.to_string().contains("Scrolls"), "{err}");
+        assert!(err.to_string().contains("exceeding maximum"), "{err}");
+
+        let mut oversized_ins_req = make_req(p2pkh.to_bytes(), None, None);
+        oversized_ins_req.spell.tx.ins = Some(
+            (0..=crate::tx::scrolls_bitcoin::MAX_SCROLLS_LOOKUPS as u32)
+                .map(|vout| UtxoId(prev.tx_id(), vout))
+                .collect(),
+        );
+        let err = validate(&mut oversized_ins_req).unwrap_err();
+        assert!(err.to_string().contains("exceeding maximum"), "{err}");
 
         // Non-None coin content rejected on Dogecoin.
         let err = validate(&mut make_req(
