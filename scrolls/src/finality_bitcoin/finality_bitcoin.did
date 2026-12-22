@@ -1,4 +1,4 @@
-// Ed25519 signature over `bitcoin_finality_message(txid, block_height)`.
+// Falcon-1024 signature over `bitcoin_finality_message(txid, block_height)`.
 type FinalityCert = record { signature : blob; block_height : nat64 };
 // Consensus-encoded Bitcoin data proving `tx` final: `coinbase_proof` places `coinbase_tx`
 // first in the block `tx_proof` places `tx` in, and `headers` extend that block.
@@ -9,9 +9,27 @@ type FinalityProof = record {
   headers : vec blob;
   coinbase_tx : blob;
 };
+type HedgeError = variant {
+  NotReady;
+  Unauthorized;
+  InvalidArgument : text;
+  DecryptionFailed;
+};
+type HedgeState = variant { AwaitingSecret; Ready; WaitingForProvisioningKey };
+type HedgeStatus = record { state : HedgeState; check_value : opt blob };
+// Optional canister init / post-upgrade arguments configuring the vetKD key name.
+type InitArgs = record {
+  // Override for the ICP vetKD key name (defaults to [`DEFAULT_VETKD_KEY_NAME`]).
+  vetkd_key_name : opt text;
+};
 type Result = variant { Ok : FinalityCert; Err : text };
-type Result_1 = variant { Ok : text; Err : text };
-service : {
+type Result_1 = variant { Ok : HedgeStatus; Err : HedgeError };
+type Result_2 = variant { Ok : blob; Err : HedgeError };
+type Result_3 = variant { Ok : text; Err : text };
+service : (opt InitArgs) -> {
   certify_final : (FinalityProof) -> (Result);
-  vkey : () -> (Result_1);
+  hedge_status : () -> (Result_1);
+  provision : (blob) -> (Result_1);
+  provisioning_key : () -> (Result_2);
+  vkey : () -> (Result_3) query;
 }

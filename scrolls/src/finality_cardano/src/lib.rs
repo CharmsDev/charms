@@ -2,30 +2,31 @@
 //!
 //! `certify_final` verifies a Mithril certificate chain back to the pinned mainnet
 //! genesis key, checks Merkle inclusion and depth, then signs the Cardano finality
-//! message with Ed25519.
+//! message with hedged Falcon-1024.
 
 #![warn(missing_docs)]
 
 mod mithril_verify;
 
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
 
 use candid::{CandidType, Deserialize};
 use charms_client::{
     cardano_tx::original_tx_body_hash_from_raw, finality::cardano_finality_message,
 };
-#[cfg(test)]
-use ed25519_dalek::Signer;
-use getrandom::register_custom_getrandom;
-#[cfg(not(test))]
-use ic_cdk_management_canister::{
-    SchnorrAlgorithm, SchnorrKeyId, SchnorrPublicKeyArgs, SignWithSchnorrArgs,
-    cost_sign_with_schnorr, schnorr_public_key, sign_with_schnorr,
+use finality_falcon::{
+    FinalityChain, FinalitySigner, HedgeStatusResult, InitArgs, ProvisionResult,
+    ProvisioningKeyResult, StableHedgeStore, schedule_warmup,
 };
 use mithril_verify::{
     MIN_CARDANO_FINALITY_DEPTH, MITHRIL_GENESIS_VK, MITHRIL_NETWORK, VerifiedChain,
     parse_certificate, parse_transactions_proof,
 };
+use serde_bytes::ByteBuf;
+
+const FINALITY_CHAIN: FinalityChain = FinalityChain::Cardano;
 
 /// A Cardano transaction and the Mithril data proving it final.
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -39,16 +40,37 @@ struct FinalityProof {
     transactions_proof: String,
 }
 
-/// Ed25519 signature over `cardano_finality_message(tx_body_hash)`.
+/// Falcon-1024 signature over `cardano_finality_message(tx_body_hash)`.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct FinalityCert {
     tx_body_hash: Vec<u8>,
     signature: Vec<u8>,
 }
 
+#[cfg(not(feature = "test-overrides"))]
+fn genesis_vk() -> [u8; 32] {
+    MITHRIL_GENESIS_VK
+}
+
+#[cfg(feature = "test-overrides")]
+fn genesis_vk() -> [u8; 32] {
+    match option_env!("FINALITY_CARDANO_TEST_GENESIS_VK") {
+        Some(hex_vk) => hex::decode(hex_vk)
+            .expect("FINALITY_CARDANO_TEST_GENESIS_VK must be valid hex")
+            .try_into()
+            .expect("FINALITY_CARDANO_TEST_GENESIS_VK must be 32 bytes"),
+        None => MITHRIL_GENESIS_VK,
+    }
+}
+
 thread_local! {
     static CHAIN: RefCell<VerifiedChain> =
-        RefCell::new(VerifiedChain::new(MITHRIL_GENESIS_VK, MITHRIL_NETWORK));
+        RefCell::new(VerifiedChain::new(genesis_vk(), MITHRIL_NETWORK));
+    static SIGNER: Rc<FinalitySigner> = Rc::new(FinalitySigner::new());
+}
+
+fn signer() -> Rc<FinalitySigner> {
+    SIGNER.with(Rc::clone)
 }
 
 const MAX_CERTIFICATES_PER_CALL: usize = 16;
@@ -59,6 +81,59 @@ const MAX_TRANSACTIONS_PROOF_BYTES: usize = 262_144;
 const VERIFY_CYCLES_PER_CERT: u128 = 5_000_000_000;
 #[cfg(not(test))]
 const VERIFY_CYCLES_BASE: u128 = 5_000_000_000;
+
+#[ic_cdk::init]
+fn init(args: Option<InitArgs>) {
+    StableHedgeStore
+        .init(args)
+        .unwrap_or_else(|e| ic_cdk::trap(&e));
+}
+
+#[ic_cdk::post_upgrade]
+fn post_upgrade(args: Option<InitArgs>) {
+    StableHedgeStore
+        .post_upgrade(args)
+        .unwrap_or_else(|e| ic_cdk::trap(&e));
+    if FinalitySigner::is_ready(&StableHedgeStore) {
+        schedule_warmup(Duration::ZERO, || async {
+            if !FinalitySigner::is_ready(&StableHedgeStore) {
+                return Ok(());
+            }
+            let key_name = StableHedgeStore.vetkd_key_name();
+            let signer = signer();
+            if signer.has_cached_keypair(&StableHedgeStore, &key_name) {
+                return Ok(());
+            }
+            signer
+                .ensure_keypair(&StableHedgeStore, &key_name, FINALITY_CHAIN)
+                .await
+                .map(|_| ())
+        });
+    }
+}
+
+#[ic_cdk::update]
+async fn provisioning_key() -> ProvisioningKeyResult {
+    FinalitySigner::provisioning_key().await
+}
+
+#[ic_cdk::update]
+async fn provision(sealed: ByteBuf) -> ProvisionResult {
+    let key_name = StableHedgeStore.vetkd_key_name();
+    signer()
+        .provision(
+            &StableHedgeStore,
+            &key_name,
+            FINALITY_CHAIN,
+            sealed.as_slice(),
+        )
+        .await
+}
+
+#[ic_cdk::update]
+fn hedge_status() -> HedgeStatusResult {
+    FinalitySigner::hedge_status(&StableHedgeStore)
+}
 
 /// Verifies and caches Mithril certificate JSON, for chains too large for one `certify_final`.
 #[ic_cdk::update]
@@ -78,6 +153,7 @@ fn is_verified(certificate_hash: String) -> bool {
 #[ic_cdk::update]
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
     check_proof_bounds(&proof).map_err(input_error)?;
+    signer().require_signing_ready(&StableHedgeStore)?;
     charge_certify_cycles(proof.certificates.len())?;
     let tx_body_hash = CHAIN
         .with_borrow_mut(|chain| verify_final(chain, &proof))
@@ -112,9 +188,12 @@ fn check_proof_bounds(proof: &FinalityProof) -> anyhow::Result<()> {
     check_certificates_bounds(&proof.certificates)
 }
 
-#[ic_cdk::update]
-async fn vkey() -> Result<String, String> {
-    public_key().await.map(hex::encode)
+#[ic_cdk::query]
+fn vkey() -> Result<String, String> {
+    let key_name = StableHedgeStore.vetkd_key_name();
+    signer()
+        .public_key_query(&StableHedgeStore, &key_name)
+        .map(hex::encode)
 }
 
 fn input_error(e: anyhow::Error) -> String {
@@ -150,39 +229,23 @@ async fn certify(tx_body_hash: [u8; 32]) -> Result<FinalityCert, String> {
 }
 
 #[cfg(not(test))]
-fn derivation_path() -> Vec<Vec<u8>> {
-    vec![b"finality".to_vec(), b"cardano".to_vec()]
+fn verify_cycles_required(cert_count: usize) -> u128 {
+    VERIFY_CYCLES_BASE.saturating_add(VERIFY_CYCLES_PER_CERT.saturating_mul(cert_count as u128))
 }
 
 #[cfg(not(test))]
-fn key_id() -> SchnorrKeyId {
-    SchnorrKeyId {
-        algorithm: SchnorrAlgorithm::Ed25519,
-        name: "key_1".into(),
-    }
-}
-
-#[cfg(not(test))]
-async fn public_key() -> Result<Vec<u8>, String> {
-    let args = SchnorrPublicKeyArgs {
-        canister_id: None,
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-    };
-    let result = schnorr_public_key(&args)
-        .await
-        .map_err(|e| format!("System error: Schnorr public key: {e}"))?;
-    Ok(result.public_key)
-}
-
-#[cfg(not(test))]
-fn accept_cycles(required: u128, label: &str) -> Result<(), String> {
+fn check_cycles_available(required: u128, label: &str) -> Result<(), String> {
     let available = ic_cdk::api::msg_cycles_available();
     if available < required {
         return Err(format!(
             "Input error: {label} requires {required} cycles, attached {available}"
         ));
     }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn accept_cycles(required: u128, label: &str) -> Result<(), String> {
     if ic_cdk::api::msg_cycles_accept(required) < required {
         return Err(format!("Input error: could not accept cycles for {label}"));
     }
@@ -191,38 +254,24 @@ fn accept_cycles(required: u128, label: &str) -> Result<(), String> {
 
 #[cfg(not(test))]
 fn charge_verify_cycles(cert_count: usize) -> Result<(), String> {
-    let required = VERIFY_CYCLES_BASE
-        .saturating_add(VERIFY_CYCLES_PER_CERT.saturating_mul(cert_count as u128));
+    let required = verify_cycles_required(cert_count);
+    check_cycles_available(required, "verification")?;
     accept_cycles(required, "verification")
 }
 
 #[cfg(not(test))]
 fn charge_certify_cycles(cert_count: usize) -> Result<(), String> {
-    let probe = SignWithSchnorrArgs {
-        message: vec![0u8; 32],
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-        aux: None,
-    };
-    let sign_cost =
-        cost_sign_with_schnorr(&probe).map_err(|e| format!("System error: signing cost: {e}"))?;
-    let verify_cost = VERIFY_CYCLES_BASE
-        .saturating_add(VERIFY_CYCLES_PER_CERT.saturating_mul(cert_count as u128));
-    accept_cycles(sign_cost.saturating_add(verify_cost), "certification")
+    let required = verify_cycles_required(cert_count);
+    check_cycles_available(required, "certification")?;
+    accept_cycles(required, "certification")
 }
 
 #[cfg(not(test))]
 async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let args = SignWithSchnorrArgs {
-        message: message.to_vec(),
-        derivation_path: derivation_path(),
-        key_id: key_id(),
-        aux: None,
-    };
-    let result = sign_with_schnorr(&args)
+    let key_name = StableHedgeStore.vetkd_key_name();
+    signer()
+        .sign(&StableHedgeStore, &key_name, FINALITY_CHAIN, message)
         .await
-        .map_err(|e| format!("System error: signing: {e}"))?;
-    Ok(result.signature)
 }
 
 #[cfg(test)]
@@ -236,19 +285,8 @@ fn charge_certify_cycles(_cert_count: usize) -> Result<(), String> {
 }
 
 #[cfg(test)]
-async fn public_key() -> Result<Vec<u8>, String> {
-    Ok(tests::signing_key().verifying_key().to_bytes().to_vec())
-}
-
-#[cfg(test)]
 async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
-    Ok(tests::signing_key().sign(message).to_bytes().to_vec())
-}
-
-register_custom_getrandom!(custom_getrandom);
-
-fn custom_getrandom(_dest: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
+    tests::sign_test(message)
 }
 
 ::ic_cdk::__candid::export_service!(::ic_cdk::__candid);
@@ -263,15 +301,45 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+    use charms_client::finality::verify_falcon_finality;
+    use finality_falcon::{
+        CachedPublicKey, FinalityHedgeStore, HedgeSlot, PROVISIONED_TAG, PUBLIC_KEY_LEN,
+        RecordBytes, SECRET_LEN, SIGNATURE_LEN, check_value, keypair_from_parts, sign_from_parts,
+    };
     use mithril_common::messages::CertificateMessage;
     use mithril_verify::tests::{Fixture, TX, TX_BLOCK, fixture, tx_body_hash};
     use std::task::{Context, Poll, Waker};
 
     const GENESIS_CERTIFICATE: &str = include_str!("../testdata/genesis-certificate.json");
+    const TEST_SEED0: [u8; 32] = [0x11; 32];
+    const TEST_HEDGE: [u8; 32] = [0xca; 32];
+    const TEST_RAW_RAND: [u8; 32] = [0x33; 32];
 
-    pub(super) fn signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[0xca; 32])
+    fn setup_test_hedge() {
+        let key_name = StableHedgeStore.vetkd_key_name();
+        StableHedgeStore.write(&RecordBytes::provisioned(&TEST_HEDGE));
+        let pair = keypair_from_parts(&TEST_SEED0, &TEST_HEDGE);
+        StableHedgeStore
+            .store_cached_public_key(&CachedPublicKey {
+                check_value: check_value(&TEST_HEDGE),
+                vetkd_key_name: key_name,
+                public_key: pair.public_key,
+            })
+            .unwrap();
+    }
+
+    pub(super) fn sign_test(message: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let record = StableHedgeStore.read();
+        let bytes = record.as_slice();
+        if bytes.first() != Some(&PROVISIONED_TAG) || bytes.len() != 1 + SECRET_LEN {
+            return Err("System error: hedge secret is not provisioned".to_string());
+        }
+        let hedge: &[u8; SECRET_LEN] = bytes[1..1 + SECRET_LEN]
+            .try_into()
+            .map_err(|_| "System error: invalid hedge secret length".to_string())?;
+        let (_pk, sig) = sign_from_parts(&TEST_SEED0, hedge, message, &TEST_RAW_RAND)
+            .map_err(|e| format!("System error: {e}"))?;
+        Ok(sig)
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -300,11 +368,11 @@ mod tests {
 
     #[test]
     fn the_certificate_verifies_as_cardano_finality() {
-        let finality_vkey: [u8; 32] = hex::decode(block_on(vkey()).unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let verifying_key = VerifyingKey::from_bytes(&finality_vkey).unwrap();
+        setup_test_hedge();
+        let vkey_hex = vkey().unwrap();
+        assert_eq!(vkey_hex.len(), PUBLIC_KEY_LEN * 2);
+        let finality_vkey = hex::decode(vkey_hex).unwrap();
+        assert_eq!(finality_vkey.len(), PUBLIC_KEY_LEN);
 
         for depth in [MIN_CARDANO_FINALITY_DEPTH, MIN_CARDANO_FINALITY_DEPTH + 1] {
             let f = fixture(MITHRIL_NETWORK, TX_BLOCK + depth);
@@ -312,14 +380,34 @@ mod tests {
             let proof = finality_proof(f);
             let cert = block_on(certify(verify_final(&mut chain, &proof).unwrap())).unwrap();
             assert_eq!(cert.tx_body_hash, tx_body_hash());
+            assert_eq!(cert.signature.len(), SIGNATURE_LEN);
 
-            let signature: [u8; 64] = cert.signature.try_into().unwrap();
-            let sig = Signature::from_bytes(&signature);
             let message = cardano_finality_message(&tx_body_hash());
-            assert!(verifying_key.verify_strict(&message, &sig).is_ok());
+            assert!(verify_falcon_finality(
+                Some(&finality_vkey),
+                &message,
+                &cert.signature
+            ));
             let wrong_message = cardano_finality_message(&[0u8; 32]);
-            assert!(verifying_key.verify_strict(&wrong_message, &sig).is_err());
+            assert!(!verify_falcon_finality(
+                Some(&finality_vkey),
+                &wrong_message,
+                &cert.signature
+            ));
         }
+    }
+
+    #[test]
+    fn unprovisioned_canister_rejects_vkey_and_certify_final() {
+        std::thread::spawn(|| {
+            let err = vkey().unwrap_err();
+            assert!(err.contains("not provisioned"), "{err}");
+            let f = fixture(MITHRIL_NETWORK, TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH);
+            let err = block_on(certify_final(finality_proof(f))).unwrap_err();
+            assert!(err.contains("not provisioned"), "{err}");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -332,6 +420,7 @@ mod tests {
 
     #[test]
     fn the_canister_trusts_only_the_mainnet_genesis_key() {
+        setup_test_hedge();
         let f = fixture(MITHRIL_NETWORK, TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH);
         let err = block_on(certify_final(finality_proof(f))).unwrap_err();
         assert!(err.starts_with("Input error: certificate "), "{err}");
@@ -345,6 +434,7 @@ mod tests {
 
     #[test]
     fn undecodable_input_is_rejected() {
+        setup_test_hedge();
         let f = fixture(MITHRIL_NETWORK, TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH);
         let mut proof = finality_proof(f);
         proof.tx = vec![0xff];
@@ -365,9 +455,10 @@ mod tests {
     }
 
     #[test]
-    fn did_file_matches_the_service() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/finality_cardano.did");
-        let on_disk = std::fs::read_to_string(path).unwrap_or_default();
-        assert_eq!(on_disk, __export_service());
+    fn candid_interface_matches_did() {
+        assert_eq!(
+            include_str!("../finality_cardano.did").trim(),
+            __export_service().trim()
+        );
     }
 }

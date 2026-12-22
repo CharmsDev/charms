@@ -230,6 +230,7 @@ fn chain() -> light::Chain {
         proxy_code_hash: [0x44; 32],
         beam_source_slot: 7,
         ws_period_epochs: 3532,
+        vetkd_key_name: finality_falcon::DEFAULT_VETKD_KEY_NAME.into(),
     }
 }
 

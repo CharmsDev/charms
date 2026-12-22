@@ -1,0 +1,25 @@
+[package]
+name = "finality_falcon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false }
+candid = { version = "0.10.42" }
+fn-dsa = "=0.4.0"
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+ic-cdk = { version = "0.20.4" }
+ic-cdk-timers = "1.0"
+ic-stable-structures = "0.7.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11"
+teevm-hedge = { git = "https://github.com/teevm/teevm", rev = "2408393934f52e299b3ca7322f0547d5686fcd6b", features = ["falcon", "canister"] }
+zeroize = { version = "1.9.2", features = ["alloc", "derive"] }
+
+[dev-dependencies]
+charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }
+hex = "0.4.3"
+rand_chacha = "0.10.0"
+sha2 = "0.10"
