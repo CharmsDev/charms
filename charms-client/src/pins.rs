@@ -41,6 +41,9 @@ pub struct V16DeploymentPins {
     /// Verification key of the Litecoin Scrolls guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub scrolls_litecoin_vk: Option<[u8; 32]>,
+    /// Verification key of the Dogecoin Scrolls guest. `None` until pinned.
+    #[serde_as(as = "Option<Hex>")]
+    pub scrolls_dogecoin_vk: Option<[u8; 32]>,
     /// Verification key of the Cardano guest. `None` until pinned.
     #[serde_as(as = "Option<Hex>")]
     pub cardano_vk: Option<[u8; 32]>,
@@ -154,6 +157,7 @@ impl V16DeploymentPins {
             pins.spell_vk,
             pins.scrolls_bitcoin_vk,
             pins.scrolls_litecoin_vk,
+            pins.scrolls_dogecoin_vk,
             pins.cardano_vk,
             pins.eth_verifier_vk,
             pins.metadata_vk,
@@ -213,6 +217,7 @@ mod tests {
             v16_falcon_pubkey: Some(falcon_pubkey(100)),
             scrolls_bitcoin_vk: Some([2; 32]),
             scrolls_litecoin_vk: Some([3; 32]),
+            scrolls_dogecoin_vk: Some([13; 32]),
             cardano_vk: Some([4; 32]),
             cardano_vkey: Some([5; 32]),
             cardano_vkey_hash: Some([6; 28]),
@@ -254,6 +259,7 @@ mod tests {
         let json = serde_json::to_value(&expected).unwrap();
         assert_eq!(json["teevm_canister_id"], "00000000020000070101");
         assert_eq!(json["spell_vk"], "01".repeat(32));
+        assert_eq!(json["scrolls_dogecoin_vk"], "0d".repeat(32));
         assert_eq!(json["cardano_vkey_hash"], "06".repeat(28));
         assert_eq!(
             json["dogecoin_finality_vkey"],
@@ -282,6 +288,8 @@ mod tests {
             json!({ "v16_falcon_pubkey": "01".repeat(32) }),
             json!({ "spell_vk": "01".repeat(32), "metadata_vk": "01".repeat(32) }),
             json!({ "scrolls_bitcoin_vk": "02".repeat(32), "scrolls_litecoin_vk": "02".repeat(32) }),
+            json!({ "scrolls_bitcoin_vk": "02".repeat(32), "scrolls_dogecoin_vk": "02".repeat(32) }),
+            json!({ "scrolls_litecoin_vk": "03".repeat(32), "scrolls_dogecoin_vk": "03".repeat(32) }),
         ] {
             assert!(
                 V16DeploymentPins::from_json(&json.to_string()).is_err(),

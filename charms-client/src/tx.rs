@@ -51,6 +51,8 @@ pub struct VerificationPins {
     pub scrolls_bitcoin_vk: [u8; 32],
     /// Litecoin Scrolls module VK. All zeros means Scrolls checks fail closed.
     pub scrolls_litecoin_vk: [u8; 32],
+    /// Dogecoin Scrolls module VK. All zeros means Scrolls checks fail closed.
+    pub scrolls_dogecoin_vk: [u8; 32],
     /// Hash of the Cardano verification key that v16 Cardano transactions must list.
     pub cardano_vkey_hash: [u8; 28],
     /// Unparameterized `V16_CARDANO_SCRIPT` bytes. Empty means v16 Cardano checks fail closed.
@@ -70,6 +72,7 @@ impl Default for VerificationPins {
             v16_falcon_pubkey: None,
             scrolls_bitcoin_vk: [0; 32],
             scrolls_litecoin_vk: [0; 32],
+            scrolls_dogecoin_vk: [0; 32],
             cardano_vkey_hash: [0; 28],
             v16_cardano_script: Vec::new(),
             pre_v16_burn_script_hash: PRE_V16_BURN_SCRIPT_HASH,
@@ -90,6 +93,7 @@ impl VerificationPins {
             v16_falcon_pubkey: pins.v16_falcon_pubkey.clone(),
             scrolls_bitcoin_vk: pins.scrolls_bitcoin_vk.unwrap_or_default(),
             scrolls_litecoin_vk: pins.scrolls_litecoin_vk.unwrap_or_default(),
+            scrolls_dogecoin_vk: pins.scrolls_dogecoin_vk.unwrap_or_default(),
             cardano_vkey_hash: pins.cardano_vkey_hash.unwrap_or_default(),
             v16_cardano_script: pins.v16_cardano_script.clone().unwrap_or_default(),
             pre_v16_burn_script_hash: pins
@@ -633,6 +637,9 @@ mod tests {
         assert_eq!(pins.teevm_canister_id, MAINNET_TEEVM_PRINCIPAL.as_slice());
         assert!(pins.test_attestation_key.is_none());
         assert!(pins.v16_falcon_pubkey.is_none());
+        assert_eq!(pins.scrolls_bitcoin_vk, [0; 32]);
+        assert_eq!(pins.scrolls_litecoin_vk, [0; 32]);
+        assert_eq!(pins.scrolls_dogecoin_vk, [0; 32]);
         assert_eq!(pins.cardano_vkey_hash, [0; 28]);
         assert!(pins.v16_cardano_script.is_empty());
         assert_eq!(pins.pre_v16_burn_script_hash, PRE_V16_BURN_SCRIPT_HASH);
@@ -648,6 +655,8 @@ mod tests {
         let deployment = V16DeploymentPins {
             v16_falcon_pubkey: Some(vec![1; 1793]),
             scrolls_bitcoin_vk: Some([2; 32]),
+            scrolls_litecoin_vk: Some([10; 32]),
+            scrolls_dogecoin_vk: Some([9; 32]),
             cardano_vkey_hash: Some([3; 28]),
             bitcoin_finality_vkey: Some(vec![4; 1793]),
             litecoin_finality_vkey: Some(vec![5; 1793]),
@@ -659,6 +668,8 @@ mod tests {
         let pins = VerificationPins::from_deployment_pins(&deployment);
         assert_eq!(pins.v16_falcon_pubkey, Some(vec![1; 1793]));
         assert_eq!(pins.scrolls_bitcoin_vk, [2; 32]);
+        assert_eq!(pins.scrolls_litecoin_vk, [10; 32]);
+        assert_eq!(pins.scrolls_dogecoin_vk, [9; 32]);
         assert_eq!(pins.cardano_vkey_hash, [3; 28]);
         assert_eq!(pins.finality_vkeys.bitcoin, Some(vec![4; 1793]));
         assert_eq!(pins.finality_vkeys.litecoin, Some(vec![5; 1793]));
