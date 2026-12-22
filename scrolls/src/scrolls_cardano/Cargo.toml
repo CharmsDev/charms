@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow = { version = "1.0.105" }
 candid = { version = "0.10.42" }
-charms-verifier = { version = "16.0.0", path = "../../../charms-verifier", features = ["pre-v16-groth16", "spv"] }
+charms-verifier = { version = "16.0.0", path = "../../../charms-verifier", features = ["pre-v16-groth16"] }
 cml-chain = { version = "6.2.0", default-features = false }
 cml-core = { version = "6.2.0" }
 getrandom = { version = "0.2", features = ["custom"] }

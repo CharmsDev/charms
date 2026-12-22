@@ -346,7 +346,7 @@ async fn verify_spell_impl(
 fn verify_spell_locally(tx_hex: &str) -> anyhow::Result<NormalizedSpell> {
     let parsed =
         LitecoinTx::from_hex(tx_hex).map_err(|e| anyhow!("Input error: parsing tx: {e}"))?;
-    let tx = Tx::from(parsed);
+    let tx = Tx::Litecoin(parsed);
     committed_normalized_spell(&SPELL_VK, &tx, &compiled_pins()).map_err(|e| {
         if e.is::<UnsupportedSpellVersion>() {
             e
@@ -774,13 +774,15 @@ fn check_fee(
     tx: &Transaction,
 ) -> anyhow::Result<()> {
     let expected_fee_script_pubkey = configured_fee_script_pubkey(network);
-    let fee: u64 = tx
+    let fee = tx
         .output
         .iter()
         .filter(|output| output.script_pubkey == expected_fee_script_pubkey)
-        .map(|output| output.value.to_sat())
-        .sum();
-    let expected_fee = compute_expected_fee(signable_inputs(tx), prev_txs, tx);
+        .try_fold(0u128, |acc, output| {
+            acc.checked_add(u128::from(output.value.to_sat()))
+        })
+        .ok_or_else(|| anyhow!("Input error: fee output sum overflow"))?;
+    let expected_fee = compute_expected_fee(signable_inputs(tx), prev_txs, tx)?;
     ensure!(fee >= expected_fee, "Input error: insufficient fee");
     Ok(())
 }
@@ -789,22 +791,39 @@ fn compute_expected_fee(
     inputs_count: usize,
     prev_txs: &BTreeMap<Txid, Transaction>,
     tx: &Transaction,
-) -> u64 {
-    let input_sats: u64 = tx
-        .input
-        .iter()
-        .map(|tx_in| {
-            let out_point = tx_in.previous_output;
-            prev_txs[&out_point.txid].output[out_point.vout as usize]
-                .value
-                .to_sat()
-        })
-        .sum();
-    input_sats
-        .saturating_mul(CONFIG.fee_basis_points)
-        .saturating_div(10000)
-        .saturating_add(CONFIG.fee_per_input.saturating_mul(inputs_count as u64))
-        .saturating_add(CONFIG.fixed_cost)
+) -> anyhow::Result<u128> {
+    let input_sats = tx.input.iter().try_fold(0u128, |acc, tx_in| {
+        let out_point = tx_in.previous_output;
+        let prev_tx = prev_txs
+            .get(&out_point.txid)
+            .ok_or_else(|| anyhow!("Input error: missing prev_tx for txid: {}", out_point.txid))?;
+        let tx_out = prev_tx
+            .output
+            .get(out_point.vout as usize)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Input error: prev_tx for txid: {} missing output with index: {}",
+                    out_point.txid,
+                    out_point.vout
+                )
+            })?;
+        acc.checked_add(u128::from(tx_out.value.to_sat()))
+            .ok_or_else(|| anyhow!("Input error: input sum overflow"))
+    })?;
+    let variable_fee = input_sats
+        .checked_mul(u128::from(CONFIG.fee_basis_points))
+        .ok_or_else(|| anyhow!("Input error: fee calculation overflow"))?
+        / 10_000;
+    let inputs_count_u128 = u128::try_from(inputs_count)
+        .map_err(|_| anyhow!("Input error: input count overflow"))?;
+    let per_input_fee = u128::from(CONFIG.fee_per_input)
+        .checked_mul(inputs_count_u128)
+        .ok_or_else(|| anyhow!("Input error: fee calculation overflow"))?;
+
+    variable_fee
+        .checked_add(per_input_fee)
+        .and_then(|sum| sum.checked_add(u128::from(CONFIG.fixed_cost)))
+        .ok_or_else(|| anyhow!("Input error: fee calculation overflow"))
 }
 
 fn signable_inputs(tx: &Transaction) -> usize {
@@ -1010,8 +1029,9 @@ mod tests {
         CONFIG, HRP_MAIN, HRP_TEST, LITECOINSPACE_MAINNET_BROADCAST_URL,
         LITECOINSPACE_TESTNET_BROADCAST_URL, LitecoinNetwork, MIN_DEPOSIT_CYCLES, NETWORK_MAIN,
         NETWORK_TEST, NEXT_SCROLLS_LITECOIN_CANISTER_ID, VETKD_SECRET_PREFIX_CONTEXT,
-        VETKD_SECRET_PREFIX_DOMAIN_SEP, VETKD_SECRET_PREFIX_INPUT, addresses_impl, check_network,
-        config, insufficient_deposit, is_tx_already_in_chain_error, litecoin_fee_script,
+        VETKD_SECRET_PREFIX_DOMAIN_SEP, VETKD_SECRET_PREFIX_INPUT, addresses_impl, check_fee,
+        check_network, compute_expected_fee, config, configured_fee_script_pubkey,
+        insufficient_deposit, is_tx_already_in_chain_error, litecoin_fee_script,
         litecoinspace_broadcast_url, verify_spell_locally,
     };
     use bitcoin::{
@@ -1021,6 +1041,7 @@ mod tests {
     };
     use charms_data::{TxId, UtxoId, is_null_outpoint};
     use std::{
+        collections::BTreeMap,
         future::Future,
         pin::pin,
         task::{Context, Poll, Waker},
@@ -1195,7 +1216,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("expected exactly one spell OP_RETURN output"),
+            err.contains("expected a spell OP_RETURN output"),
             "{err}"
         );
         assert!(!err.contains("no control block"), "{err}");
@@ -1247,6 +1268,68 @@ mod tests {
         let generated = super::__export_service();
         let committed = include_str!("../scrolls_litecoin.did");
         assert_eq!(generated.trim(), committed.trim());
+    }
+
+    #[test]
+    fn check_fee_handles_sums_exceeding_u64_max_without_overflow() {
+        let prev_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: ScriptBuf::new(),
+                },
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: ScriptBuf::new(),
+                },
+            ],
+        };
+        let prev_txid = prev_tx.compute_txid();
+        let mut prev_txs = BTreeMap::new();
+        prev_txs.insert(prev_txid, prev_tx);
+
+        let fee_spk = configured_fee_script_pubkey(LitecoinNetwork::Main);
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: OutPoint {
+                        txid: prev_txid,
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                },
+                TxIn {
+                    previous_output: OutPoint {
+                        txid: prev_txid,
+                        vout: 1,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: fee_spk.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(u64::MAX),
+                    script_pubkey: fee_spk,
+                },
+            ],
+        };
+
+        let expected = compute_expected_fee(tx.input.len(), &prev_txs, &tx).unwrap();
+        assert!(expected > 0);
+        assert!(check_fee(LitecoinNetwork::Main, &prev_txs, &tx).is_ok());
     }
 }
 

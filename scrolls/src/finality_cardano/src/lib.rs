@@ -263,12 +263,7 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charms_client::{
-        cardano_tx::CardanoTx,
-        finality::verify_ed25519_finality,
-        tx::{EnchantedTx, VerificationPins},
-    };
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
     use mithril_common::messages::CertificateMessage;
     use mithril_verify::tests::{Fixture, TX, TX_BLOCK, fixture, tx_body_hash};
     use std::task::{Context, Poll, Waker};
@@ -309,12 +304,7 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let mut pins = VerificationPins::default();
-        pins.finality_vkeys.cardano = finality_vkey;
-        let tx = CardanoTx::from_hex(&hex::encode(TX))
-            .unwrap()
-            .inner()
-            .clone();
+        let verifying_key = VerifyingKey::from_bytes(&finality_vkey).unwrap();
 
         for depth in [MIN_CARDANO_FINALITY_DEPTH, MIN_CARDANO_FINALITY_DEPTH + 1] {
             let f = fixture(MITHRIL_NETWORK, TX_BLOCK + depth);
@@ -324,18 +314,11 @@ mod tests {
             assert_eq!(cert.tx_body_hash, tx_body_hash());
 
             let signature: [u8; 64] = cert.signature.try_into().unwrap();
+            let sig = Signature::from_bytes(&signature);
             let message = cardano_finality_message(&tx_body_hash());
-            assert!(verify_ed25519_finality(
-                &finality_vkey,
-                &message,
-                &signature
-            ));
-            let certified = CardanoTx::WithFinalityCert {
-                tx: tx.clone(),
-                signature,
-            };
-            assert!(certified.proven_final_with_pins(&pins));
-            assert!(!certified.proven_final_with_pins(&VerificationPins::default()));
+            assert!(verifying_key.verify_strict(&message, &sig).is_ok());
+            let wrong_message = cardano_finality_message(&[0u8; 32]);
+            assert!(verifying_key.verify_strict(&wrong_message, &sig).is_err());
         }
     }
 

@@ -11,6 +11,8 @@ mod metadata;
 
 use std::cell::RefCell;
 
+use bitcoin::block::Header;
+use bitcoin::{CompactTarget, MerkleBlock, Target, Transaction};
 use candid::{CandidType, Deserialize};
 use charms_data::{App, B32};
 use charms_verifier::bitcoin_tx::BitcoinTx;
@@ -27,6 +29,139 @@ use ic_cdk_management_canister::{
 };
 
 use charms_verifier::extract_and_verify_spell;
+
+/// Compact target whose work is the legacy Bitcoin proof-of-work finality threshold (~6 mainnet blocks).
+const FINALITY_TARGET_BITS: u32 = 0x1650_7000;
+
+mod tx_hex {
+    use bitcoin::Transaction;
+    use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub(crate) fn serialize<S: Serializer>(tx: &Transaction, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&serialize_hex(tx))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Transaction, D::Error> {
+        let hex = String::deserialize(d)?;
+        deserialize_hex(&hex).map_err(de::Error::custom)
+    }
+}
+
+mod merkle_block_hex {
+    use bitcoin::MerkleBlock;
+    use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub(crate) fn serialize<S: Serializer>(
+        block: &MerkleBlock,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&serialize_hex(block))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<MerkleBlock, D::Error> {
+        let hex = String::deserialize(d)?;
+        deserialize_hex(&hex).map_err(de::Error::custom)
+    }
+}
+
+mod headers_hex {
+    use bitcoin::block::Header;
+    use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+    use serde::{Deserialize, Deserializer, Serializer, de, ser::SerializeSeq};
+
+    pub(crate) fn serialize<S: Serializer>(
+        headers: &[Header],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(headers.len()))?;
+        for header in headers {
+            seq.serialize_element(&serialize_hex(header))?;
+        }
+        seq.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Header>, D::Error> {
+        let hexes = Vec::<String>::deserialize(d)?;
+        hexes
+            .into_iter()
+            .map(|hex| deserialize_hex(&hex).map_err(de::Error::custom))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyTx {
+    Bitcoin(LegacyBitcoinTx),
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum LegacyBitcoinTx {
+    Simple(#[serde(with = "tx_hex")] Transaction),
+    WithBlockProof(BitcoinBlockProof),
+}
+
+impl LegacyBitcoinTx {
+    fn inner(&self) -> &Transaction {
+        match self {
+            Self::Simple(tx) => tx,
+            Self::WithBlockProof(proof) => &proof.tx,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BitcoinBlockProof {
+    #[serde(with = "tx_hex")]
+    tx: Transaction,
+    #[serde(with = "merkle_block_hex")]
+    proof: MerkleBlock,
+    #[serde(with = "headers_hex")]
+    headers: Vec<Header>,
+}
+
+impl BitcoinBlockProof {
+    fn verify_block_work_finality(&self) -> Result<(), String> {
+        let mut matches = Vec::new();
+        let mut indexes = Vec::new();
+        self.proof
+            .extract_matches(&mut matches, &mut indexes)
+            .map_err(|e| format!("invalid merkle proof: {e}"))?;
+        if matches.first() != Some(&self.tx.compute_txid()) {
+            return Err("transaction not matched by merkle proof".into());
+        }
+        let tx_block_header = &self.proof.header;
+        tx_block_header
+            .validate_pow(tx_block_header.target())
+            .map_err(|e| format!("invalid block header PoW: {e}"))?;
+
+        let finality_target =
+            Target::from_compact(CompactTarget::from_consensus(FINALITY_TARGET_BITS));
+        let total_required_work = finality_target.to_work();
+
+        let mut prev_header = tx_block_header;
+        let mut cumulative_work = tx_block_header.work();
+        for header in &self.headers {
+            if header.prev_blockhash != prev_header.block_hash() {
+                return Err("headers do not form a chain".into());
+            }
+            header
+                .validate_pow(header.target())
+                .map_err(|e| format!("invalid header PoW: {e}"))?;
+            cumulative_work = cumulative_work + header.work();
+            prev_header = header;
+        }
+
+        if cumulative_work < total_required_work {
+            return Err("insufficient work".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct AppId {
@@ -82,8 +217,9 @@ async fn sign_metadata(app: AppId, tx: Vec<u8>) -> Result<SignedCharm, String> {
     })
 }
 
-fn bitcoin_block_time(tx: &Tx) -> Result<u64, String> {
-    let Tx::Bitcoin(BitcoinTx::WithBlockProof { proof, .. }) = tx else {
+fn bitcoin_block_time(tx: &LegacyTx) -> Result<u64, String> {
+    let LegacyTx::Bitcoin(LegacyBitcoinTx::WithBlockProof(BitcoinBlockProof { proof, .. })) = tx
+    else {
         return Err("Input error: metadata version is the bitcoin block time".into());
     };
     let time = proof.header.time;
@@ -133,30 +269,36 @@ fn app_id(app: &App) -> AppId {
     }
 }
 
-fn decode_tx(bytes: &[u8]) -> Result<Tx, String> {
+fn decode_tx(bytes: &[u8]) -> Result<LegacyTx, String> {
     charms_data::util::read(bytes).map_err(|e| format!("Input error: transaction: {e}"))
 }
 
-fn block_work_final(tx: &Tx) -> bool {
-    matches!(tx, Tx::Bitcoin(bitcoin) if bitcoin.verify_block_work_finality().is_ok())
+fn block_work_final(tx: &LegacyTx) -> bool {
+    matches!(
+        tx,
+        LegacyTx::Bitcoin(LegacyBitcoinTx::WithBlockProof(proof))
+            if proof.verify_block_work_finality().is_ok()
+    )
 }
 
 #[cfg(not(test))]
-fn tx_is_final(tx: &Tx) -> bool {
+fn tx_is_final(tx: &LegacyTx) -> bool {
     block_work_final(tx)
 }
 
 #[cfg(test)]
-fn tx_is_final(tx: &Tx) -> bool {
+fn tx_is_final(tx: &LegacyTx) -> bool {
     block_work_final(tx) || tests::regtest_final(tx)
 }
 
-fn open_spell(tx: &Tx) -> Result<charms_verifier::NormalizedSpell, String> {
+fn open_spell(tx: &LegacyTx) -> Result<charms_verifier::NormalizedSpell, String> {
     #[cfg(test)]
     if tests::skip_spell_proof() {
         return tests::spell_from_tx(tx);
     }
-    extract_and_verify_spell(tx).map_err(|e| format!("Input error: {e}"))
+    let LegacyTx::Bitcoin(bitcoin) = tx;
+    let verifier_tx = Tx::Bitcoin(BitcoinTx::Simple(bitcoin.inner().clone()));
+    extract_and_verify_spell(&verifier_tx).map_err(|e| format!("Input error: {e}"))
 }
 
 async fn sign_digest(digest: &[u8; 32]) -> Result<[u8; 65], String> {
@@ -266,9 +408,7 @@ mod tests {
         Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
     };
     use charms_data::{Data, NFT, TOKEN};
-    use charms_verifier::bitcoin_tx::{
-        BitcoinTx, FINALITY_TARGET_BITS, parse_spell_and_proof_from_op_return,
-    };
+    use charms_verifier::bitcoin_tx::parse_spell_and_proof_from_op_return;
     use charms_verifier::{CURRENT_VERSION, NormalizedCharms, NormalizedSpell};
     use k256::ecdsa::SigningKey;
     use serde::{Deserialize, Serialize};
@@ -412,7 +552,7 @@ mod tests {
         (tx.clone(), proof)
     }
 
-    fn encode(tx: &Tx) -> Vec<u8> {
+    fn encode(tx: &LegacyTx) -> Vec<u8> {
         charms_data::util::write(tx).unwrap()
     }
 
@@ -423,38 +563,47 @@ mod tests {
     fn final_tx_at(spell: &NormalizedSpell, time: u32) -> Vec<u8> {
         let raw = bitcoin_tx(spell);
         let (tx, proof) = mine_at(&raw, time);
-        encode(&Tx::Bitcoin(BitcoinTx::WithBlockProof {
-            tx,
-            proof,
-            headers: vec![],
-        }))
+        encode(&LegacyTx::Bitcoin(LegacyBitcoinTx::WithBlockProof(
+            BitcoinBlockProof {
+                tx,
+                proof,
+                headers: vec![],
+            },
+        )))
     }
 
     fn final_tx_with_proof(spell: &NormalizedSpell, spell_proof: &[u8]) -> Vec<u8> {
         let raw = bitcoin_tx_with_proof(spell, spell_proof);
         let (tx, proof) = mine(&raw);
-        encode(&Tx::Bitcoin(BitcoinTx::WithBlockProof {
-            tx,
-            proof,
-            headers: vec![],
-        }))
+        encode(&LegacyTx::Bitcoin(LegacyBitcoinTx::WithBlockProof(
+            BitcoinBlockProof {
+                tx,
+                proof,
+                headers: vec![],
+            },
+        )))
     }
 
     fn bare_tx(spell: &NormalizedSpell) -> Vec<u8> {
-        encode(&Tx::Bitcoin(BitcoinTx::Simple(bitcoin_tx(spell))))
+        encode(&LegacyTx::Bitcoin(LegacyBitcoinTx::Simple(bitcoin_tx(
+            spell,
+        ))))
     }
 
-    pub(super) fn spell_from_tx(tx: &Tx) -> Result<NormalizedSpell, String> {
-        let Tx::Bitcoin(bitcoin) = tx else {
-            return Err("Input error: spell".into());
-        };
+    pub(super) fn spell_from_tx(tx: &LegacyTx) -> Result<NormalizedSpell, String> {
+        let LegacyTx::Bitcoin(bitcoin) = tx;
         let (spell, _) = parse_spell_and_proof_from_op_return(bitcoin.inner())
             .map_err(|e| format!("Input error: {e}"))?;
         Ok(spell)
     }
 
-    pub(super) fn regtest_final(tx: &Tx) -> bool {
-        let Tx::Bitcoin(BitcoinTx::WithBlockProof { tx, proof, headers }) = tx else {
+    pub(super) fn regtest_final(tx: &LegacyTx) -> bool {
+        let LegacyTx::Bitcoin(LegacyBitcoinTx::WithBlockProof(BitcoinBlockProof {
+            tx,
+            proof,
+            headers,
+        })) = tx
+        else {
             return false;
         };
         let mut matches = Vec::new();
@@ -594,18 +743,22 @@ mod tests {
             bits: CompactTarget::from_consensus(FINALITY_TARGET_BITS),
             nonce: 0,
         };
-        let encoded = encode(&Tx::Bitcoin(BitcoinTx::WithBlockProof {
-            tx,
-            proof,
-            headers: vec![fake],
-        }));
+        let encoded = encode(&LegacyTx::Bitcoin(LegacyBitcoinTx::WithBlockProof(
+            BitcoinBlockProof {
+                tx,
+                proof,
+                headers: vec![fake],
+            },
+        )));
         let err = block_on(sign_metadata(token_app(), encoded)).unwrap_err();
         assert_eq!(err, "Input error: transaction is not final");
     }
 
     #[test]
     fn a_transaction_without_a_bitcoin_block_has_no_metadata_version() {
-        let tx = Tx::Bitcoin(BitcoinTx::Simple(bitcoin_tx(&spell_with(Some(&example())))));
+        let tx = LegacyTx::Bitcoin(LegacyBitcoinTx::Simple(bitcoin_tx(&spell_with(Some(
+            &example(),
+        )))));
         let err = bitcoin_block_time(&tx).unwrap_err();
         assert_eq!(
             err,
