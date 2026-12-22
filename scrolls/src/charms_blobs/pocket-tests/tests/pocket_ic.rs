@@ -9,7 +9,7 @@ use std::{
 
 use candid::{CandidType, Deserialize, Principal, decode_one, encode_one};
 use ic_http_certification::{
-    CERTIFICATE_EXPRESSION_HEADER_NAME, CERTIFICATE_HEADER_NAME, HttpRequest, HttpResponse, Method,
+    CERTIFICATE_EXPRESSION_HEADER_NAME, CERTIFICATE_HEADER_NAME, HeaderField, HttpRequest, Method,
     StatusCode,
 };
 use pocket_ic::{
@@ -123,6 +123,40 @@ enum ConfigError {
     InvalidMaxBlobBytes,
 }
 
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamingToken {
+    hash: ByteArray<32>,
+    offset: u32,
+    hex: bool,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct StreamingCallbackHttpResponse {
+    body: ByteBuf,
+    token: Option<StreamingToken>,
+}
+
+candid::define_function!(
+    StreamingCallback : (StreamingToken) -> (StreamingCallbackHttpResponse) query
+);
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+enum StreamingStrategy {
+    Callback {
+        callback: StreamingCallback,
+        token: StreamingToken,
+    },
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct CanisterHttpResponse {
+    status_code: u16,
+    headers: Vec<HeaderField>,
+    body: ByteBuf,
+    upgrade: Option<bool>,
+    streaming_strategy: Option<StreamingStrategy>,
+}
+
 fn principal(tag: u8) -> Principal {
     Principal::from_slice(&[tag; 29])
 }
@@ -151,24 +185,22 @@ fn charms_blobs_wasm() -> &'static [u8] {
 
         let scrolls_dir = repo_root().join("scrolls");
         let wasm_path = scrolls_dir.join("target/wasm32-unknown-unknown/release/charms_blobs.wasm");
-        if !wasm_path.exists() {
-            let status = Command::new("cargo")
-                .args([
-                    "build",
-                    "--target",
-                    "wasm32-unknown-unknown",
-                    "--release",
-                    "--manifest-path",
-                ])
-                .arg(scrolls_dir.join("Cargo.toml"))
-                .args(["-p", "charms_blobs", "--locked"])
-                .status()
-                .expect("failed to invoke cargo build for charms_blobs");
-            assert!(
-                status.success(),
-                "cargo build for charms_blobs failed with {status}"
-            );
-        }
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--manifest-path",
+            ])
+            .arg(scrolls_dir.join("Cargo.toml"))
+            .args(["-p", "charms_blobs", "--locked"])
+            .status()
+            .expect("failed to invoke cargo build for charms_blobs");
+        assert!(
+            status.success(),
+            "cargo build for charms_blobs failed with {status}"
+        );
         std::fs::read(&wasm_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", wasm_path.display()))
     })
@@ -311,8 +343,8 @@ impl Env {
         res
     }
 
-    fn http_request(&self, req: HttpRequest<'static>) -> HttpResponse<'static> {
-        let (res,): (HttpResponse<'static>,) = query_candid_as(
+    fn http_request(&self, req: HttpRequest<'static>) -> CanisterHttpResponse {
+        let (res,): (CanisterHttpResponse,) = query_candid_as(
             &self.pic,
             self.blobs_id,
             self.stranger,
@@ -342,8 +374,8 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn assert_ic_certificate_headers(res: &HttpResponse<'_>) {
-    let cert = header(res.headers(), CERTIFICATE_HEADER_NAME)
+fn assert_ic_certificate_headers(res: &CanisterHttpResponse) {
+    let cert = header(&res.headers, CERTIFICATE_HEADER_NAME)
         .expect("IC-Certificate header must be present");
     assert!(cert.contains("version=2"), "missing version=2 in {cert}");
     assert!(
@@ -356,7 +388,7 @@ fn assert_ic_certificate_headers(res: &HttpResponse<'_>) {
         "missing expr_path=: in {cert}"
     );
     assert!(
-        header(res.headers(), CERTIFICATE_EXPRESSION_HEADER_NAME).is_some(),
+        header(&res.headers, CERTIFICATE_EXPRESSION_HEADER_NAME).is_some(),
         "{CERTIFICATE_EXPRESSION_HEADER_NAME} header must be present"
     );
 }
@@ -702,12 +734,17 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             )])
             .build(),
     );
-    assert_eq!(browser_res.status_code(), StatusCode::OK);
+    assert_eq!(browser_res.status_code, StatusCode::OK.as_u16());
     assert_eq!(
-        header(browser_res.headers(), "Content-Type"),
+        header(&browser_res.headers, "Content-Type"),
         Some("text/plain; charset=utf-8")
     );
-    assert_eq!(browser_res.body(), expected_hex_body.as_slice());
+    assert_eq!(
+        header(&browser_res.headers, "ETag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
+    );
+    assert_eq!(browser_res.body.as_slice(), expected_hex_body.as_slice());
+    assert_eq!(browser_res.streaming_strategy, None);
     assert_ic_certificate_headers(&browser_res);
 
     let curl_res = env.http_request(
@@ -715,21 +752,25 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             .with_headers(vec![("Accept".into(), "*/*".into())])
             .build(),
     );
-    assert_eq!(curl_res.status_code(), StatusCode::OK);
+    assert_eq!(curl_res.status_code, StatusCode::OK.as_u16());
     assert_eq!(
-        header(curl_res.headers(), "Content-Type"),
+        header(&curl_res.headers, "Content-Type"),
         Some("application/octet-stream")
     );
-    assert_eq!(curl_res.body(), blob.as_slice());
+    assert_eq!(
+        header(&curl_res.headers, "ETag"),
+        Some(format!("\"{hash_hex}\"").as_str())
+    );
+    assert_eq!(curl_res.body.as_slice(), blob.as_slice());
     assert_ic_certificate_headers(&curl_res);
 
     let default_res = env.http_request(HttpRequest::get(format!("/{hash_hex}")).build());
-    assert_eq!(default_res.status_code(), StatusCode::OK);
+    assert_eq!(default_res.status_code, StatusCode::OK.as_u16());
     assert_eq!(
-        header(default_res.headers(), "Content-Type"),
+        header(&default_res.headers, "Content-Type"),
         Some("application/octet-stream")
     );
-    assert_eq!(default_res.body(), blob.as_slice());
+    assert_eq!(default_res.body.as_slice(), blob.as_slice());
     assert_ic_certificate_headers(&default_res);
 
     let force_hex = env.http_request(
@@ -737,12 +778,16 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             .with_headers(vec![("Accept".into(), "application/octet-stream".into())])
             .build(),
     );
-    assert_eq!(force_hex.status_code(), StatusCode::OK);
+    assert_eq!(force_hex.status_code, StatusCode::OK.as_u16());
     assert_eq!(
-        header(force_hex.headers(), "Content-Type"),
+        header(&force_hex.headers, "Content-Type"),
         Some("text/plain; charset=utf-8")
     );
-    assert_eq!(force_hex.body(), expected_hex_body.as_slice());
+    assert_eq!(
+        header(&force_hex.headers, "ETag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
+    );
+    assert_eq!(force_hex.body.as_slice(), expected_hex_body.as_slice());
 
     for fmt in ["raw", "bin"] {
         let force_raw = env.http_request(
@@ -750,30 +795,34 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
                 .with_headers(vec![("Accept".into(), "text/html".into())])
                 .build(),
         );
-        assert_eq!(force_raw.status_code(), StatusCode::OK);
+        assert_eq!(force_raw.status_code, StatusCode::OK.as_u16());
         assert_eq!(
-            header(force_raw.headers(), "Content-Type"),
+            header(&force_raw.headers, "Content-Type"),
             Some("application/octet-stream")
         );
-        assert_eq!(force_raw.body(), blob.as_slice());
+        assert_eq!(
+            header(&force_raw.headers, "ETag"),
+            Some(format!("\"{hash_hex}\"").as_str())
+        );
+        assert_eq!(force_raw.body.as_slice(), blob.as_slice());
     }
 
     let upper_res =
         env.http_request(HttpRequest::get(format!("/{}", hash_hex.to_uppercase())).build());
-    assert_eq!(upper_res.status_code(), StatusCode::OK);
+    assert_eq!(upper_res.status_code, StatusCode::OK.as_u16());
     assert_eq!(
-        header(upper_res.headers(), "ETag"),
+        header(&upper_res.headers, "ETag"),
         Some(format!("\"{hash_hex}\"").as_str())
     );
     assert_eq!(
-        header(upper_res.headers(), "Cache-Control"),
+        header(&upper_res.headers, "Cache-Control"),
         Some("public, max-age=31536000, immutable")
     );
     assert_eq!(
-        header(upper_res.headers(), "Access-Control-Allow-Origin"),
+        header(&upper_res.headers, "Access-Control-Allow-Origin"),
         Some("*")
     );
-    assert_eq!(header(upper_res.headers(), "Vary"), Some("Accept"));
+    assert_eq!(header(&upper_res.headers, "Vary"), Some("Accept"));
     assert_ic_certificate_headers(&upper_res);
 
     let head_raw = env.http_request(
@@ -782,11 +831,16 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             .with_url(format!("/{hash_hex}"))
             .build(),
     );
-    assert_eq!(head_raw.status_code(), StatusCode::OK);
-    assert!(head_raw.body().is_empty());
+    assert_eq!(head_raw.status_code, StatusCode::OK.as_u16());
+    assert!(head_raw.body.is_empty());
+    assert_eq!(head_raw.streaming_strategy, None);
     assert_eq!(
-        header(head_raw.headers(), "Content-Length"),
+        header(&head_raw.headers, "Content-Length"),
         Some(blob.len().to_string().as_str())
+    );
+    assert_eq!(
+        header(&head_raw.headers, "ETag"),
+        Some(format!("\"{hash_hex}\"").as_str())
     );
     assert_ic_certificate_headers(&head_raw);
 
@@ -797,23 +851,32 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             .with_headers(vec![("Accept".into(), "text/html".into())])
             .build(),
     );
-    assert_eq!(head_hex.status_code(), StatusCode::OK);
-    assert!(head_hex.body().is_empty());
+    assert_eq!(head_hex.status_code, StatusCode::OK.as_u16());
+    assert!(head_hex.body.is_empty());
+    assert_eq!(head_hex.streaming_strategy, None);
     assert_eq!(
-        header(head_hex.headers(), "Content-Length"),
+        header(&head_hex.headers, "Content-Length"),
         Some(expected_hex_body.len().to_string().as_str())
+    );
+    assert_eq!(
+        header(&head_hex.headers, "ETag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
     );
     assert_ic_certificate_headers(&head_hex);
 
     for bad_url in ["/not-a-hash", "/", &format!("/{hash_hex}?format=invalid")] {
         let bad = env.http_request(HttpRequest::get(bad_url).build());
-        assert_eq!(bad.status_code(), StatusCode::BAD_REQUEST, "url: {bad_url}");
+        assert_eq!(
+            bad.status_code,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "url: {bad_url}"
+        );
         assert_ic_certificate_headers(&bad);
     }
 
     let missing_hex = hex::encode([0x11u8; 32]);
     let not_found = env.http_request(HttpRequest::get(format!("/{missing_hex}")).build());
-    assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
+    assert_eq!(not_found.status_code, StatusCode::NOT_FOUND.as_u16());
     assert_ic_certificate_headers(&not_found);
 
     let post = env.http_request(
@@ -822,9 +885,65 @@ fn http_request_candid_negotiation_headers_errors_and_certificates() {
             .with_url(format!("/{hash_hex}"))
             .build(),
     );
-    assert_eq!(post.status_code(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(header(post.headers(), "Allow"), Some("GET, HEAD"));
+    assert_eq!(post.status_code, StatusCode::METHOD_NOT_ALLOWED.as_u16());
+    assert_eq!(header(&post.headers, "Allow"), Some("GET, HEAD"));
     assert_ic_certificate_headers(&post);
+}
+
+#[test]
+fn inspect_message_guards_ingress_put_and_zero_cycle_inter_canister_fails_pre_hash() {
+    let env = Env::new(None);
+    let payload = b"ingress guard test payload".to_vec();
+    let expected_hash = *blake3::hash(&payload).as_bytes();
+
+    let err = env
+        .pic
+        .update_call(
+            env.blobs_id,
+            env.stranger,
+            "put",
+            encode_one(ByteBuf::from(payload.clone())).expect("encode put arg"),
+        )
+        .unwrap_err();
+    assert!(
+        err.reject_message
+            .contains("put requires cycles via an inter-canister call"),
+        "expected inspect_message trap, got: {}",
+        err.reject_message
+    );
+    assert!(!env.has(expected_hash));
+
+    let (res, refunded) = env.put_with_cycles(payload.clone(), 0);
+    assert_eq!(
+        res,
+        Err(PutError::InsufficientCycles {
+            required: DEFAULT_BASE_FEE_CYCLES,
+            available: 0,
+        })
+    );
+    assert_eq!(refunded, 0);
+    assert!(!env.has(expected_hash));
+
+    env.set_config(
+        env.controller,
+        ConfigUpdate {
+            base_fee_cycles: Some(0),
+            cycles_per_byte: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("controller sets free config");
+
+    let (ingress_res,): (Result<ByteArray<32>, PutError>,) = update_candid_as(
+        &env.pic,
+        env.blobs_id,
+        env.stranger,
+        "put",
+        (ByteBuf::from(payload.clone()),),
+    )
+    .expect("ingress put succeeds with zero fees");
+    assert_eq!(ingress_res.map(ByteArray::into_array), Ok(expected_hash));
+    assert_eq!(env.get(expected_hash), Some(payload));
 }
 
 #[test]
@@ -853,6 +972,10 @@ fn live_http_gateway_verifies_ic_certificates() {
         header(&browser.headers, "content-type"),
         Some("text/plain; charset=utf-8")
     );
+    assert_eq!(
+        header(&browser.headers, "etag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
+    );
     assert_eq!(browser.body, expected_hex);
 
     let curl = send_http(
@@ -866,6 +989,10 @@ fn live_http_gateway_verifies_ic_certificates() {
     assert_eq!(
         header(&curl.headers, "content-type"),
         Some("application/octet-stream")
+    );
+    assert_eq!(
+        header(&curl.headers, "etag"),
+        Some(format!("\"{hash_hex}\"").as_str())
     );
     assert_eq!(curl.body, blob);
 
@@ -881,6 +1008,10 @@ fn live_http_gateway_verifies_ic_certificates() {
         header(&force_hex.headers, "content-type"),
         Some("text/plain; charset=utf-8")
     );
+    assert_eq!(
+        header(&force_hex.headers, "etag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
+    );
     assert_eq!(force_hex.body, expected_hex);
 
     let head = send_http(port, &host, "HEAD", &format!("/{hash_hex}"), &[]);
@@ -889,6 +1020,10 @@ fn live_http_gateway_verifies_ic_certificates() {
     assert_eq!(
         header(&head.headers, "content-length"),
         Some(blob.len().to_string().as_str())
+    );
+    assert_eq!(
+        header(&head.headers, "etag"),
+        Some(format!("\"{hash_hex}\"").as_str())
     );
 
     let missing_hex = hex::encode([0x22u8; 32]);
@@ -900,6 +1035,81 @@ fn live_http_gateway_verifies_ic_certificates() {
 
     let post = send_http(port, &host, "POST", &format!("/{hash_hex}"), &[]);
     assert_eq!(post.status, 405);
+
+    env.pic.stop_live();
+}
+
+#[test]
+fn live_http_gateway_streams_large_blob_as_hex_raw_and_head() {
+    let mut env = Env::new(None);
+    let len = 1_835_008usize;
+    let large_blob: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+    let expected_hash = *blake3::hash(&large_blob).as_bytes();
+    let fee = DEFAULT_BASE_FEE_CYCLES + (len as u128) * DEFAULT_CYCLES_PER_BYTE;
+    let (res, refunded) = env.put_with_cycles(large_blob.clone(), fee);
+    assert_eq!(res, Ok(expected_hash));
+    assert_eq!(refunded, 0);
+
+    let hash_hex = hex::encode(expected_hash);
+    let expected_hex_body = hex::encode(&large_blob).into_bytes();
+    assert_eq!(expected_hex_body.len(), 3_670_016);
+
+    let url = env.pic.make_live(None);
+    let port = url.port_or_known_default().expect("gateway port");
+    let host = format!("{}.localhost", env.blobs_id.to_text());
+
+    let browser = send_http(
+        port,
+        &host,
+        "GET",
+        &format!("/{hash_hex}"),
+        &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
+    );
+    assert_eq!(browser.status, 200);
+    assert_eq!(
+        header(&browser.headers, "content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        header(&browser.headers, "etag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
+    );
+    assert_eq!(browser.body.len(), 3_670_016);
+    assert_eq!(browser.body, expected_hex_body);
+
+    let curl = send_http(
+        port,
+        &host,
+        "GET",
+        &format!("/{hash_hex}"),
+        &[("Accept", "*/*")],
+    );
+    assert_eq!(curl.status, 200);
+    assert_eq!(
+        header(&curl.headers, "content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        header(&curl.headers, "etag"),
+        Some(format!("\"{hash_hex}\"").as_str())
+    );
+    assert_eq!(curl.body.len(), 1_835_008);
+    assert_eq!(curl.body, large_blob);
+
+    let head = send_http(
+        port,
+        &host,
+        "HEAD",
+        &format!("/{hash_hex}"),
+        &[("Accept", "text/html")],
+    );
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(header(&head.headers, "content-length"), Some("3670016"));
+    assert_eq!(
+        header(&head.headers, "etag"),
+        Some(format!("\"{hash_hex}-hex\"").as_str())
+    );
 
     env.pic.stop_live();
 }
@@ -944,8 +1154,8 @@ fn state_persists_across_canister_upgrades() {
     assert_eq!(env.get(hash2), Some(blob2.clone()));
 
     let http1 = env.http_request(HttpRequest::get(format!("/{}", hex::encode(hash1))).build());
-    assert_eq!(http1.status_code(), StatusCode::OK);
-    assert_eq!(http1.body(), blob1.as_slice());
+    assert_eq!(http1.status_code, StatusCode::OK.as_u16());
+    assert_eq!(http1.body.as_slice(), blob1.as_slice());
     assert_ic_certificate_headers(&http1);
 
     env.upgrade(Some(ConfigUpdate {
@@ -976,7 +1186,7 @@ fn state_persists_across_canister_upgrades() {
     );
 
     let http2 = env.http_request(HttpRequest::get(format!("/{}", hex::encode(hash2))).build());
-    assert_eq!(http2.status_code(), StatusCode::OK);
-    assert_eq!(http2.body(), blob2.as_slice());
+    assert_eq!(http2.status_code, StatusCode::OK.as_u16());
+    assert_eq!(http2.body.as_slice(), blob2.as_slice());
     assert_ic_certificate_headers(&http2);
 }

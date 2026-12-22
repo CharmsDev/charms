@@ -4,12 +4,12 @@ ICP canister providing immutable, BLAKE3 hash-indexed blob storage in stable mem
 
 ## Interface
 
-- `put(blob)` hashes the payload with BLAKE3, charges cycles, stores the bytes in a stable B-tree map, and returns the 32-byte digest. Duplicate puts are idempotent and charge only `base_fee_cycles`.
+- `put(blob)` hashes the payload with BLAKE3, charges cycles, stores the bytes in a stable B-tree map, and returns the 32-byte digest. Duplicate puts are idempotent and charge only `base_fee_cycles`. When either fee is non-zero, `inspect_message` rejects direct ingress `put` calls because ingress messages cannot attach cycles; callers invoke `put` via an inter-canister call.
 - `get(hash)` returns the stored bytes for a 32-byte BLAKE3 digest, or `null` if absent.
 - `has(hash)` checks whether a 32-byte digest is stored.
 - `get_config()` and `stats()` return current limits/pricing and aggregate storage counts.
 - `set_config(update)` updates limits and pricing (controller-only).
-- `http_request(req)` serves `GET` and `HEAD` requests at `/<64-char-hex-blake3>` with immutable caching headers (`Cache-Control: public, max-age=31536000, immutable`, `ETag`, `Vary: Accept`) and skip-certification headers for ICP HTTP gateways. Responses default to raw binary (`application/octet-stream`), negotiate lowercase hex (`text/plain; charset=utf-8`) for `Accept: text/html` or `text/plain`, and honor `?format=hex`, `?format=raw`, or `?format=bin`.
+- `http_request(req)` and `http_request_streaming_callback(token)` serve `GET` and `HEAD` requests at `/<64-char-hex-blake3>` with immutable caching headers (`Cache-Control: public, max-age=31536000, immutable`, `ETag`, `Vary: Accept`) and skip-certification headers for ICP HTTP gateways. Responses default to raw binary (`application/octet-stream`, `ETag: "<hash>"`), negotiate lowercase hex (`text/plain; charset=utf-8`, `ETag: "<hash>-hex"`) for `Accept: text/html` or `text/plain`, and honor `?format=hex`, `?format=raw`, or `?format=bin`. Responses larger than 1 MiB stream via `http_request_streaming_callback` in chunks of at most 1 MiB, and `HEAD` responses return `Content-Length` without encoding or streaming the body. Because HTTP responses use skip-certification headers, clients fetching over HTTP should verify `blake3(body) == hash` (after hex-decoding when requesting the hex representation).
 
 ## Defaults and Pricing
 

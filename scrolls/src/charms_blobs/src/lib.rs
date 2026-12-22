@@ -10,6 +10,10 @@ mod http;
 mod store;
 mod types;
 
+pub use http::{
+    CanisterHttpResponse, STREAM_CHUNK_HEX_INPUT_BYTES, STREAM_CHUNK_RAW_BYTES, StreamingCallback,
+    StreamingCallbackHttpResponse, StreamingStrategy, StreamingToken,
+};
 pub use types::{
     Config, ConfigError, ConfigUpdate, DEFAULT_BASE_FEE_CYCLES, DEFAULT_CYCLES_PER_BYTE,
     DEFAULT_MAX_BLOB_BYTES, PutError, Stats,
@@ -69,6 +73,17 @@ fn post_upgrade(args: Option<ConfigUpdate>) {
     set_http_certified_data();
 }
 
+#[ic_cdk::inspect_message]
+fn inspect_message() {
+    if ic_cdk::api::msg_method_name() == "put" {
+        let cfg = STORE.with(|store| store.borrow().config());
+        if cfg.base_fee_cycles > 0 || cfg.cycles_per_byte > 0 {
+            ic_cdk::trap("put requires cycles via an inter-canister call");
+        }
+    }
+    ic_cdk::api::accept_message();
+}
+
 #[ic_cdk::update]
 fn put(blob: ByteBuf) -> Result<ByteArray<32>, PutError> {
     STORE.with(|store| {
@@ -112,13 +127,21 @@ fn stats() -> Stats {
 }
 
 #[ic_cdk::query]
-fn http_request(req: HttpRequest<'static>) -> HttpResponse<'static> {
-    let mut response =
-        http::handle_http_request(&req, |hash| STORE.with(|store| store.borrow().get(hash)));
+fn http_request(req: HttpRequest<'static>) -> CanisterHttpResponse {
+    let mut response = http::handle_http_request(&req, ic_cdk::api::canister_self(), |hash| {
+        STORE.with(|store| store.borrow().get(hash))
+    });
     if let Some(cert) = ic_cdk::api::data_certificate() {
-        add_skip_certification_header(cert, &mut response);
+        let mut stub = HttpResponse::builder().build();
+        add_skip_certification_header(cert, &mut stub);
+        response.headers.extend(stub.headers().iter().cloned());
     }
     response
+}
+
+#[ic_cdk::query]
+fn http_request_streaming_callback(token: StreamingToken) -> StreamingCallbackHttpResponse {
+    http::handle_streaming_callback(token, |hash| STORE.with(|store| store.borrow().get(hash)))
 }
 
 ::ic_cdk::__candid::export_service!(::ic_cdk::__candid);

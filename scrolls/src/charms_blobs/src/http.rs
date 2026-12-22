@@ -1,9 +1,74 @@
-use ic_http_certification::{HeaderField, HttpRequest, HttpResponse, Method, StatusCode};
+use candid::{CandidType, Deserialize, Principal};
+use ic_http_certification::{HeaderField, HttpRequest, Method, StatusCode};
+use serde_bytes::{ByteArray, ByteBuf};
 
 const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
 const CONTENT_TYPE_RAW: &str = "application/octet-stream";
 const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const CACHE_NO_STORE: &str = "no-store";
+
+/// Maximum raw blob bytes returned in one HTTP response or streaming callback chunk.
+pub const STREAM_CHUNK_RAW_BYTES: usize = 1024 * 1024;
+
+/// Maximum raw blob bytes hex-encoded in one HTTP response or streaming callback chunk (1 MiB hex).
+pub const STREAM_CHUNK_HEX_INPUT_BYTES: usize = 512 * 1024;
+
+/// Cursor passed between the ICP HTTP gateway and `http_request_streaming_callback`.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingToken {
+    /// 32-byte BLAKE3 digest of the blob being streamed.
+    pub hash: ByteArray<32>,
+    /// Next unread byte offset in the raw stored blob.
+    pub offset: u32,
+    /// Whether chunks are encoded as lowercase ASCII hex instead of raw binary.
+    pub hex: bool,
+}
+
+/// One chunk returned by `http_request_streaming_callback`.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StreamingCallbackHttpResponse {
+    /// Encoded payload bytes for this chunk.
+    pub body: ByteBuf,
+    /// Cursor for the next chunk, or `None` when the body is complete.
+    pub token: Option<StreamingToken>,
+}
+
+#[allow(missing_docs)]
+mod streaming_callback {
+    use super::{StreamingCallbackHttpResponse, StreamingToken};
+
+    candid::define_function!(
+        pub StreamingCallback : (StreamingToken) -> (StreamingCallbackHttpResponse) query
+    );
+}
+pub use streaming_callback::StreamingCallback;
+
+/// Streaming strategy returned by `http_request` when a response spans multiple chunks.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum StreamingStrategy {
+    /// Callback-based streaming strategy defined by the ICP HTTP Gateway Protocol.
+    Callback {
+        /// Query method invoked by the gateway to fetch subsequent chunks.
+        callback: StreamingCallback,
+        /// Cursor for the next chunk to fetch.
+        token: StreamingToken,
+    },
+}
+
+/// Candid HTTP response returned by `http_request`, supporting ICP gateway streaming.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CanisterHttpResponse {
+    /// HTTP response status code.
+    pub status_code: u16,
+    /// HTTP response headers.
+    pub headers: Vec<HeaderField>,
+    /// Response body bytes, or the first chunk when `streaming_strategy` is `Some`.
+    pub body: ByteBuf,
+    /// Whether the gateway should upgrade the request to an update call.
+    pub upgrade: Option<bool>,
+    /// Optional streaming strategy for responses larger than a single chunk.
+    pub streaming_strategy: Option<StreamingStrategy>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResponseFormat {
@@ -11,7 +76,19 @@ enum ResponseFormat {
     Hex,
 }
 
-pub fn handle_http_request<F>(req: &HttpRequest<'_>, lookup: F) -> HttpResponse<'static>
+fn chunk_limit_for(hex: bool) -> usize {
+    if hex {
+        STREAM_CHUNK_HEX_INPUT_BYTES
+    } else {
+        STREAM_CHUNK_RAW_BYTES
+    }
+}
+
+pub fn handle_http_request<F>(
+    req: &HttpRequest<'_>,
+    canister_id: Principal,
+    lookup: F,
+) -> CanisterHttpResponse
 where
     F: FnOnce(&[u8; 32]) -> Option<Vec<u8>>,
 {
@@ -19,16 +96,18 @@ where
         Method::GET => false,
         Method::HEAD => true,
         _ => {
-            return HttpResponse::method_not_allowed(
-                b"Method Not Allowed".to_vec(),
-                vec![
+            return CanisterHttpResponse {
+                status_code: StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+                headers: vec![
                     ("Allow".into(), "GET, HEAD".into()),
                     ("Content-Type".into(), CONTENT_TYPE_TEXT.into()),
                     ("Access-Control-Allow-Origin".into(), "*".into()),
                     ("Cache-Control".into(), CACHE_NO_STORE.into()),
                 ],
-            )
-            .build();
+                body: ByteBuf::from(b"Method Not Allowed".to_vec()),
+                upgrade: None,
+                streaming_strategy: None,
+            };
         }
     };
 
@@ -42,41 +121,124 @@ where
         return error_response(StatusCode::NOT_FOUND, b"Not Found", is_head);
     };
 
-    let (content_type, body) = match format {
-        ResponseFormat::Hex => (CONTENT_TYPE_TEXT, hex::encode(&blob).into_bytes()),
-        ResponseFormat::Raw => (CONTENT_TYPE_RAW, blob),
-    };
-    let content_length = body.len();
     let hash_hex = hex::encode(hash);
+    let is_hex = matches!(format, ResponseFormat::Hex);
+    let (content_type, content_length, etag) = match format {
+        ResponseFormat::Hex => (
+            CONTENT_TYPE_TEXT,
+            blob.len() * 2,
+            format!("\"{hash_hex}-hex\""),
+        ),
+        ResponseFormat::Raw => (CONTENT_TYPE_RAW, blob.len(), format!("\"{hash_hex}\"")),
+    };
 
-    HttpResponse::ok(
-        if is_head { Vec::new() } else { body },
-        vec![
+    let (body, streaming_strategy) = if is_head {
+        (ByteBuf::new(), None)
+    } else {
+        let chunk_limit = chunk_limit_for(is_hex);
+        if blob.len() <= chunk_limit {
+            let encoded = if is_hex {
+                hex::encode(&blob).into_bytes()
+            } else {
+                blob
+            };
+            (ByteBuf::from(encoded), None)
+        } else {
+            let first_chunk = if is_hex {
+                hex::encode(&blob[..chunk_limit]).into_bytes()
+            } else {
+                blob[..chunk_limit].to_vec()
+            };
+            let strategy = StreamingStrategy::Callback {
+                callback: StreamingCallback::new(
+                    canister_id,
+                    "http_request_streaming_callback".to_string(),
+                ),
+                token: StreamingToken {
+                    hash: ByteArray::new(hash),
+                    offset: chunk_limit as u32,
+                    hex: is_hex,
+                },
+            };
+            (ByteBuf::from(first_chunk), Some(strategy))
+        }
+    };
+
+    CanisterHttpResponse {
+        status_code: StatusCode::OK.as_u16(),
+        headers: vec![
             ("Content-Type".into(), content_type.into()),
             ("Content-Length".into(), content_length.to_string()),
             ("Cache-Control".into(), CACHE_IMMUTABLE.into()),
             ("Access-Control-Allow-Origin".into(), "*".into()),
             ("Vary".into(), "Accept".into()),
-            ("ETag".into(), format!("\"{hash_hex}\"")),
+            ("ETag".into(), etag),
         ],
-    )
-    .build()
+        body,
+        upgrade: None,
+        streaming_strategy,
+    }
 }
 
-fn error_response(status: StatusCode, message: &[u8], is_head: bool) -> HttpResponse<'static> {
-    HttpResponse::builder()
-        .with_status_code(status)
-        .with_headers(vec![
+pub fn handle_streaming_callback<F>(
+    token: StreamingToken,
+    lookup: F,
+) -> StreamingCallbackHttpResponse
+where
+    F: FnOnce(&[u8; 32]) -> Option<Vec<u8>>,
+{
+    let hash = token.hash.into_array();
+    let Some(blob) = lookup(&hash) else {
+        return StreamingCallbackHttpResponse {
+            body: ByteBuf::new(),
+            token: None,
+        };
+    };
+
+    let offset = token.offset as usize;
+    if offset >= blob.len() {
+        return StreamingCallbackHttpResponse {
+            body: ByteBuf::new(),
+            token: None,
+        };
+    }
+
+    let chunk_limit = chunk_limit_for(token.hex);
+    let end = offset.saturating_add(chunk_limit).min(blob.len());
+    let slice = &blob[offset..end];
+    let body = if token.hex {
+        hex::encode(slice).into_bytes()
+    } else {
+        slice.to_vec()
+    };
+    let next_token = (end < blob.len()).then(|| StreamingToken {
+        hash: ByteArray::new(hash),
+        offset: end as u32,
+        hex: token.hex,
+    });
+
+    StreamingCallbackHttpResponse {
+        body: ByteBuf::from(body),
+        token: next_token,
+    }
+}
+
+fn error_response(status: StatusCode, message: &[u8], is_head: bool) -> CanisterHttpResponse {
+    CanisterHttpResponse {
+        status_code: status.as_u16(),
+        headers: vec![
             ("Content-Type".into(), CONTENT_TYPE_TEXT.into()),
             ("Access-Control-Allow-Origin".into(), "*".into()),
             ("Cache-Control".into(), CACHE_NO_STORE.into()),
-        ])
-        .with_body(if is_head {
-            Vec::new()
+        ],
+        body: if is_head {
+            ByteBuf::new()
         } else {
-            message.to_vec()
-        })
-        .build()
+            ByteBuf::from(message.to_vec())
+        },
+        upgrade: None,
+        streaming_strategy: None,
+    }
 }
 
 fn parse_url(url: &str) -> Option<([u8; 32], Option<ResponseFormat>)> {
@@ -219,8 +381,12 @@ fn parse_qvalue(raw: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
-    fn header<'a>(res: &'a HttpResponse<'_>, name: &str) -> Option<&'a str> {
-        res.headers()
+    fn test_canister_id() -> Principal {
+        Principal::from_slice(&[0x42; 10])
+    }
+
+    fn header<'a>(res: &'a CanisterHttpResponse, name: &str) -> Option<&'a str> {
+        res.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
@@ -231,6 +397,34 @@ mod tests {
         let hash = *blake3::hash(&blob).as_bytes();
         let hex_hash = hex::encode(hash);
         (blob, hash, hex_hash)
+    }
+
+    fn collect_stream<F>(initial: CanisterHttpResponse, lookup: F) -> (Vec<u8>, usize)
+    where
+        F: Fn(&[u8; 32]) -> Option<Vec<u8>>,
+    {
+        let mut out = initial.body.into_vec();
+        let mut callbacks = 0usize;
+        let mut next_token = match initial.streaming_strategy {
+            Some(StreamingStrategy::Callback { callback, token }) => {
+                assert_eq!(callback.0.principal, test_canister_id());
+                assert_eq!(callback.0.method, "http_request_streaming_callback");
+                Some(token)
+            }
+            None => None,
+        };
+        while let Some(token) = next_token {
+            callbacks += 1;
+            let chunk = handle_streaming_callback(token, &lookup);
+            assert!(
+                chunk.body.len() <= STREAM_CHUNK_RAW_BYTES,
+                "chunk exceeded 1 MiB: {}",
+                chunk.body.len()
+            );
+            out.extend_from_slice(chunk.body.as_slice());
+            next_token = chunk.token;
+        }
+        (out, callbacks)
     }
 
     #[test]
@@ -245,9 +439,12 @@ mod tests {
 
         for url in urls {
             let req = HttpRequest::get(url).build();
-            let res = handle_http_request(&req, |h| (*h == hash).then(|| blob.clone()));
-            assert_eq!(res.status_code(), StatusCode::OK);
-            assert_eq!(res.body(), blob.as_slice());
+            let res = handle_http_request(&req, test_canister_id(), |h| {
+                (*h == hash).then(|| blob.clone())
+            });
+            assert_eq!(res.status_code, StatusCode::OK.as_u16());
+            assert_eq!(res.body.as_slice(), blob.as_slice());
+            assert_eq!(res.streaming_strategy, None);
             assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_RAW));
             assert_eq!(
                 header(&res, "Content-Length"),
@@ -264,20 +461,27 @@ mod tests {
     }
 
     #[test]
-    fn head_returns_empty_body_with_accurate_content_length_for_raw_and_hex() {
+    fn head_returns_empty_body_with_accurate_content_length_and_no_streaming() {
         let (blob, hash, hex_hash) = sample_blob();
 
         let raw_req = HttpRequest::builder()
             .with_method(Method::HEAD)
             .with_url(format!("/{hex_hash}"))
             .build();
-        let raw_res = handle_http_request(&raw_req, |h| (*h == hash).then(|| blob.clone()));
-        assert_eq!(raw_res.status_code(), StatusCode::OK);
-        assert!(raw_res.body().is_empty());
+        let raw_res = handle_http_request(&raw_req, test_canister_id(), |h| {
+            (*h == hash).then(|| blob.clone())
+        });
+        assert_eq!(raw_res.status_code, StatusCode::OK.as_u16());
+        assert!(raw_res.body.is_empty());
+        assert_eq!(raw_res.streaming_strategy, None);
         assert_eq!(header(&raw_res, "Content-Type"), Some(CONTENT_TYPE_RAW));
         assert_eq!(
             header(&raw_res, "Content-Length"),
             Some(blob.len().to_string().as_str())
+        );
+        assert_eq!(
+            header(&raw_res, "ETag"),
+            Some(format!("\"{hex_hash}\"").as_str())
         );
 
         let hex_req = HttpRequest::builder()
@@ -285,18 +489,25 @@ mod tests {
             .with_url(format!("/{hex_hash}"))
             .with_headers(vec![("Accept".into(), "text/plain".into())])
             .build();
-        let hex_res = handle_http_request(&hex_req, |h| (*h == hash).then(|| blob.clone()));
-        assert_eq!(hex_res.status_code(), StatusCode::OK);
-        assert!(hex_res.body().is_empty());
+        let hex_res = handle_http_request(&hex_req, test_canister_id(), |h| {
+            (*h == hash).then(|| blob.clone())
+        });
+        assert_eq!(hex_res.status_code, StatusCode::OK.as_u16());
+        assert!(hex_res.body.is_empty());
+        assert_eq!(hex_res.streaming_strategy, None);
         assert_eq!(header(&hex_res, "Content-Type"), Some(CONTENT_TYPE_TEXT));
         assert_eq!(
             header(&hex_res, "Content-Length"),
             Some((blob.len() * 2).to_string().as_str())
         );
+        assert_eq!(
+            header(&hex_res, "ETag"),
+            Some(format!("\"{hex_hash}-hex\"").as_str())
+        );
     }
 
     #[test]
-    fn accept_header_negotiates_hex_vs_raw() {
+    fn accept_header_negotiates_hex_vs_raw_with_distinct_etags() {
         let (blob, hash, hex_hash) = sample_blob();
         let expected_hex = hex::encode(&blob).into_bytes();
 
@@ -339,22 +550,38 @@ mod tests {
                 builder = builder.with_headers(vec![("accept".into(), value.into())]);
             }
             let req = builder.build();
-            let res = handle_http_request(&req, |h| (*h == hash).then(|| blob.clone()));
-            assert_eq!(res.status_code(), StatusCode::OK, "case: {label}");
+            let res = handle_http_request(&req, test_canister_id(), |h| {
+                (*h == hash).then(|| blob.clone())
+            });
+            assert_eq!(res.status_code, StatusCode::OK.as_u16(), "case: {label}");
             if expect_hex {
                 assert_eq!(
                     header(&res, "Content-Type"),
                     Some(CONTENT_TYPE_TEXT),
                     "case: {label}"
                 );
-                assert_eq!(res.body(), expected_hex.as_slice(), "case: {label}");
+                assert_eq!(
+                    header(&res, "ETag"),
+                    Some(format!("\"{hex_hash}-hex\"").as_str()),
+                    "case: {label}"
+                );
+                assert_eq!(
+                    res.body.as_slice(),
+                    expected_hex.as_slice(),
+                    "case: {label}"
+                );
             } else {
                 assert_eq!(
                     header(&res, "Content-Type"),
                     Some(CONTENT_TYPE_RAW),
                     "case: {label}"
                 );
-                assert_eq!(res.body(), blob.as_slice(), "case: {label}");
+                assert_eq!(
+                    header(&res, "ETag"),
+                    Some(format!("\"{hex_hash}\"").as_str()),
+                    "case: {label}"
+                );
+                assert_eq!(res.body.as_slice(), blob.as_slice(), "case: {label}");
             }
         }
     }
@@ -367,31 +594,49 @@ mod tests {
         let req = HttpRequest::get(format!("/{hex_hash}?format=hex"))
             .with_headers(vec![("Accept".into(), "application/octet-stream".into())])
             .build();
-        let res = handle_http_request(&req, |h| (*h == hash).then(|| blob.clone()));
-        assert_eq!(res.status_code(), StatusCode::OK);
+        let res = handle_http_request(&req, test_canister_id(), |h| {
+            (*h == hash).then(|| blob.clone())
+        });
+        assert_eq!(res.status_code, StatusCode::OK.as_u16());
         assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_TEXT));
-        assert_eq!(res.body(), expected_hex.as_slice());
+        assert_eq!(
+            header(&res, "ETag"),
+            Some(format!("\"{hex_hash}-hex\"").as_str())
+        );
+        assert_eq!(res.body.as_slice(), expected_hex.as_slice());
 
         for fmt in ["raw", "bin", "RAW", "BIN"] {
             let req = HttpRequest::get(format!("/{hex_hash}?format={fmt}"))
                 .with_headers(vec![("Accept".into(), "text/html".into())])
                 .build();
-            let res = handle_http_request(&req, |h| (*h == hash).then(|| blob.clone()));
-            assert_eq!(res.status_code(), StatusCode::OK);
+            let res = handle_http_request(&req, test_canister_id(), |h| {
+                (*h == hash).then(|| blob.clone())
+            });
+            assert_eq!(res.status_code, StatusCode::OK.as_u16());
             assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_RAW));
-            assert_eq!(res.body(), blob.as_slice());
+            assert_eq!(
+                header(&res, "ETag"),
+                Some(format!("\"{hex_hash}\"").as_str())
+            );
+            assert_eq!(res.body.as_slice(), blob.as_slice());
         }
 
         let req = HttpRequest::get(format!("/{hex_hash}?canisterId=abc&format=HEX")).build();
-        let res = handle_http_request(&req, |h| (*h == hash).then(|| blob.clone()));
-        assert_eq!(res.status_code(), StatusCode::OK);
+        let res = handle_http_request(&req, test_canister_id(), |h| {
+            (*h == hash).then(|| blob.clone())
+        });
+        assert_eq!(res.status_code, StatusCode::OK.as_u16());
         assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_TEXT));
-        assert_eq!(res.body(), expected_hex.as_slice());
+        assert_eq!(res.body.as_slice(), expected_hex.as_slice());
 
         for query in ["format=bogus", "format=", "format"] {
             let req = HttpRequest::get(format!("/{hex_hash}?{query}")).build();
-            let res = handle_http_request(&req, |_| Some(blob.clone()));
-            assert_eq!(res.status_code(), StatusCode::BAD_REQUEST, "query: {query}");
+            let res = handle_http_request(&req, test_canister_id(), |_| Some(blob.clone()));
+            assert_eq!(
+                res.status_code,
+                StatusCode::BAD_REQUEST.as_u16(),
+                "query: {query}"
+            );
             assert_eq!(header(&res, "Cache-Control"), Some(CACHE_NO_STORE));
         }
 
@@ -401,9 +646,105 @@ mod tests {
                 ("ACCEPT".into(), "application/octet-stream; q=0.8".into()),
             ])
             .build();
-        let res = handle_http_request(&req, |h| (*h == hash).then(|| blob.clone()));
-        assert_eq!(res.status_code(), StatusCode::OK);
+        let res = handle_http_request(&req, test_canister_id(), |h| {
+            (*h == hash).then(|| blob.clone())
+        });
+        assert_eq!(res.status_code, StatusCode::OK.as_u16());
         assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_RAW));
+    }
+
+    #[test]
+    fn large_blobs_stream_across_chunk_boundaries_for_raw_and_hex_and_skip_body_on_head() {
+        let len = STREAM_CHUNK_RAW_BYTES + 123_457;
+        let blob: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let hash = *blake3::hash(&blob).as_bytes();
+        let hash_hex = hex::encode(hash);
+        let lookup = |h: &[u8; 32]| (*h == hash).then(|| blob.clone());
+
+        let raw_req = HttpRequest::get(format!("/{hash_hex}")).build();
+        let raw_initial = handle_http_request(&raw_req, test_canister_id(), lookup);
+        assert_eq!(raw_initial.status_code, StatusCode::OK.as_u16());
+        assert_eq!(raw_initial.body.len(), STREAM_CHUNK_RAW_BYTES);
+        assert!(raw_initial.streaming_strategy.is_some());
+        assert_eq!(
+            header(&raw_initial, "Content-Length"),
+            Some(len.to_string().as_str())
+        );
+        assert_eq!(
+            header(&raw_initial, "ETag"),
+            Some(format!("\"{hash_hex}\"").as_str())
+        );
+        let (raw_full, raw_callbacks) = collect_stream(raw_initial, lookup);
+        assert_eq!(raw_callbacks, 1);
+        assert_eq!(raw_full, blob);
+
+        let hex_req = HttpRequest::get(format!("/{hash_hex}"))
+            .with_headers(vec![("Accept".into(), "text/html".into())])
+            .build();
+        let hex_initial = handle_http_request(&hex_req, test_canister_id(), lookup);
+        assert_eq!(hex_initial.status_code, StatusCode::OK.as_u16());
+        assert_eq!(hex_initial.body.len(), STREAM_CHUNK_HEX_INPUT_BYTES * 2);
+        assert!(hex_initial.streaming_strategy.is_some());
+        assert_eq!(
+            header(&hex_initial, "Content-Length"),
+            Some((len * 2).to_string().as_str())
+        );
+        assert_eq!(
+            header(&hex_initial, "ETag"),
+            Some(format!("\"{hash_hex}-hex\"").as_str())
+        );
+        let (hex_full, hex_callbacks) = collect_stream(hex_initial, lookup);
+        assert_eq!(hex_callbacks, 2);
+        assert_eq!(hex_full, hex::encode(&blob).into_bytes());
+
+        let exact_hex = vec![0xAB; STREAM_CHUNK_HEX_INPUT_BYTES];
+        let exact_hash = *blake3::hash(&exact_hex).as_bytes();
+        let exact_req =
+            HttpRequest::get(format!("/{}?format=hex", hex::encode(exact_hash))).build();
+        let exact_res = handle_http_request(&exact_req, test_canister_id(), |h| {
+            (*h == exact_hash).then(|| exact_hex.clone())
+        });
+        assert_eq!(exact_res.streaming_strategy, None);
+        assert_eq!(exact_res.body.len(), STREAM_CHUNK_HEX_INPUT_BYTES * 2);
+
+        let head_req = HttpRequest::builder()
+            .with_method(Method::HEAD)
+            .with_url(format!("/{hash_hex}?format=hex"))
+            .build();
+        let head_res = handle_http_request(&head_req, test_canister_id(), lookup);
+        assert_eq!(head_res.status_code, StatusCode::OK.as_u16());
+        assert!(head_res.body.is_empty());
+        assert_eq!(head_res.streaming_strategy, None);
+        assert_eq!(
+            header(&head_res, "Content-Length"),
+            Some((len * 2).to_string().as_str())
+        );
+        assert_eq!(
+            header(&head_res, "ETag"),
+            Some(format!("\"{hash_hex}-hex\"").as_str())
+        );
+
+        let oob = handle_streaming_callback(
+            StreamingToken {
+                hash: ByteArray::new(hash),
+                offset: len as u32,
+                hex: false,
+            },
+            lookup,
+        );
+        assert!(oob.body.is_empty());
+        assert_eq!(oob.token, None);
+
+        let missing = handle_streaming_callback(
+            StreamingToken {
+                hash: ByteArray::new([0xFF; 32]),
+                offset: 0,
+                hex: true,
+            },
+            lookup,
+        );
+        assert!(missing.body.is_empty());
+        assert_eq!(missing.token, None);
     }
 
     #[test]
@@ -411,20 +752,20 @@ mod tests {
         let (_, _, hex_hash) = sample_blob();
 
         let req = HttpRequest::get(format!("/{hex_hash}")).build();
-        let res = handle_http_request(&req, |_| None);
-        assert_eq!(res.status_code(), StatusCode::NOT_FOUND);
+        let res = handle_http_request(&req, test_canister_id(), |_| None);
+        assert_eq!(res.status_code, StatusCode::NOT_FOUND.as_u16());
         assert_eq!(header(&res, "Content-Type"), Some(CONTENT_TYPE_TEXT));
         assert_eq!(header(&res, "Access-Control-Allow-Origin"), Some("*"));
         assert_eq!(header(&res, "Cache-Control"), Some(CACHE_NO_STORE));
-        assert!(!res.body().is_empty());
+        assert!(!res.body.is_empty());
 
         let head_404 = HttpRequest::builder()
             .with_method(Method::HEAD)
             .with_url(format!("/{hex_hash}"))
             .build();
-        let res = handle_http_request(&head_404, |_| None);
-        assert_eq!(res.status_code(), StatusCode::NOT_FOUND);
-        assert!(res.body().is_empty());
+        let res = handle_http_request(&head_404, test_canister_id(), |_| None);
+        assert_eq!(res.status_code, StatusCode::NOT_FOUND.as_u16());
+        assert!(res.body.is_empty());
 
         let invalid_urls = [
             "/",
@@ -438,8 +779,14 @@ mod tests {
         ];
         for url in invalid_urls {
             let req = HttpRequest::get(url).build();
-            let res = handle_http_request(&req, |_| panic!("lookup must not run on 400"));
-            assert_eq!(res.status_code(), StatusCode::BAD_REQUEST, "url: {url}");
+            let res = handle_http_request(&req, test_canister_id(), |_| {
+                panic!("lookup must not run on 400")
+            });
+            assert_eq!(
+                res.status_code,
+                StatusCode::BAD_REQUEST.as_u16(),
+                "url: {url}"
+            );
             assert_eq!(header(&res, "Cache-Control"), Some(CACHE_NO_STORE));
         }
 
@@ -448,10 +795,12 @@ mod tests {
                 .with_method(method.clone())
                 .with_url(format!("/{hex_hash}"))
                 .build();
-            let res = handle_http_request(&req, |_| panic!("lookup must not run on 405"));
+            let res = handle_http_request(&req, test_canister_id(), |_| {
+                panic!("lookup must not run on 405")
+            });
             assert_eq!(
-                res.status_code(),
-                StatusCode::METHOD_NOT_ALLOWED,
+                res.status_code,
+                StatusCode::METHOD_NOT_ALLOWED.as_u16(),
                 "method: {method}"
             );
             assert_eq!(header(&res, "Allow"), Some("GET, HEAD"));

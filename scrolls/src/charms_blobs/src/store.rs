@@ -80,6 +80,13 @@ impl<M: Memory> BlobStore<M> {
             });
         }
 
+        if available_cycles < config.base_fee_cycles {
+            return Err(PutError::InsufficientCycles {
+                required: config.base_fee_cycles,
+                available: available_cycles,
+            });
+        }
+
         let hash = *blake3::hash(&blob).as_bytes();
         if self.blobs.contains_key(&hash) {
             charge_cycles(config.base_fee_cycles, available_cycles, accept_cycles)?;
@@ -198,6 +205,31 @@ mod tests {
             PutError::InsufficientCycles {
                 required,
                 available: required - 1,
+            }
+        );
+        assert!(!called);
+        assert!(!store.has(blake3::hash(&payload).as_bytes()));
+        assert_eq!(store.stats(), Stats::default());
+    }
+
+    #[test]
+    fn put_rejects_below_base_fee_without_accepting_cycles() {
+        let (_mm, mut store) = new_store();
+        let payload = b"not enough for base fee".to_vec();
+        let mut called = false;
+
+        let err = store
+            .put(payload.clone(), 0, |amount| {
+                called = true;
+                amount
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            PutError::InsufficientCycles {
+                required: DEFAULT_BASE_FEE_CYCLES,
+                available: 0,
             }
         );
         assert!(!called);
