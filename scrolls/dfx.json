@@ -45,6 +45,11 @@
       "package": "finality_litecoin",
       "type": "rust"
     },
+    "finality_dogecoin": {
+      "candid": "src/finality_dogecoin/finality_dogecoin.did",
+      "package": "finality_dogecoin",
+      "type": "rust"
+    },
     "finality_cardano": {
       "candid": "src/finality_cardano/finality_cardano.did",
       "package": "finality_cardano",

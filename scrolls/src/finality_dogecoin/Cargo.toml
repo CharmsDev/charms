@@ -1,0 +1,23 @@
+[package]
+name = "finality_dogecoin"
+readme = "README.md"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+candid = { version = "0.10.42" }
+charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }
+finality_falcon = { path = "../finality_falcon" }
+finality_pow = { path = "../finality_pow" }
+hex = { version = "0.4.3" }
+ic-cdk = { version = "0.20.4" }
+ic-stable-structures = "0.7.2"
+serde_bytes = "0.11"
+
+[dev-dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157" }
