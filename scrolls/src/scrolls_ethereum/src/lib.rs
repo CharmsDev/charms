@@ -675,7 +675,7 @@ fn http_ok(response: HttpRequestResult) -> Result<Vec<u8>, String> {
 }
 
 async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u8>, String> {
-    FinalitySigner::require_ready(&stable::EthHedgeStore)?;
+    signer().require_signing_ready(&stable::EthHedgeStore)?;
     let header = STATE
         .with(|state| {
             state

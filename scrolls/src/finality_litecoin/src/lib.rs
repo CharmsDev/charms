@@ -113,7 +113,7 @@ fn hedge_status() -> HedgeStatusResult {
 #[ic_cdk::update]
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
     check_bounds(&proof).map_err(|e| format!("Input error: {e}"))?;
-    FinalitySigner::require_ready(&StableHedgeStore)?;
+    signer().require_signing_ready(&StableHedgeStore)?;
     check_certify_cycles_available()?;
     let (message, block_height) = finality_message(&proof, litecoin_finality_work())
         .map_err(|e| format!("Input error: {e}"))?;

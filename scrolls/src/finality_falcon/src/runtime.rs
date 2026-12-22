@@ -83,6 +83,17 @@ impl FinalitySigner {
         }
     }
 
+    /// Returns an error when `S` is unset or key derivation is currently in progress.
+    pub fn require_signing_ready(&self, store: &impl HedgeSlot) -> Result<(), String> {
+        Self::require_ready(store)?;
+        if matches!(*self.key_state.borrow(), KeyState::Deriving) {
+            return Err(
+                "System error: finality key derivation already in progress; retry".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Delegates to `teevm_hedge::canister::provisioning_key` and wraps the key in `ByteBuf`.
     pub async fn provisioning_key() -> ProvisioningKeyResult {
         teevm_hedge::canister::provisioning_key()
@@ -502,6 +513,10 @@ mod tests {
             let mut cx = Context::from_waker(Waker::noop());
             assert!(matches!(pinned.as_mut().poll(&mut cx), Poll::Pending));
 
+            assert_eq!(
+                signer.require_signing_ready(&store).unwrap_err(),
+                "System error: finality key derivation already in progress; retry"
+            );
             let err = ready(
                 signer.ensure_keypair_with(&store, "key_1", || async { Ok(Zeroizing::new(SEED0)) }),
             )

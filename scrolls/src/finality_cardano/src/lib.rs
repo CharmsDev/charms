@@ -137,7 +137,7 @@ fn is_verified(certificate_hash: String) -> bool {
 #[ic_cdk::update]
 async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
     check_proof_bounds(&proof).map_err(input_error)?;
-    FinalitySigner::require_ready(&StableHedgeStore)?;
+    signer().require_signing_ready(&StableHedgeStore)?;
     check_certify_cycles_available(proof.certificates.len())?;
     let tx_body_hash = CHAIN
         .with_borrow_mut(|chain| verify_final(chain, &proof))

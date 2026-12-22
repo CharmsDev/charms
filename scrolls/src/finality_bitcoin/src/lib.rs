@@ -130,7 +130,7 @@ async fn certify(
     min_finality_target_bits: u32,
 ) -> Result<FinalityCert, String> {
     check_bounds(proof).map_err(|e| format!("Input error: {e}"))?;
-    FinalitySigner::require_ready(&StableHedgeStore)?;
+    signer().require_signing_ready(&StableHedgeStore)?;
     check_certify_cycles_available()?;
     let (message, block_height) = finality_message(proof, min_finality_target_bits)
         .map_err(|e| format!("Input error: {e}"))?;
