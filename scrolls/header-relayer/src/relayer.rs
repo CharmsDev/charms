@@ -22,8 +22,8 @@ const MAX_LCA_WINDOW: u64 = 10;
 /// Subrequests reserved for one `submit_headers` v3 call plus worst-case `read_state` polling.
 pub const SUBMIT_AND_POLL_RESERVE: usize = 1 + MAX_READ_STATE_POLLS;
 
-/// Minimum subrequest headroom reserved per remaining enabled chain in `run_cron_tick`.
-const MIN_CHAIN_RESERVE: usize = 8;
+/// Cron tick interval in seconds (`*/5 * * * *`), used to rotate chain priority across ticks.
+const CRON_ROTATION_SECS: u64 = 300;
 
 /// Summary of one cron tick across all three configured chains.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -122,36 +122,85 @@ pub struct ChainStatus {
     pub error: Option<String>,
 }
 
-/// Runs one scheduled relay tick across all configured chains, partitioning the global subrequest
-/// budget across remaining enabled chains so no single chain starves the others.
-pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> TickReport {
-    let budgeted = BudgetedHttpClient::new(http, config.max_subrequests_per_tick);
-    let mut remaining_enabled = config.chains.iter().filter(|c| c.is_enabled()).count();
-    let mut outcomes = Vec::with_capacity(config.chains.len());
+/// Minimum subrequests a chain needs to check both tips, verify canonical linkage, fetch at least
+/// one header batch, and submit it with full `read_state` polling headroom (`10` for
+/// Esplora/Blockbook, `11` for JSON-RPC).
+pub fn min_chain_progress_budget(chain_cfg: &ChainConfig) -> usize {
+    3 + single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE
+}
 
-    for chain_cfg in &config.chains {
-        let Some(canister_id) = chain_cfg.canister_id else {
-            outcomes.push(disabled_outcome(chain_cfg));
-            continue;
-        };
-        let chain_share = if remaining_enabled <= 1 {
-            budgeted.remaining()
-        } else {
-            let reserve_for_others = (remaining_enabled - 1).saturating_mul(MIN_CHAIN_RESERVE);
-            if budgeted.remaining() > reserve_for_others.saturating_add(MIN_CHAIN_RESERVE) {
-                budgeted.remaining() - reserve_for_others
+/// Allocates the subrequest share for `current` from `remaining_budget`, reserving
+/// `min_chain_progress_budget` for every later enabled chain so an earlier catch-up chain cannot
+/// starve later chains on the same tick.
+pub fn allocate_chain_budget(
+    remaining_budget: usize,
+    current: &ChainConfig,
+    later_enabled: &[&ChainConfig],
+) -> usize {
+    if later_enabled.is_empty() {
+        return remaining_budget;
+    }
+    let later_reserve: usize = later_enabled
+        .iter()
+        .map(|cfg| min_chain_progress_budget(cfg))
+        .sum();
+    let current_min = min_chain_progress_budget(current);
+    if remaining_budget >= current_min.saturating_add(later_reserve) {
+        remaining_budget - later_reserve
+    } else {
+        remaining_budget
+            .checked_div(later_enabled.len() + 1)
+            .unwrap_or(0)
+    }
+}
+
+/// Returns chain indices rotated by the 5-minute cron tick window so every enabled chain takes
+/// turns running first and receiving surplus subrequests.
+pub fn rotated_chain_indices(now_secs: u64, count: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let offset = ((now_secs / CRON_ROTATION_SECS) as usize) % count;
+    (0..count).map(|i| (offset + i) % count).collect()
+}
+
+/// Runs one scheduled relay tick across all configured chains, reserving each later enabled
+/// chain's minimum progress budget and rotating execution order across 5-minute ticks.
+pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> TickReport {
+    let now = http.now_secs();
+    let budgeted = BudgetedHttpClient::new(http, config.max_subrequests_per_tick);
+    let exec_order = rotated_chain_indices(now, config.chains.len());
+    let enabled_in_order: Vec<(usize, &ChainConfig)> = exec_order
+        .iter()
+        .copied()
+        .filter_map(|idx| {
+            let cfg = &config.chains[idx];
+            if cfg.is_enabled() && cfg.validate_enabled().is_ok() {
+                Some((idx, cfg))
             } else {
-                budgeted
-                    .remaining()
-                    .checked_div(remaining_enabled)
-                    .unwrap_or(0)
+                None
             }
-        };
-        remaining_enabled = remaining_enabled.saturating_sub(1);
-        if let Err(err) = chain_cfg.validate_enabled() {
-            outcomes.push(error_outcome(chain_cfg, err.to_string()));
-            continue;
+        })
+        .collect();
+
+    let mut slots: Vec<Option<ChainSyncOutcome>> = (0..config.chains.len()).map(|_| None).collect();
+    for (idx, chain_cfg) in config.chains.iter().enumerate() {
+        if !chain_cfg.is_enabled() {
+            slots[idx] = Some(disabled_outcome(chain_cfg));
+        } else if let Err(err) = chain_cfg.validate_enabled() {
+            slots[idx] = Some(error_outcome(chain_cfg, err.to_string()));
         }
+    }
+
+    for (pos, &(idx, chain_cfg)) in enabled_in_order.iter().enumerate() {
+        let canister_id = chain_cfg
+            .canister_id
+            .expect("enabled chain has canister_id");
+        let later: Vec<&ChainConfig> = enabled_in_order[pos + 1..]
+            .iter()
+            .map(|&(_, cfg)| cfg)
+            .collect();
+        let chain_share = allocate_chain_budget(budgeted.remaining(), chain_cfg, &later);
         let chain_http = BudgetedHttpClient::new(&budgeted, chain_share);
         let canister = IcCanisterClient::new(&chain_http, &config.ic_host, canister_id);
         let source = HttpChainSource::new(&chain_http, chain_cfg);
@@ -167,13 +216,13 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
             Ok(ok) => ok,
             Err(err) => error_outcome(chain_cfg, err.to_string()),
         };
-        outcomes.push(outcome);
+        slots[idx] = Some(outcome);
     }
 
     TickReport {
         now: http.now_secs(),
         subrequests_used: budgeted.used(),
-        chains: outcomes,
+        chains: slots.into_iter().map(Option::unwrap).collect(),
     }
 }
 
@@ -2045,5 +2094,206 @@ mod tests {
             tick.accepted
         );
         assert!(tick.canister_tip_height.unwrap() >= 110);
+    }
+
+    #[test]
+    fn three_chain_tick_guarantees_progress_for_all_chains_when_first_exhausts_share() {
+        // Reproduces Greptile P1 #5027646323: 3 enabled chains under the default 40-subrequest
+        // budget. Chain 1 (Bitcoin on Blockbook) catches up and consumes 100% of its allocated
+        // share including worst-case 5 read_state polls on submit_headers (6 subrequests).
+        // Chain 2 (Litecoin on Esplora) and Chain 3 (Dogecoin on JSON-RPC) must STILL receive
+        // enough budget to submit at least one header batch on the exact same tick.
+        let mut btc_cfg = test_chain_config(40);
+        btc_cfg.chain = Chain::Bitcoin;
+        btc_cfg.source_kind = SourceKind::Blockbook;
+
+        let mut ltc_cfg = test_chain_config(40);
+        ltc_cfg.chain = Chain::Litecoin;
+        ltc_cfg.source_kind = SourceKind::Esplora;
+
+        let mut doge_cfg = test_chain_config(16);
+        doge_cfg.chain = Chain::Dogecoin;
+        doge_cfg.source_kind = SourceKind::JsonRpc;
+        doge_cfg.rpc_block_batch_size = 4;
+
+        let global_budget = Rc::new(Cell::new(40usize));
+
+        // Helper metering canister calls with configurable worst-case submit+poll cost.
+        struct GlobalMeteredCanister {
+            inner: MockCanister,
+            chain_budget: Rc<Cell<usize>>,
+            global_budget: Rc<Cell<usize>>,
+            submit_cost: usize,
+        }
+        impl FinalityCanister for GlobalMeteredCanister {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<TipInfo>> {
+                self.chain_budget
+                    .set(self.chain_budget.get().checked_sub(1).unwrap());
+                self.global_budget
+                    .set(self.global_budget.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn submit_headers<'a>(
+                &'a self,
+                headers: &'a [Vec<u8>],
+            ) -> BoxFuture<'a, anyhow::Result<Result<SubmitHeadersResult, String>>> {
+                self.chain_budget.set(
+                    self.chain_budget
+                        .get()
+                        .checked_sub(self.submit_cost)
+                        .unwrap(),
+                );
+                self.global_budget.set(
+                    self.global_budget
+                        .get()
+                        .checked_sub(self.submit_cost)
+                        .unwrap(),
+                );
+                self.inner.submit_headers(headers)
+            }
+        }
+
+        struct GlobalMeteredSource {
+            inner: MockSource,
+            kind: SourceKind,
+            rpc_batch_size: usize,
+            chain_budget: Rc<Cell<usize>>,
+            global_budget: Rc<Cell<usize>>,
+        }
+        impl GlobalMeteredSource {
+            fn spend(&self, n: usize) {
+                self.chain_budget
+                    .set(self.chain_budget.get().checked_sub(n).unwrap());
+                self.global_budget
+                    .set(self.global_budget.get().checked_sub(n).unwrap());
+            }
+        }
+        impl ChainSource for GlobalMeteredSource {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<SourceTip>> {
+                self.spend(1);
+                self.inner.tip()
+            }
+            fn canonical_hashes(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
+                let count = (end_height - start_height + 1) as usize;
+                let cost = match self.kind {
+                    SourceKind::Blockbook => count,
+                    SourceKind::Esplora => count.div_ceil(10),
+                    SourceKind::JsonRpc => 1,
+                };
+                self.spend(cost);
+                self.inner.canonical_hashes(start_height, end_height)
+            }
+            fn headers_in_range(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
+                let count = (end_height - start_height + 1) as usize;
+                let cost = match self.kind {
+                    SourceKind::Blockbook => count,
+                    SourceKind::Esplora => count.div_ceil(10),
+                    SourceKind::JsonRpc => 1 + count.div_ceil(self.rpc_batch_size),
+                };
+                self.spend(cost);
+                self.inner.headers_in_range(start_height, end_height)
+            }
+            fn header_link(
+                &self,
+                block_hash: [u8; 32],
+            ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
+                self.spend(1);
+                self.inner.header_link(block_hash)
+            }
+        }
+
+        // 1. Bitcoin (Blockbook) gets 40 - (10 + 11) = 19, spends ALL 19 (including 6 submit+poll).
+        let btc_chain = build_chain(100, [0x00; 32], 45, 1, 1_700_000_000);
+        let btc_share =
+            allocate_chain_budget(global_budget.get(), &btc_cfg, &[&ltc_cfg, &doge_cfg]);
+        assert_eq!(btc_share, 19);
+        let btc_rem = Rc::new(Cell::new(btc_share));
+        let btc_can = GlobalMeteredCanister {
+            inner: MockCanister::new(&btc_chain[..1]),
+            chain_budget: Rc::clone(&btc_rem),
+            global_budget: Rc::clone(&global_budget),
+            submit_cost: SUBMIT_AND_POLL_RESERVE,
+        };
+        let btc_src = GlobalMeteredSource {
+            inner: MockSource::new(&btc_chain, &[]),
+            kind: SourceKind::Blockbook,
+            rpc_batch_size: 4,
+            chain_budget: Rc::clone(&btc_rem),
+            global_budget: Rc::clone(&global_budget),
+        };
+        let btc_res = block_on(sync_chain(&btc_cfg, &btc_can, &btc_src, 64, &|| {
+            btc_rem.get()
+        }))
+        .unwrap();
+        assert_eq!(btc_res.status, "synced");
+        assert_eq!(btc_res.accepted, 10);
+        assert_eq!(btc_rem.get(), 0); // Bitcoin consumed 100% of its share
+        assert_eq!(global_budget.get(), 21); // Exact reserve preserved for LTC + DOGE
+
+        // 2. Litecoin (Esplora) gets 21 - 11 = 10, submits 10 headers even with worst-case polls.
+        let ltc_chain = build_chain(100, [0x00; 32], 25, 2, 1_700_000_000);
+        let ltc_share = allocate_chain_budget(global_budget.get(), &ltc_cfg, &[&doge_cfg]);
+        assert_eq!(ltc_share, 10);
+        let ltc_rem = Rc::new(Cell::new(ltc_share));
+        let ltc_can = GlobalMeteredCanister {
+            inner: MockCanister::new(&ltc_chain[..1]),
+            chain_budget: Rc::clone(&ltc_rem),
+            global_budget: Rc::clone(&global_budget),
+            submit_cost: SUBMIT_AND_POLL_RESERVE,
+        };
+        let ltc_src = GlobalMeteredSource {
+            inner: MockSource::new(&ltc_chain, &[]),
+            kind: SourceKind::Esplora,
+            rpc_batch_size: 4,
+            chain_budget: Rc::clone(&ltc_rem),
+            global_budget: Rc::clone(&global_budget),
+        };
+        let ltc_res = block_on(sync_chain(&ltc_cfg, &ltc_can, &ltc_src, 64, &|| {
+            ltc_rem.get()
+        }))
+        .unwrap();
+        assert_eq!(ltc_res.status, "synced");
+        assert_eq!(ltc_res.accepted, 10);
+        assert_eq!(global_budget.get(), 11); // Exact reserve preserved for DOGE
+
+        // 3. Dogecoin (JSON-RPC) gets 11, submits 4 headers even with worst-case polls.
+        let doge_chain = build_chain(100, [0x00; 32], 20, 3, 1_700_000_000);
+        let doge_share = allocate_chain_budget(global_budget.get(), &doge_cfg, &[]);
+        assert_eq!(doge_share, 11);
+        let doge_rem = Rc::new(Cell::new(doge_share));
+        let doge_can = GlobalMeteredCanister {
+            inner: MockCanister::new(&doge_chain[..1]),
+            chain_budget: Rc::clone(&doge_rem),
+            global_budget: Rc::clone(&global_budget),
+            submit_cost: SUBMIT_AND_POLL_RESERVE,
+        };
+        let doge_src = GlobalMeteredSource {
+            inner: MockSource::new(&doge_chain, &[]),
+            kind: SourceKind::JsonRpc,
+            rpc_batch_size: 4,
+            chain_budget: Rc::clone(&doge_rem),
+            global_budget: Rc::clone(&global_budget),
+        };
+        let doge_res = block_on(sync_chain(&doge_cfg, &doge_can, &doge_src, 64, &|| {
+            doge_rem.get()
+        }))
+        .unwrap();
+        assert_eq!(doge_res.status, "synced");
+        assert_eq!(doge_res.accepted, 4);
+        assert_eq!(global_budget.get(), 0); // All 40 subrequests used cleanly without exhausting
+
+        // Verify 5-minute tick rotation cycles priority across all three chains.
+        assert_eq!(rotated_chain_indices(0, 3), vec![0, 1, 2]);
+        assert_eq!(rotated_chain_indices(300, 3), vec![1, 2, 0]);
+        assert_eq!(rotated_chain_indices(600, 3), vec![2, 0, 1]);
+        assert_eq!(rotated_chain_indices(900, 3), vec![0, 1, 2]);
     }
 }
