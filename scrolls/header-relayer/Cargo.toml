@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 anyhow = "1.0.105"
 candid = "0.10.42"
 ciborium = "0.2.2"
+futures-core = { version = "0.3.34", default-features = false }
 hex = "0.4.3"
 ic-verify-bls-signature = "0.6.0"
 serde = { version = "1.0.230", features = ["derive"] }

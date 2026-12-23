@@ -382,6 +382,7 @@ dependencies = [
  "anyhow",
  "candid",
  "ciborium",
+ "futures-core",
  "hex",
  "ic-verify-bls-signature",
  "serde",

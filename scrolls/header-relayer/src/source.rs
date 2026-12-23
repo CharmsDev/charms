@@ -12,7 +12,10 @@ use crate::header::{
     encode_pure_header, internal_to_rpc_hex, rpc_hex_to_internal, wire_block_hash,
     wire_prev_blockhash, PURE_HEADER_LEN,
 };
-use crate::http::{redact_url, BoxFuture, HttpClient, HttpRequest};
+use crate::http::{
+    enforce_response_body_limit, redact_url, BoxFuture, HttpClient, HttpRequest,
+    MAX_JSON_RESPONSE_BYTES, MAX_RAW_BLOCK_RESPONSE_BYTES,
+};
 
 /// Canonical chain tip returned by an upstream source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +92,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             "GET {safe_host} returned HTTP {}",
             resp.status
         );
+        enforce_response_body_limit(&resp.body, MAX_JSON_RESPONSE_BYTES, &safe_host)?;
         String::from_utf8(resp.body).map_err(|e| anyhow!("GET {safe_host} non-UTF8 response: {e}"))
     }
 
@@ -101,6 +105,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             "GET {safe_host} returned HTTP {}",
             resp.status
         );
+        enforce_response_body_limit(&resp.body, MAX_JSON_RESPONSE_BYTES, &safe_host)?;
         serde_json::from_slice(&resp.body).map_err(|e| anyhow!("GET {safe_host} invalid JSON: {e}"))
     }
 
@@ -252,6 +257,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             "GET {safe_host} returned HTTP {}",
             resp.status
         );
+        enforce_response_body_limit(&resp.body, MAX_JSON_RESPONSE_BYTES, &safe_host)?;
         let hex_str =
             String::from_utf8(resp.body).map_err(|e| anyhow!("GET {safe_host} non-UTF8: {e}"))?;
         let raw = hex::decode(hex_str.trim())
@@ -349,6 +355,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             "GET {safe_host} returned HTTP {}",
             resp.status
         );
+        enforce_response_body_limit(&resp.body, MAX_JSON_RESPONSE_BYTES, &safe_host)?;
         let raw_json: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| anyhow!("GET {safe_host} invalid JSON: {e}"))?;
         if raw_json.get("error").is_some() {
@@ -370,6 +377,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
     async fn rpc_call_batch(
         &self,
         calls: Vec<(&str, Value)>,
+        max_response_bytes: usize,
     ) -> anyhow::Result<Vec<Result<Value, RpcError>>> {
         if calls.is_empty() {
             return Ok(Vec::new());
@@ -396,12 +404,12 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             serde_json::to_vec(&batch)?
         };
         let safe_host = redact_url(&self.config.endpoint);
-        let req = self.apply_auth(HttpRequest::post(
-            self.config.endpoint.clone(),
-            "application/json",
-            body,
-        ));
+        let req = self.apply_auth(
+            HttpRequest::post(self.config.endpoint.clone(), "application/json", body)
+                .with_max_response_bytes(max_response_bytes),
+        );
         let resp = self.http.send(req).await?;
+        enforce_response_body_limit(&resp.body, max_response_bytes, &safe_host)?;
         // Bitcoin/Litecoin/Dogecoin Core return HTTP 500 with a JSON-RPC error object for
         // application-level errors such as `-5 Block not found`.
         if calls.len() == 1 && resp.status == 500 {
@@ -450,7 +458,10 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
 
     async fn rpc_tip(&self) -> anyhow::Result<SourceTip> {
         let mut results = self
-            .rpc_call_batch(vec![("getblockchaininfo", serde_json::json!([]))])
+            .rpc_call_batch(
+                vec![("getblockchaininfo", serde_json::json!([]))],
+                MAX_JSON_RESPONSE_BYTES,
+            )
             .await?;
         let val = results
             .pop()
@@ -475,7 +486,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         let calls: Vec<(&str, Value)> = (start_height..=end_height)
             .map(|h| ("getblockhash", serde_json::json!([h])))
             .collect();
-        let results = self.rpc_call_batch(calls).await?;
+        let results = self.rpc_call_batch(calls, MAX_JSON_RESPONSE_BYTES).await?;
         let mut hashes = Vec::with_capacity(results.len());
         for (offset, res) in results.into_iter().enumerate() {
             let h = start_height + offset as u64;
@@ -508,7 +519,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
                     )
                 })
                 .collect();
-            let results = self.rpc_call_batch(calls).await?;
+            let results = self.rpc_call_batch(calls, MAX_JSON_RESPONSE_BYTES).await?;
             let mut out = Vec::with_capacity(results.len());
             for (idx, (res, expected_hash)) in results.into_iter().zip(hashes.iter()).enumerate() {
                 let h = start_height + idx as u64;
@@ -553,7 +564,9 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
                     )
                 })
                 .collect();
-            let results = self.rpc_call_batch(calls).await?;
+            let results = self
+                .rpc_call_batch(calls, MAX_RAW_BLOCK_RESPONSE_BYTES)
+                .await?;
             for (offset, (res, expected_hash)) in results.into_iter().zip(chunk.iter()).enumerate()
             {
                 let h = start_height + (chunk_idx * chunk_size + offset) as u64;
@@ -580,10 +593,10 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
     async fn rpc_header_link(&self, block_hash: [u8; 32]) -> anyhow::Result<Option<HeaderLink>> {
         let rpc_hex = internal_to_rpc_hex(&block_hash);
         let mut results = self
-            .rpc_call_batch(vec![(
-                "getblockheader",
-                serde_json::json!([rpc_hex, false]),
-            )])
+            .rpc_call_batch(
+                vec![("getblockheader", serde_json::json!([rpc_hex, false]))],
+                MAX_JSON_RESPONSE_BYTES,
+            )
             .await?;
         match results.pop().unwrap() {
             Ok(val) => {
@@ -1109,5 +1122,52 @@ mod tests {
         assert!(!esplora_err.contains("SECRET_PATH"), "{esplora_err}");
         assert!(!esplora_err.contains("SECRET_T"), "{esplora_err}");
         assert!(!esplora_err.contains("SECRET_HTML_ECHO"), "{esplora_err}");
+    }
+
+    #[test]
+    fn oversized_upstream_responses_are_rejected_before_json_decoding() {
+        let oversized = vec![b'{'; MAX_JSON_RESPONSE_BYTES + 1];
+        let http = MockHttp::new(vec![
+            HttpResponse {
+                status: 200,
+                body: oversized.clone(),
+            },
+            HttpResponse {
+                status: 200,
+                body: oversized,
+            },
+        ]);
+
+        let esplora_cfg = make_chain_config(
+            Chain::Bitcoin,
+            SourceKind::Esplora,
+            "https://mempool.space/api",
+        );
+        let esplora_src = HttpChainSource::new(&http, &esplora_cfg);
+        let err_esplora = block_on(esplora_src.tip()).unwrap_err().to_string();
+        assert!(
+            err_esplora.contains(&format!("exceeds {MAX_JSON_RESPONSE_BYTES}-byte limit")),
+            "{err_esplora}"
+        );
+        assert_eq!(
+            http.requests.borrow()[0].max_response_bytes,
+            MAX_JSON_RESPONSE_BYTES
+        );
+
+        let rpc_cfg = make_chain_config(
+            Chain::Bitcoin,
+            SourceKind::JsonRpc,
+            "https://btc-rpc.example",
+        );
+        let rpc_src = HttpChainSource::new(&http, &rpc_cfg);
+        let err_rpc = block_on(rpc_src.tip()).unwrap_err().to_string();
+        assert!(
+            err_rpc.contains(&format!("exceeds {MAX_JSON_RESPONSE_BYTES}-byte limit")),
+            "{err_rpc}"
+        );
+        assert_eq!(
+            http.requests.borrow()[1].max_response_bytes,
+            MAX_JSON_RESPONSE_BYTES
+        );
     }
 }

@@ -36,7 +36,10 @@ use worker::{
 };
 
 use crate::config::RelayerConfig;
-use crate::http::{redact_url, BoxFuture, HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::http::{
+    check_content_length_limit, collect_stream_capped, enforce_response_body_limit, redact_url,
+    BoxFuture, HttpClient, HttpMethod, HttpRequest, HttpResponse,
+};
 use crate::relayer::{collect_status, run_cron_tick};
 
 /// Cloudflare Workers `fetch`-backed [`HttpClient`].
@@ -46,6 +49,7 @@ impl HttpClient for WorkerHttpClient {
     fn send(&self, req: HttpRequest) -> BoxFuture<'_, anyhow::Result<HttpResponse>> {
         Box::pin(async move {
             let safe_host = redact_url(&req.url);
+            let max_bytes = req.max_response_bytes;
             let headers = Headers::new();
             for (name, value) in &req.headers {
                 headers
@@ -69,10 +73,19 @@ impl HttpClient for WorkerHttpClient {
                 .await
                 .map_err(|e| anyhow!("fetch {safe_host} failed: {e}"))?;
             let status = resp.status_code();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| anyhow!("reading body from {safe_host} failed: {e}"))?;
+            let declared_len = resp.headers().get("content-length").ok().flatten();
+            check_content_length_limit(declared_len.as_deref(), max_bytes, &safe_host)?;
+            let body = match resp.stream() {
+                Ok(stream) => collect_stream_capped(stream, max_bytes, &safe_host).await?,
+                Err(_) => {
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| anyhow!("reading body from {safe_host} failed: {e}"))?;
+                    enforce_response_body_limit(&bytes, max_bytes, &safe_host)?;
+                    bytes
+                }
+            };
             Ok(HttpResponse { status, body })
         })
     }

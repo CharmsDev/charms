@@ -19,7 +19,9 @@ use crate::candid_types::{
     decode_submit_headers_result, decode_tip_info, encode_empty_args, encode_submit_headers_args,
     SubmitHeadersResult, TipInfo,
 };
-use crate::http::{redact_url, HttpClient, HttpRequest};
+use crate::http::{
+    enforce_response_body_limit, redact_url, HttpClient, HttpRequest, MAX_IC_RESPONSE_BYTES,
+};
 
 /// CBOR self-describe tag (RFC 8949 Section 3.4.6).
 const CBOR_SELF_DESCRIBE_TAG: u64 = 55_799;
@@ -118,7 +120,10 @@ impl<'a, C: HttpClient> IcCanisterClient<'a, C> {
         let safe_host = redact_url(&self.ic_host);
         let resp = self
             .http
-            .send(HttpRequest::post(url, "application/cbor", body))
+            .send(
+                HttpRequest::post(url, "application/cbor", body)
+                    .with_max_response_bytes(MAX_IC_RESPONSE_BYTES),
+            )
             .await?;
         match resp.status {
             200 => parse_v3_call_response(
@@ -149,7 +154,10 @@ impl<'a, C: HttpClient> IcCanisterClient<'a, C> {
             let body = encode_read_state_envelope(request_id, expiry)?;
             let resp = self
                 .http
-                .send(HttpRequest::post(url.clone(), "application/cbor", body))
+                .send(
+                    HttpRequest::post(url.clone(), "application/cbor", body)
+                        .with_max_response_bytes(MAX_IC_RESPONSE_BYTES),
+                )
                 .await?;
             if resp.status != 200 {
                 bail!(
@@ -278,6 +286,7 @@ pub fn parse_v3_call_response(
     root_key: &[u8; 96],
     now_secs: u64,
 ) -> anyhow::Result<Vec<u8>> {
+    enforce_response_body_limit(body, MAX_IC_RESPONSE_BYTES, "IC")?;
     let val = decode_cbor(body)?;
     let map = as_map(&val)?;
     let status = map_str(map, "status")?;
@@ -338,6 +347,7 @@ pub fn parse_read_state_response(
     root_key: &[u8; 96],
     now_secs: u64,
 ) -> anyhow::Result<RequestPollStatus> {
+    enforce_response_body_limit(body, MAX_IC_RESPONSE_BYTES, "IC")?;
     let val = decode_cbor(body)?;
     let map = as_map(&val)?;
     let cert_bytes = map_bytes(map, "certificate")?;
@@ -1349,5 +1359,61 @@ mod tests {
             now_secs,
         )
         .is_err());
+    }
+
+    #[test]
+    fn oversized_ic_responses_are_rejected_before_cbor_decoding() {
+        let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let oversized = vec![0xffu8; MAX_IC_RESPONSE_BYTES + 1];
+
+        let err_call = parse_v3_call_response(
+            &oversized,
+            &canister_id,
+            &[0x11; 32],
+            &IC_MAINNET_ROOT_KEY,
+            1_797_060_000,
+        )
+        .unwrap_err();
+        assert!(
+            err_call
+                .to_string()
+                .contains(&format!("exceeds {MAX_IC_RESPONSE_BYTES}-byte limit")),
+            "{err_call}"
+        );
+
+        let err_read = parse_read_state_response(
+            &oversized,
+            &canister_id,
+            &[0x11; 32],
+            &IC_MAINNET_ROOT_KEY,
+            1_797_060_000,
+        )
+        .unwrap_err();
+        assert!(
+            err_read
+                .to_string()
+                .contains(&format!("exceeds {MAX_IC_RESPONSE_BYTES}-byte limit")),
+            "{err_read}"
+        );
+
+        let http = MockHttp::new(
+            1_797_060_000,
+            vec![HttpResponse {
+                status: 200,
+                body: oversized,
+            }],
+        );
+        let client = IcCanisterClient::new(&http, "https://icp-api.io", canister_id);
+        let err_client = block_on(client.tip()).unwrap_err();
+        assert!(
+            err_client
+                .to_string()
+                .contains(&format!("exceeds {MAX_IC_RESPONSE_BYTES}-byte limit")),
+            "{err_client}"
+        );
+        assert_eq!(
+            http.requests.borrow()[0].max_response_bytes,
+            MAX_IC_RESPONSE_BYTES
+        );
     }
 }
