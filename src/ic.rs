@@ -316,12 +316,37 @@ pub(crate) fn append_bounded_chunk(
     Ok(())
 }
 
+/// Classifies the HTTP status and emptiness of an IC `/call` response before polling or decoding.
+#[cfg(any(test, all(feature = "teevm", target_os = "wasi", target_env = "p3")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateHttpAction {
+    /// Request was accepted without an inline certificate; poll `read_state`.
+    Poll,
+    /// HTTP 200 with a CBOR `TransportCallResponse` body to decode.
+    DecodeBody,
+}
+
+#[cfg(any(test, all(feature = "teevm", target_os = "wasi", target_env = "p3")))]
+pub(crate) fn classify_update_http_response(
+    method: &str,
+    status: u16,
+    body_is_empty: bool,
+) -> anyhow::Result<UpdateHttpAction> {
+    match status {
+        202 => Ok(UpdateHttpAction::Poll),
+        200 if body_is_empty => Ok(UpdateHttpAction::Poll),
+        200 => Ok(UpdateHttpAction::DecodeBody),
+        other => bail!("IC call {method} returned HTTP {other}"),
+    }
+}
+
 /// WASI 0.3 IC HTTP v3/v2 and HTTP gateway transport.
 #[cfg(all(feature = "teevm", target_os = "wasi", target_env = "p3"))]
 pub mod wasi {
     use super::{
         BlobHttpTransport, CanisterTransport, IcClientConfig, MAX_BLOB_RESPONSE_BYTES,
-        MAX_IC_RESPONSE_BYTES, append_bounded_chunk, check_content_length_header,
+        MAX_IC_RESPONSE_BYTES, UpdateHttpAction, append_bounded_chunk, check_content_length_header,
+        classify_update_http_response,
     };
     use anyhow::{Context, anyhow, bail, ensure};
     use candid::Principal;
@@ -557,10 +582,10 @@ pub mod wasi {
             let v3 = format!("/api/v3/canister/{}/call", canister.to_text());
             let v2 = format!("/api/v2/canister/{}/call", canister.to_text());
             let (status, resp_body) = self.post_or_fallback(&v3, &v2, body).await?;
-            if status == 202 || resp_body.is_empty() {
-                return self.poll(canister, request_id.as_slice()).await;
+            match classify_update_http_response(method, status, resp_body.is_empty())? {
+                UpdateHttpAction::Poll => return self.poll(canister, request_id.as_slice()).await,
+                UpdateHttpAction::DecodeBody => {}
             }
-            ensure!(status == 200, "IC call {method} returned HTTP {status}");
             let parsed: TransportCallResponse = decode_cbor(&resp_body)?;
             match parsed {
                 TransportCallResponse::Replied { certificate } => {
@@ -828,5 +853,37 @@ mod tests {
         let err = append_bounded_chunk(&mut buf, &[3], 16).unwrap_err();
         assert!(err.to_string().contains("exceeds limit of 16 bytes"), "{err}");
         assert_eq!(buf.len(), 16, "overflowing frame must not be buffered");
+    }
+
+    #[test]
+    fn update_http_response_checks_status_before_polling_empty_body() {
+        assert_eq!(
+            classify_update_http_response("put", 202, true).unwrap(),
+            UpdateHttpAction::Poll
+        );
+        assert_eq!(
+            classify_update_http_response("put", 202, false).unwrap(),
+            UpdateHttpAction::Poll
+        );
+        assert_eq!(
+            classify_update_http_response("put", 200, true).unwrap(),
+            UpdateHttpAction::Poll
+        );
+        assert_eq!(
+            classify_update_http_response("put", 200, false).unwrap(),
+            UpdateHttpAction::DecodeBody
+        );
+        for status in [400, 429, 500, 503] {
+            let err = classify_update_http_response("certify_final", status, true).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("IC call certify_final returned HTTP {status}")
+            );
+            let err = classify_update_http_response("certify_final", status, false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("IC call certify_final returned HTTP {status}")
+            );
+        }
     }
 }

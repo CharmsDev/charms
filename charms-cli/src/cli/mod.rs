@@ -20,9 +20,12 @@ use crate::cli::spell::Prove;
 use crate::cli::spell::{Check, SpellCli};
 use anyhow::bail;
 use charms::{
-    blobs::BlobsConfig,
-    finality::PowFinalityConfig,
-    ic::{IcClientConfig, parse_principal},
+    blobs::{BLOBS_CANISTER_ENV, BLOBS_HTTP_URL_ENV, BLOBS_MAX_CYCLES_ENV, BlobsConfig},
+    finality::{
+        FINALITY_BITCOIN_CANISTER_ENV, FINALITY_CERTIFY_CYCLES_ENV, FINALITY_DOGECOIN_CANISTER_ENV,
+        FINALITY_LITECOIN_CANISTER_ENV, PowFinalityConfig,
+    },
+    ic::{IC_CYCLES_WALLET_ENV, IC_URL_ENV, IcClientConfig},
 };
 use charms_app_runner::AppRunner;
 use charms_client::tx::Chain;
@@ -79,16 +82,22 @@ pub struct IcEndpointParams {
 }
 
 impl IcEndpointParams {
-    /// Builds [`IcClientConfig`] from process environment with CLI flags taking precedence.
+    /// Builds [`IcClientConfig`] from process environment with CLI flags taking precedence
+    /// before parsing.
     pub fn to_ic_config(&self) -> anyhow::Result<IcClientConfig> {
-        let mut cfg = IcClientConfig::from_env()?;
-        if let Some(url) = &self.ic_url {
-            cfg = cfg.with_ic_url(url)?;
-        }
-        if let Some(wallet) = &self.cycles_wallet {
-            cfg = cfg.with_cycles_wallet(Some(parse_principal(wallet, "--cycles-wallet")?));
-        }
-        Ok(cfg)
+        self.to_ic_config_with(|name| std::env::var(name).ok())
+    }
+
+    /// Builds [`IcClientConfig`] from `env` with CLI flags taking precedence before parsing.
+    pub fn to_ic_config_with(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<IcClientConfig> {
+        IcClientConfig::from_env_with(|name| match name {
+            IC_URL_ENV if self.ic_url.is_some() => self.ic_url.clone(),
+            IC_CYCLES_WALLET_ENV if self.cycles_wallet.is_some() => self.cycles_wallet.clone(),
+            _ => env(name),
+        })
     }
 }
 
@@ -117,20 +126,28 @@ pub struct BlobsParams {
 }
 
 impl BlobsParams {
-    /// Builds [`BlobsConfig`] from process environment with CLI flags taking precedence.
+    /// Builds [`BlobsConfig`] from process environment with CLI flags taking precedence before
+    /// parsing.
     pub fn to_config(&self, ic: &IcEndpointParams) -> anyhow::Result<BlobsConfig> {
-        let mut cfg = BlobsConfig::from_env()?;
-        cfg.ic = ic.to_ic_config()?;
-        if let Some(canister) = &self.blobs_canister {
-            cfg = cfg.with_canister_id(Some(parse_principal(canister, "--blobs-canister")?));
-        }
-        if let Some(url) = &self.blobs_http_url {
-            cfg = cfg.with_http_url(Some(url.clone()))?;
-        }
-        if let Some(cap) = self.blobs_max_cycles {
-            cfg = cfg.with_max_cycles(Some(cap));
-        }
-        Ok(cfg)
+        self.to_config_with(ic, |name| std::env::var(name).ok())
+    }
+
+    /// Builds [`BlobsConfig`] from `env` with CLI flags taking precedence before parsing.
+    pub fn to_config_with(
+        &self,
+        ic: &IcEndpointParams,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<BlobsConfig> {
+        BlobsConfig::from_env_with(|name| match name {
+            IC_URL_ENV if ic.ic_url.is_some() => ic.ic_url.clone(),
+            IC_CYCLES_WALLET_ENV if ic.cycles_wallet.is_some() => ic.cycles_wallet.clone(),
+            BLOBS_CANISTER_ENV if self.blobs_canister.is_some() => self.blobs_canister.clone(),
+            BLOBS_HTTP_URL_ENV if self.blobs_http_url.is_some() => self.blobs_http_url.clone(),
+            BLOBS_MAX_CYCLES_ENV if self.blobs_max_cycles.is_some() => {
+                self.blobs_max_cycles.map(|cap| cap.to_string())
+            }
+            _ => env(name),
+        })
     }
 }
 
@@ -159,42 +176,64 @@ pub struct FinalityCanisterParams {
 }
 
 impl FinalityCanisterParams {
-    /// Builds [`PowFinalityConfig`] from process environment with CLI flags taking precedence.
+    /// Builds [`PowFinalityConfig`] from process environment with CLI flags taking precedence
+    /// before parsing.
     pub fn to_config(
         &self,
         ic: &IcEndpointParams,
         default_chain: Option<Chain>,
     ) -> anyhow::Result<PowFinalityConfig> {
-        let mut cfg = PowFinalityConfig::from_env()?;
-        cfg.ic = ic.to_ic_config()?;
-        if let Some(id) = &self.finality_bitcoin_canister {
-            cfg = cfg.with_canister_for(
-                Chain::Bitcoin,
-                Some(parse_principal(id, "--finality-bitcoin-canister")?),
-            )?;
-        }
-        if let Some(id) = &self.finality_litecoin_canister {
-            cfg = cfg.with_canister_for(
-                Chain::Litecoin,
-                Some(parse_principal(id, "--finality-litecoin-canister")?),
-            )?;
-        }
-        if let Some(id) = &self.finality_dogecoin_canister {
-            cfg = cfg.with_canister_for(
-                Chain::Dogecoin,
-                Some(parse_principal(id, "--finality-dogecoin-canister")?),
-            )?;
-        }
-        if let Some(id) = &self.finality_canister {
+        self.to_config_with(ic, default_chain, |name| std::env::var(name).ok())
+    }
+
+    /// Builds [`PowFinalityConfig`] from `env` with CLI flags taking precedence before parsing.
+    pub fn to_config_with(
+        &self,
+        ic: &IcEndpointParams,
+        default_chain: Option<Chain>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<PowFinalityConfig> {
+        let override_chain = if self.finality_canister.is_some() {
             let chain = default_chain
                 .ok_or_else(|| anyhow::anyhow!("--finality-canister requires a PoW UTXO chain"))?;
-            cfg =
-                cfg.with_canister_for(chain, Some(parse_principal(id, "--finality-canister")?))?;
-        }
-        if let Some(cycles) = self.finality_certify_cycles {
-            cfg = cfg.with_certify_cycles(cycles);
-        }
-        Ok(cfg)
+            match chain {
+                Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin => Some(chain),
+                Chain::Cardano | Chain::Ethereum => {
+                    bail!(
+                        "chain {} does not use a PoW finality canister",
+                        chain.as_ref()
+                    )
+                }
+            }
+        } else {
+            None
+        };
+        PowFinalityConfig::from_env_with(|name| match name {
+            IC_URL_ENV if ic.ic_url.is_some() => ic.ic_url.clone(),
+            IC_CYCLES_WALLET_ENV if ic.cycles_wallet.is_some() => ic.cycles_wallet.clone(),
+            FINALITY_BITCOIN_CANISTER_ENV if override_chain == Some(Chain::Bitcoin) => {
+                self.finality_canister.clone()
+            }
+            FINALITY_LITECOIN_CANISTER_ENV if override_chain == Some(Chain::Litecoin) => {
+                self.finality_canister.clone()
+            }
+            FINALITY_DOGECOIN_CANISTER_ENV if override_chain == Some(Chain::Dogecoin) => {
+                self.finality_canister.clone()
+            }
+            FINALITY_BITCOIN_CANISTER_ENV if self.finality_bitcoin_canister.is_some() => {
+                self.finality_bitcoin_canister.clone()
+            }
+            FINALITY_LITECOIN_CANISTER_ENV if self.finality_litecoin_canister.is_some() => {
+                self.finality_litecoin_canister.clone()
+            }
+            FINALITY_DOGECOIN_CANISTER_ENV if self.finality_dogecoin_canister.is_some() => {
+                self.finality_dogecoin_canister.clone()
+            }
+            FINALITY_CERTIFY_CYCLES_ENV if self.finality_certify_cycles.is_some() => {
+                self.finality_certify_cycles.map(|c| c.to_string())
+            }
+            _ => env(name),
+        })
     }
 }
 
@@ -2077,5 +2116,54 @@ app_public_inputs: {}
             params.finality_proofs,
             Some(PathBuf::from("/tmp/proofs.yaml"))
         );
+    }
+
+    #[test]
+    fn cli_flags_override_invalid_environment_settings_before_parsing() {
+        let bad_env = |name: &str| match name {
+            IC_URL_ENV => Some("ftp://bad".into()),
+            IC_CYCLES_WALLET_ENV => Some("not-a-principal".into()),
+            BLOBS_CANISTER_ENV => Some("not-a-principal".into()),
+            BLOBS_HTTP_URL_ENV => Some("ftp://bad-blobs".into()),
+            BLOBS_MAX_CYCLES_ENV => Some("not-a-number".into()),
+            FINALITY_BITCOIN_CANISTER_ENV => Some("bad-btc".into()),
+            FINALITY_LITECOIN_CANISTER_ENV => Some("bad-ltc".into()),
+            FINALITY_DOGECOIN_CANISTER_ENV => Some("bad-third".into()),
+            FINALITY_CERTIFY_CYCLES_ENV => Some("not-a-number".into()),
+            _ => None,
+        };
+
+        let ic = IcEndpointParams {
+            ic_url: Some("https://icp-api.io".into()),
+            cycles_wallet: Some("aaaaa-aa".into()),
+        };
+        let ic_cfg = ic.to_ic_config_with(bad_env).unwrap();
+        assert_eq!(ic_cfg.ic_url, "https://icp-api.io");
+        assert!(ic_cfg.cycles_wallet.is_some());
+
+        let blobs = BlobsParams {
+            blobs_canister: Some("aaaaa-aa".into()),
+            blobs_http_url: Some("https://blobs.example.com".into()),
+            blobs_max_cycles: Some(500_000),
+        };
+        let blobs_cfg = blobs.to_config_with(&ic, bad_env).unwrap();
+        assert!(blobs_cfg.is_write_configured());
+        assert_eq!(blobs_cfg.http_url.as_deref(), Some("https://blobs.example.com"));
+        assert_eq!(blobs_cfg.max_cycles, Some(500_000));
+
+        let finality = FinalityCanisterParams {
+            finality_canister: Some("aaaaa-aa".into()),
+            finality_bitcoin_canister: Some("not-used-when-default-is-btc".into()),
+            finality_litecoin_canister: Some("aaaaa-aa".into()),
+            finality_dogecoin_canister: Some("aaaaa-aa".into()),
+            finality_certify_cycles: Some(6_000_000_000),
+        };
+        let fin_cfg = finality
+            .to_config_with(&ic, Some(Chain::Bitcoin), bad_env)
+            .unwrap();
+        assert!(fin_cfg.canister_for(Chain::Bitcoin).is_ok());
+        assert!(fin_cfg.canister_for(Chain::Litecoin).is_ok());
+        assert!(fin_cfg.canister_for(Chain::Dogecoin).is_ok());
+        assert_eq!(fin_cfg.certify_cycles, 6_000_000_000);
     }
 }

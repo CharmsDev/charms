@@ -309,11 +309,11 @@ impl Prove for SpellCli {
             return Ok(());
         };
         let chain = request.chain;
-        let prover = teevm.prover()?;
         let blobs_cfg = blobs.to_config(&ic)?;
         let default_pow_chain =
             matches!(chain, Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin).then_some(chain);
         let finality_cfg = finality.to_config(&ic, default_pow_chain)?;
+        let prover = teevm.prover(ic.ic_url.as_deref())?;
         let needs_blob_read =
             blobs_cfg.is_read_configured() && request.prev_txs.iter().any(needs_offchain_spell);
         let needs_services = needs_blob_read || publish_blobs || !finality_proofs.is_empty();
@@ -392,20 +392,25 @@ impl TeeVmParams {
     }
 
     /// A prover calling teeVM as `--identity`.
-    pub(crate) fn prover(&self) -> Result<ProveSpellTxImpl<SessionTransport>> {
+    pub(crate) fn prover(
+        &self,
+        ic_url: Option<&str>,
+    ) -> Result<ProveSpellTxImpl<SessionTransport>> {
         let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
         if let Some(canister) = self.canister_override()? {
             #[cfg(feature = "test-overrides")]
             {
-                let config = crate::teevm_session::test_config(identity, canister.to_text())?;
+                let config =
+                    crate::teevm_session::test_config(identity, canister.to_text(), ic_url)?;
                 return crate::teevm_session::prover_open(config);
             }
             #[cfg(not(feature = "test-overrides"))]
             {
-                let _ = canister;
+                let _ = (canister, ic_url);
                 bail!("--teevm-canister needs a test-overrides build");
             }
         }
+        let _ = ic_url;
         crate::teevm_session::prover(identity)
     }
 }

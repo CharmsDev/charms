@@ -120,6 +120,7 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
         }
 
         let pins = self.prover.verification_pins();
+        validate_request_structure(&mut prove_request, &pins)?;
         prove_request.prev_txs = hydrate_prev_txs(
             prove_request.prev_txs,
             services.blobs,
@@ -1713,5 +1714,75 @@ app_public_inputs: {}
                 .extract_and_verify_spell_with_pins(&SPELL_VK, &vpins)
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_request_rejects_before_fetching_blobs_or_spending_finality_cycles() {
+        let blobs_id = Principal::from_slice(&[0x74; 10]);
+        let btc_fin = Principal::from_slice(&[0x75; 10]);
+        let ltc_fin = Principal::from_slice(&[0x76; 10]);
+        let doge_fin = Principal::from_slice(&[0x77; 10]);
+
+        let blobs_transport = FakeBlobsTransport::new(blobs_id);
+        let blobs_client = BlobsClient::new(
+            &blobs_transport,
+            BlobsConfig::default().with_canister_id(Some(blobs_id)),
+        );
+        let finality_transport = FakeFinalityTransport::new(btc_fin, ltc_fin, doge_fin);
+        let finality_client = PowFinalityClient::new(
+            &finality_transport,
+            PowFinalityConfig::default()
+                .with_canister_for(Chain::Bitcoin, Some(btc_fin))
+                .unwrap(),
+        );
+
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![spending([0x91; 32], 0)],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: p2wpkh(1),
+            }],
+        }));
+        let dup_utxo = UtxoId(prev.tx_id(), 0);
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![dup_utxo.clone(), dup_utxo]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 10_000,
+            dest: p2wpkh(2).to_bytes(),
+            content: None,
+        }]);
+        let mut req = request(spell, vec![prev.clone()], Chain::Bitcoin);
+        req.change_address = bitcoin::Address::from_script(&p2wpkh(3), Network::Regtest)
+            .unwrap()
+            .to_string();
+
+        let services = UtxoServices {
+            blobs: Some(&blobs_client),
+            finality: Some(&finality_client),
+            finality_proofs: BTreeMap::from([(
+                prev.tx_id(),
+                PowFinalityBundle {
+                    block_hash: [0xaa; 32],
+                    merkle_branch: vec![],
+                    tx_index: 0,
+                    headers: vec![vec![0u8; 80]],
+                },
+            )]),
+            publish_blobs: true,
+        };
+
+        let prover = prove_spell_tx();
+        let err = prover
+            .prove_spell_tx_with_services(req, &services)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(blobs_transport.calls.lock().unwrap().is_empty());
+        assert!(finality_transport.submitted_batches.lock().unwrap().is_empty());
+        assert!(finality_transport.certified_txids.lock().unwrap().is_empty());
+        assert!(prover.prover.transport.calls.lock().unwrap().is_empty());
     }
 }
