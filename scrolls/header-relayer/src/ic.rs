@@ -1,20 +1,25 @@
-//! Pure-Rust Internet Computer HTTP API client (v2 query/read_state + v3 sync call).
+//! Pure-Rust Internet Computer HTTP API client (v3 sync call + v2 `read_state` fallback) with
+//! full BLS12-381 threshold certificate verification against the IC mainnet root public key.
 //!
-//! Uses anonymous sender envelopes (`Principal::anonymous()`) because both `tip()` and
-//! `submit_headers(...)` on the PoW finality canisters are permissionless.
+//! Both `tip()` and `submit_headers(...)` are invoked via replicated `/api/v3/canister/{id}/call`
+//! with an anonymous sender (`Principal::anonymous()`), because IC supports executing `query`
+//! methods in replicated mode and certifies every reply under the subnet's BLS12-381 key chained
+//! to `IC_MAINNET_ROOT_KEY`. A compromised boundary node or HTTP gateway cannot forge `tip()` or
+//! `submit_headers()` replies.
 
 use std::io::Cursor;
 
 use anyhow::{anyhow, bail, ensure};
 use candid::Principal;
 use ciborium::Value;
+use ic_verify_bls_signature::verify_bls_signature;
 use sha2::{Digest, Sha256};
 
 use crate::candid_types::{
     decode_submit_headers_result, decode_tip_info, encode_empty_args, encode_submit_headers_args,
     SubmitHeadersResult, TipInfo,
 };
-use crate::http::{HttpClient, HttpRequest};
+use crate::http::{redact_url, HttpClient, HttpRequest};
 
 /// CBOR self-describe tag (RFC 8949 Section 3.4.6).
 const CBOR_SELF_DESCRIBE_TAG: u64 = 55_799;
@@ -22,15 +27,38 @@ const CBOR_SELF_DESCRIBE_TAG: u64 = 55_799;
 /// Ingress expiry lead time in seconds (IC spec recommends ~4 minutes, strictly under 5 minutes).
 const INGRESS_EXPIRY_OFFSET_SECS: u64 = 240;
 
+/// Maximum clock skew tolerated on a certificate's `/time` leaf (5 minutes, matching `ic-agent`).
+const MAX_CERT_TIME_SKEW_SECS: u64 = 300;
+
 /// Maximum `read_state` polls when `/api/v3/.../call` returns `202 Accepted`.
 const MAX_READ_STATE_POLLS: usize = 5;
 
 /// Delay between `read_state` polls in milliseconds.
 const READ_STATE_POLL_DELAY_MS: u64 = 500;
 
+/// Maximum recursion depth when traversing an untrusted CBOR IC `HashTree`.
+const MAX_HASH_TREE_DEPTH: usize = 64;
+
+/// DER SubjectPublicKeyInfo prefix (37 bytes) preceding a 96-byte compressed BLS12-381 G2 key.
+pub const IC_BLS_DER_PREFIX: [u8; 37] = [
+    0x30, 0x81, 0x82, 0x30, 0x1d, 0x06, 0x0d, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xdc, 0x7c, 0x05,
+    0x03, 0x01, 0x02, 0x01, 0x06, 0x0c, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xdc, 0x7c, 0x05, 0x03,
+    0x02, 0x01, 0x03, 0x61, 0x00,
+];
+
+/// Official Internet Computer mainnet threshold BLS12-381 root public key (96-byte compressed G2).
+pub const IC_MAINNET_ROOT_KEY: [u8; 96] = [
+    0x81, 0x4c, 0x0e, 0x6e, 0xc7, 0x1f, 0xab, 0x58, 0x3b, 0x08, 0xbd, 0x81, 0x37, 0x3c, 0x25, 0x5c,
+    0x3c, 0x37, 0x1b, 0x2e, 0x84, 0x86, 0x3c, 0x98, 0xa4, 0xf1, 0xe0, 0x8b, 0x74, 0x23, 0x5d, 0x14,
+    0xfb, 0x5d, 0x9c, 0x0c, 0xd5, 0x46, 0xd9, 0x68, 0x5f, 0x91, 0x3a, 0x0c, 0x0b, 0x2c, 0xc5, 0x34,
+    0x15, 0x83, 0xbf, 0x4b, 0x43, 0x92, 0xe4, 0x67, 0xdb, 0x96, 0xd6, 0x5b, 0x9b, 0xb4, 0xcb, 0x71,
+    0x71, 0x12, 0xf8, 0x47, 0x2e, 0x0d, 0x5a, 0x4d, 0x14, 0x50, 0x5f, 0xfd, 0x74, 0x84, 0xb0, 0x12,
+    0x91, 0x09, 0x1c, 0x5f, 0x87, 0xb9, 0x88, 0x83, 0x46, 0x3f, 0x98, 0x09, 0x1a, 0x0b, 0xaa, 0xae,
+];
+
 /// Trait abstracting canister calls so the relayer logic can be tested without network I/O.
 pub trait FinalityCanister {
-    /// Queries `tip() -> (TipInfo) query` on the canister.
+    /// Fetches a BLS-certified `tip() -> (TipInfo)` from the canister.
     fn tip(&self) -> crate::http::BoxFuture<'_, anyhow::Result<TipInfo>>;
 
     /// Calls `submit_headers(vec blob) -> (Result<SubmitHeadersResult, text>)` on the canister.
@@ -45,62 +73,63 @@ pub struct IcCanisterClient<'a, C: HttpClient> {
     http: &'a C,
     ic_host: String,
     canister_id: Principal,
+    root_key: [u8; 96],
 }
 
 impl<'a, C: HttpClient> IcCanisterClient<'a, C> {
-    /// Creates a new IC HTTP client for `canister_id` against `ic_host`.
+    /// Creates a new IC HTTP client for `canister_id` anchored to `IC_MAINNET_ROOT_KEY`.
     pub fn new(http: &'a C, ic_host: impl Into<String>, canister_id: Principal) -> Self {
         Self {
             http,
             ic_host: ic_host.into().trim_end_matches('/').to_string(),
             canister_id,
+            root_key: IC_MAINNET_ROOT_KEY,
         }
     }
 
-    /// Queries an anonymous canister method via `POST /api/v2/canister/{id}/query`.
-    pub async fn query_raw(&self, method_name: &str, arg: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let expiry = ingress_expiry_nanos(self.http.now_secs());
-        let body = encode_query_envelope(&self.canister_id, method_name, arg, expiry)?;
-        let url = format!(
-            "{}/api/v2/canister/{}/query",
-            self.ic_host,
-            self.canister_id.to_text()
-        );
-        let resp = self
-            .http
-            .send(HttpRequest::post(url, "application/cbor", body))
-            .await?;
-        if resp.status != 200 {
-            bail!(
-                "IC query {method_name} failed with HTTP {}: {}",
-                resp.status,
-                body_snippet(&resp.body)
-            );
+    /// Creates a client pinned to a custom 96-byte BLS12-381 root key (for local replicas / tests).
+    #[cfg(test)]
+    pub fn with_root_key(
+        http: &'a C,
+        ic_host: impl Into<String>,
+        canister_id: Principal,
+        root_key: [u8; 96],
+    ) -> Self {
+        Self {
+            http,
+            ic_host: ic_host.into().trim_end_matches('/').to_string(),
+            canister_id,
+            root_key,
         }
-        parse_query_response(&resp.body)
     }
 
-    /// Calls an anonymous update method via `POST /api/v3/canister/{id}/call` with `read_state`
-    /// fallback if the boundary node returns `202 Accepted`.
+    /// Calls an anonymous canister method via replicated `POST /api/v3/canister/{id}/call`,
+    /// falling back to `read_state` polling on HTTP `202 Accepted`, and verifies every certificate
+    /// against `self.root_key`.
     pub async fn call_raw(&self, method_name: &str, arg: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let expiry = ingress_expiry_nanos(self.http.now_secs());
+        let now = self.http.now_secs();
+        let expiry = ingress_expiry_nanos(now);
         let (body, request_id) = encode_call_envelope(&self.canister_id, method_name, arg, expiry)?;
         let url = format!(
             "{}/api/v3/canister/{}/call",
             self.ic_host,
             self.canister_id.to_text()
         );
+        let safe_host = redact_url(&self.ic_host);
         let resp = self
             .http
             .send(HttpRequest::post(url, "application/cbor", body))
             .await?;
         match resp.status {
-            200 => parse_v3_call_response(&resp.body, &request_id),
-            202 => self.poll_request_status(&request_id).await,
-            other => bail!(
-                "IC update {method_name} failed with HTTP {other}: {}",
-                body_snippet(&resp.body)
+            200 => parse_v3_call_response(
+                &resp.body,
+                &self.canister_id,
+                &request_id,
+                &self.root_key,
+                self.http.now_secs(),
             ),
+            202 => self.poll_request_status(&request_id).await,
+            other => bail!("IC call {method_name} on {safe_host} failed with HTTP {other}"),
         }
     }
 
@@ -110,11 +139,13 @@ impl<'a, C: HttpClient> IcCanisterClient<'a, C> {
             self.ic_host,
             self.canister_id.to_text()
         );
+        let safe_host = redact_url(&self.ic_host);
         for attempt in 0..MAX_READ_STATE_POLLS {
             if attempt > 0 {
                 self.http.sleep_ms(READ_STATE_POLL_DELAY_MS).await;
             }
-            let expiry = ingress_expiry_nanos(self.http.now_secs());
+            let now = self.http.now_secs();
+            let expiry = ingress_expiry_nanos(now);
             let body = encode_read_state_envelope(request_id, expiry)?;
             let resp = self
                 .http
@@ -122,24 +153,29 @@ impl<'a, C: HttpClient> IcCanisterClient<'a, C> {
                 .await?;
             if resp.status != 200 {
                 bail!(
-                    "IC read_state failed with HTTP {}: {}",
-                    resp.status,
-                    body_snippet(&resp.body)
+                    "IC read_state on {safe_host} failed with HTTP {}",
+                    resp.status
                 );
             }
-            match parse_read_state_response(&resp.body, request_id)? {
+            match parse_read_state_response(
+                &resp.body,
+                &self.canister_id,
+                request_id,
+                &self.root_key,
+                self.http.now_secs(),
+            )? {
                 RequestPollStatus::Pending => continue,
                 RequestPollStatus::Replied(reply) => return Ok(reply),
                 RequestPollStatus::Rejected { code, message } => {
-                    bail!("IC update rejected (code {code}): {message}");
+                    bail!("IC call rejected (code {code}): {message}");
                 }
                 RequestPollStatus::DoneWithoutReply => {
-                    bail!("IC update finished (done) without returning a reply");
+                    bail!("IC call finished (done) without returning a reply");
                 }
             }
         }
         bail!(
-            "IC update request {} still pending after {MAX_READ_STATE_POLLS} read_state polls",
+            "IC call request {} still pending after {MAX_READ_STATE_POLLS} read_state polls",
             hex::encode(request_id)
         )
     }
@@ -149,7 +185,9 @@ impl<C: HttpClient> FinalityCanister for IcCanisterClient<'_, C> {
     fn tip(&self) -> crate::http::BoxFuture<'_, anyhow::Result<TipInfo>> {
         Box::pin(async move {
             let arg = encode_empty_args()?;
-            let reply = self.query_raw("tip", &arg).await?;
+            // Invoke `tip` through replicated `/call` so the reply carries a subnet-certified
+            // BLS12-381 certificate anchored to `IC_MAINNET_ROOT_KEY`.
+            let reply = self.call_raw("tip", &arg).await?;
             decode_tip_info(&reply)
         })
     }
@@ -171,25 +209,6 @@ pub fn ingress_expiry_nanos(now_secs: u64) -> u64 {
     now_secs
         .saturating_add(INGRESS_EXPIRY_OFFSET_SECS)
         .saturating_mul(1_000_000_000)
-}
-
-/// Encodes an anonymous IC v2 query envelope in CBOR.
-pub fn encode_query_envelope(
-    canister_id: &Principal,
-    method_name: &str,
-    arg: &[u8],
-    ingress_expiry_nanos: u64,
-) -> anyhow::Result<Vec<u8>> {
-    let sender = Principal::anonymous();
-    let content = Value::Map(vec![
-        (text("request_type"), text("query")),
-        (text("sender"), bytes(sender.as_slice())),
-        (text("canister_id"), bytes(canister_id.as_slice())),
-        (text("method_name"), text(method_name)),
-        (text("arg"), bytes(arg)),
-        (text("ingress_expiry"), nat(ingress_expiry_nanos)),
-    ]);
-    encode_envelope(content)
 }
 
 /// Encodes an anonymous IC v3 update call envelope in CBOR and returns `(cbor, request_id)`.
@@ -251,43 +270,33 @@ fn encode_envelope(content: Value) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Parses an IC `/api/v2/canister/{id}/query` CBOR response.
-pub fn parse_query_response(body: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let val = decode_cbor(body)?;
-    let map = as_map(&val)?;
-    let status = map_str(map, "status")?;
-    match status {
-        "replied" => {
-            let reply_val = map_get(map, "reply")
-                .ok_or_else(|| anyhow!("IC query replied without reply field"))?;
-            let reply_map = as_map(reply_val)?;
-            let arg = map_bytes(reply_map, "arg")?;
-            Ok(arg.to_vec())
-        }
-        "rejected" => {
-            let code = map_u64(map, "reject_code").unwrap_or(0);
-            let message = map_str(map, "reject_message").unwrap_or("unknown rejection");
-            bail!("IC query rejected (code {code}): {message}")
-        }
-        other => bail!("unexpected IC query status '{other}'"),
-    }
-}
-
-/// Parses an IC `/api/v3/canister/{id}/call` HTTP 200 CBOR response.
-pub fn parse_v3_call_response(body: &[u8], request_id: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+/// Parses and cryptographically verifies an IC `/api/v3/canister/{id}/call` HTTP 200 CBOR response.
+pub fn parse_v3_call_response(
+    body: &[u8],
+    canister_id: &Principal,
+    request_id: &[u8; 32],
+    root_key: &[u8; 96],
+    now_secs: u64,
+) -> anyhow::Result<Vec<u8>> {
     let val = decode_cbor(body)?;
     let map = as_map(&val)?;
     let status = map_str(map, "status")?;
     match status {
         "replied" => {
             let cert_bytes = map_bytes(map, "certificate")?;
-            match parse_certificate_request_status(cert_bytes, request_id)? {
+            match parse_certificate_request_status(
+                cert_bytes,
+                canister_id,
+                request_id,
+                root_key,
+                now_secs,
+            )? {
                 RequestPollStatus::Replied(reply) => Ok(reply),
                 RequestPollStatus::Rejected { code, message } => {
-                    bail!("IC update rejected (code {code}): {message}")
+                    bail!("IC call rejected (code {code}): {message}")
                 }
                 RequestPollStatus::DoneWithoutReply => {
-                    bail!("IC update certificate reported status=done without reply")
+                    bail!("IC call certificate reported status=done without reply")
                 }
                 RequestPollStatus::Pending => {
                     bail!("IC v3 replied certificate missing terminal request_status")
@@ -303,7 +312,7 @@ pub fn parse_v3_call_response(body: &[u8], request_id: &[u8; 32]) -> anyhow::Res
     }
 }
 
-/// Terminal or in-flight status extracted from an IC `read_state` certificate.
+/// Terminal or in-flight status extracted from a verified IC certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestPollStatus {
     /// Request is still `received`, `processing`, or absent (`unknown`).
@@ -321,43 +330,46 @@ pub enum RequestPollStatus {
     DoneWithoutReply,
 }
 
-/// Parses an IC `/api/v2/canister/{id}/read_state` HTTP 200 CBOR response.
+/// Parses and cryptographically verifies an IC `/api/v2/canister/{id}/read_state` CBOR response.
 pub fn parse_read_state_response(
     body: &[u8],
+    canister_id: &Principal,
     request_id: &[u8; 32],
+    root_key: &[u8; 96],
+    now_secs: u64,
 ) -> anyhow::Result<RequestPollStatus> {
     let val = decode_cbor(body)?;
     let map = as_map(&val)?;
     let cert_bytes = map_bytes(map, "certificate")?;
-    parse_certificate_request_status(cert_bytes, request_id)
+    parse_certificate_request_status(cert_bytes, canister_id, request_id, root_key, now_secs)
 }
 
 fn parse_certificate_request_status(
     cert_cbor: &[u8],
+    canister_id: &Principal,
     request_id: &[u8; 32],
+    root_key: &[u8; 96],
+    now_secs: u64,
 ) -> anyhow::Result<RequestPollStatus> {
-    let cert_val = decode_cbor(cert_cbor)?;
-    let cert_map = as_map(&cert_val)?;
-    let tree =
-        map_get(cert_map, "tree").ok_or_else(|| anyhow!("IC certificate missing hash tree"))?;
+    let tree = verify_certificate(cert_cbor, canister_id, root_key, now_secs)?;
 
-    let status_leaf = lookup_hash_tree(tree, &[b"request_status", request_id, b"status"])?;
+    let status_leaf = lookup_hash_tree(&tree, &[b"request_status", request_id, b"status"])?;
     let Some(status_bytes) = status_leaf else {
         return Ok(RequestPollStatus::Pending);
     };
     match status_bytes {
         b"received" | b"processing" => Ok(RequestPollStatus::Pending),
         b"replied" => {
-            let reply = lookup_hash_tree(tree, &[b"request_status", request_id, b"reply"])?
+            let reply = lookup_hash_tree(&tree, &[b"request_status", request_id, b"reply"])?
                 .ok_or_else(|| anyhow!("IC certificate status=replied without reply leaf"))?;
             Ok(RequestPollStatus::Replied(reply.to_vec()))
         }
         b"rejected" => {
-            let code = lookup_hash_tree(tree, &[b"request_status", request_id, b"reject_code"])?
+            let code = lookup_hash_tree(&tree, &[b"request_status", request_id, b"reject_code"])?
                 .and_then(|b| decode_uleb128(b).ok())
                 .unwrap_or(0);
             let message =
-                lookup_hash_tree(tree, &[b"request_status", request_id, b"reject_message"])?
+                lookup_hash_tree(&tree, &[b"request_status", request_id, b"reject_message"])?
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_else(|| "unknown rejection".to_string());
             Ok(RequestPollStatus::Rejected { code, message })
@@ -370,26 +382,168 @@ fn parse_certificate_request_status(
     }
 }
 
-/// Maximum recursion depth when traversing an untrusted CBOR IC `HashTree`.
-const MAX_HASH_TREE_DEPTH: usize = 64;
+/// Verifies an IC CBOR certificate against `root_key`, checking:
+/// 1. Optional single-level subnet delegation (BLS signature under `root_key`, `/time` freshness,
+///    subnet public key DER prefix, and canister ID range authorization).
+/// 2. BLS12-381 signature over `domain_sep("ic-state-root") || hash_tree_digest(tree)`.
+/// 3. Certificate `/time` freshness within [`MAX_CERT_TIME_SKEW_SECS`].
+pub fn verify_certificate(
+    cert_cbor: &[u8],
+    canister_id: &Principal,
+    root_key: &[u8; 96],
+    now_secs: u64,
+) -> anyhow::Result<Value> {
+    let cert_val = decode_cbor(cert_cbor)?;
+    let cert_map = as_map(&cert_val)?;
+    let tree =
+        map_get(cert_map, "tree").ok_or_else(|| anyhow!("IC certificate missing hash tree"))?;
+    let signature = map_bytes(cert_map, "signature")?;
 
-/// Looks up a path in a CBOR-encoded IC `HashTree`.
-///
-/// Node encodings per IC Interface Specification:
-/// - `[0]` Empty
-/// - `[1, left, right]` Fork
-/// - `[2, label_bytes, subtree]` Labeled
-/// - `[3, value_bytes]` Leaf
-/// - `[4, hash_bytes]` Pruned
-pub fn lookup_hash_tree<'a>(node: &'a Value, path: &[&[u8]]) -> anyhow::Result<Option<&'a [u8]>> {
-    lookup_hash_tree_bounded(node, path, 0)
+    let signing_key = match map_get(cert_map, "delegation") {
+        Some(del_val) if !matches!(unwrap_tag(del_val), Value::Null) => {
+            verify_delegation(del_val, canister_id, root_key, now_secs)?
+        }
+        _ => *root_key,
+    };
+
+    verify_cert_time(tree, now_secs)?;
+    verify_tree_bls_signature(tree, signature, &signing_key)?;
+    Ok(tree.clone())
 }
 
-fn lookup_hash_tree_bounded<'a>(
-    node: &'a Value,
-    path: &[&[u8]],
-    depth: usize,
-) -> anyhow::Result<Option<&'a [u8]>> {
+fn verify_delegation(
+    del_val: &Value,
+    canister_id: &Principal,
+    root_key: &[u8; 96],
+    now_secs: u64,
+) -> anyhow::Result<[u8; 96]> {
+    let del_map = as_map(del_val)?;
+    let subnet_id = map_bytes(del_map, "subnet_id")?;
+    let del_cert_bytes = map_bytes(del_map, "certificate")?;
+
+    let del_cert_val = decode_cbor(del_cert_bytes)?;
+    let del_cert_map = as_map(&del_cert_val)?;
+    if let Some(nested) = map_get(del_cert_map, "delegation") {
+        ensure!(
+            matches!(unwrap_tag(nested), Value::Null),
+            "IC delegation certificate must not contain a nested delegation"
+        );
+    }
+
+    let del_tree = map_get(del_cert_map, "tree")
+        .ok_or_else(|| anyhow!("IC delegation certificate missing hash tree"))?;
+    let del_sig = map_bytes(del_cert_map, "signature")?;
+
+    verify_cert_time(del_tree, now_secs)?;
+    verify_tree_bls_signature(del_tree, del_sig, root_key)?;
+
+    verify_canister_ranges(del_tree, subnet_id, canister_id)?;
+
+    let der_pk = lookup_hash_tree(del_tree, &[b"subnet", subnet_id, b"public_key"])?
+        .ok_or_else(|| anyhow!("IC delegation certificate missing subnet public_key"))?;
+    extract_raw_bls_key_from_der(der_pk)
+}
+
+fn verify_canister_ranges(
+    del_tree: &Value,
+    subnet_id: &[u8],
+    canister_id: &Principal,
+) -> anyhow::Result<()> {
+    let target = canister_id.as_slice();
+    let mut range_leaves: Vec<&[u8]> = Vec::new();
+
+    // Current IC mainnet sharded format: `/canister_ranges/<subnet_id>/...`
+    if let Some(subtree) = lookup_hash_tree_node(del_tree, &[b"canister_ranges", subnet_id])? {
+        collect_subtree_leaves(subtree, &mut range_leaves, 0)?;
+    }
+    // Legacy IC format: `/subnet/<subnet_id>/canister_ranges`
+    if range_leaves.is_empty() {
+        if let Some(legacy_leaf) =
+            lookup_hash_tree(del_tree, &[b"subnet", subnet_id, b"canister_ranges"])?
+        {
+            range_leaves.push(legacy_leaf);
+        }
+    }
+
+    ensure!(
+        !range_leaves.is_empty(),
+        "IC delegation certificate missing canister_ranges for subnet"
+    );
+
+    for leaf_cbor in range_leaves {
+        let val = decode_cbor(leaf_cbor)?;
+        let ranges = match unwrap_tag(&val) {
+            Value::Array(arr) => arr,
+            _ => bail!("IC canister_ranges leaf must be a CBOR array"),
+        };
+        for entry in ranges {
+            let pair = match unwrap_tag(entry) {
+                Value::Array(arr) if arr.len() == 2 => arr,
+                _ => bail!("IC canister_ranges entry must be a [low, high] pair"),
+            };
+            let low = value_as_bytes(&pair[0])?;
+            let high = value_as_bytes(&pair[1])?;
+            if low <= target && target <= high {
+                return Ok(());
+            }
+        }
+    }
+
+    bail!(
+        "canister {} is outside the delegated subnet's canister_ranges",
+        canister_id.to_text()
+    )
+}
+
+fn extract_raw_bls_key_from_der(der: &[u8]) -> anyhow::Result<[u8; 96]> {
+    ensure!(
+        der.len() == IC_BLS_DER_PREFIX.len() + 96,
+        "unexpected IC BLS DER public key length: {} (expected {})",
+        der.len(),
+        IC_BLS_DER_PREFIX.len() + 96
+    );
+    ensure!(
+        der.starts_with(&IC_BLS_DER_PREFIX),
+        "IC subnet public_key has unexpected DER prefix"
+    );
+    let mut raw = [0u8; 96];
+    raw.copy_from_slice(&der[IC_BLS_DER_PREFIX.len()..]);
+    Ok(raw)
+}
+
+fn verify_cert_time(tree: &Value, now_secs: u64) -> anyhow::Result<()> {
+    let time_leaf = lookup_hash_tree(tree, &[b"time"])?
+        .ok_or_else(|| anyhow!("IC certificate missing /time leaf"))?;
+    let time_nanos = decode_uleb128(time_leaf)?;
+    let cert_secs = time_nanos / 1_000_000_000;
+    let skew = cert_secs.abs_diff(now_secs);
+    ensure!(
+        skew <= MAX_CERT_TIME_SKEW_SECS,
+        "IC certificate timestamp {cert_secs} differs from local time {now_secs} by {skew}s (max {MAX_CERT_TIME_SKEW_SECS}s)"
+    );
+    Ok(())
+}
+
+fn verify_tree_bls_signature(
+    tree: &Value,
+    signature: &[u8],
+    public_key: &[u8; 96],
+) -> anyhow::Result<()> {
+    let root_hash = hash_tree_digest(tree)?;
+    let mut msg = Vec::with_capacity(1 + 13 + 32);
+    msg.push(13);
+    msg.extend_from_slice(b"ic-state-root");
+    msg.extend_from_slice(&root_hash);
+    verify_bls_signature(signature, &msg, public_key)
+        .map_err(|()| anyhow!("IC certificate BLS12-381 signature verification failed"))
+}
+
+/// Computes the IC HashTree Merkle root digest per the IC Interface Specification.
+pub fn hash_tree_digest(node: &Value) -> anyhow::Result<[u8; 32]> {
+    hash_tree_digest_bounded(node, 0)
+}
+
+fn hash_tree_digest_bounded(node: &Value, depth: usize) -> anyhow::Result<[u8; 32]> {
     ensure!(
         depth <= MAX_HASH_TREE_DEPTH,
         "IC HashTree exceeds maximum depth {MAX_HASH_TREE_DEPTH}"
@@ -401,37 +555,152 @@ fn lookup_hash_tree_bounded<'a>(
     ensure!(!items.is_empty(), "IC HashTree node array is empty");
     let tag = value_as_u64(&items[0])?;
     match tag {
-        0 => Ok(None),
+        0 => {
+            ensure!(items.len() == 1, "IC HashTree Empty must have 1 element");
+            Ok(domain_sep_hash("ic-hashtree-empty", &[]))
+        }
         1 => {
             ensure!(items.len() == 3, "IC HashTree Fork must have 3 elements");
-            if let Some(found) = lookup_hash_tree_bounded(&items[1], path, depth + 1)? {
-                return Ok(Some(found));
-            }
-            lookup_hash_tree_bounded(&items[2], path, depth + 1)
+            let left = hash_tree_digest_bounded(&items[1], depth + 1)?;
+            let right = hash_tree_digest_bounded(&items[2], depth + 1)?;
+            Ok(domain_sep_hash("ic-hashtree-fork", &[&left, &right]))
         }
         2 => {
             ensure!(items.len() == 3, "IC HashTree Labeled must have 3 elements");
-            let Some((&head, tail)) = path.split_first() else {
-                return Ok(None);
-            };
+            let label = value_as_bytes(&items[1])?;
+            let sub = hash_tree_digest_bounded(&items[2], depth + 1)?;
+            Ok(domain_sep_hash("ic-hashtree-labeled", &[label, &sub]))
+        }
+        3 => {
+            ensure!(items.len() == 2, "IC HashTree Leaf must have 2 elements");
+            let leaf = value_as_bytes(&items[1])?;
+            Ok(domain_sep_hash("ic-hashtree-leaf", &[leaf]))
+        }
+        4 => {
+            ensure!(items.len() == 2, "IC HashTree Pruned must have 2 elements");
+            let hash = value_as_bytes(&items[1])?;
+            ensure!(
+                hash.len() == 32,
+                "IC HashTree Pruned hash must be 32 bytes, got {}",
+                hash.len()
+            );
+            let mut out = [0u8; 32];
+            out.copy_from_slice(hash);
+            Ok(out)
+        }
+        other => bail!("unknown IC HashTree node tag {other}"),
+    }
+}
+
+fn domain_sep_hash(domain: &str, parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([domain.len() as u8]);
+    hasher.update(domain.as_bytes());
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+/// Looks up a leaf value at `path` in a CBOR-encoded IC `HashTree`.
+pub fn lookup_hash_tree<'a>(node: &'a Value, path: &[&[u8]]) -> anyhow::Result<Option<&'a [u8]>> {
+    let Some(target) = lookup_hash_tree_node(node, path)? else {
+        return Ok(None);
+    };
+    let items = match unwrap_tag(target) {
+        Value::Array(arr) => arr,
+        _ => bail!("IC HashTree node must be a CBOR array"),
+    };
+    if !items.is_empty() && value_as_u64(&items[0])? == 3 {
+        ensure!(items.len() == 2, "IC HashTree Leaf must have 2 elements");
+        Ok(Some(value_as_bytes(&items[1])?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn lookup_hash_tree_node<'a>(node: &'a Value, path: &[&[u8]]) -> anyhow::Result<Option<&'a Value>> {
+    lookup_hash_tree_node_bounded(node, path, 0)
+}
+
+fn lookup_hash_tree_node_bounded<'a>(
+    node: &'a Value,
+    path: &[&[u8]],
+    depth: usize,
+) -> anyhow::Result<Option<&'a Value>> {
+    ensure!(
+        depth <= MAX_HASH_TREE_DEPTH,
+        "IC HashTree exceeds maximum depth {MAX_HASH_TREE_DEPTH}"
+    );
+    let items = match unwrap_tag(node) {
+        Value::Array(arr) => arr,
+        _ => bail!("IC HashTree node must be a CBOR array"),
+    };
+    ensure!(!items.is_empty(), "IC HashTree node array is empty");
+    let tag = value_as_u64(&items[0])?;
+    if path.is_empty() {
+        return Ok(Some(node));
+    }
+    match tag {
+        0 => Ok(None),
+        1 => {
+            ensure!(items.len() == 3, "IC HashTree Fork must have 3 elements");
+            if let Some(found) = lookup_hash_tree_node_bounded(&items[1], path, depth + 1)? {
+                return Ok(Some(found));
+            }
+            lookup_hash_tree_node_bounded(&items[2], path, depth + 1)
+        }
+        2 => {
+            ensure!(items.len() == 3, "IC HashTree Labeled must have 3 elements");
+            let (&head, tail) = path.split_first().unwrap();
             let label = value_as_bytes(&items[1])?;
             if label == head {
-                lookup_hash_tree_bounded(&items[2], tail, depth + 1)
+                lookup_hash_tree_node_bounded(&items[2], tail, depth + 1)
             } else {
                 Ok(None)
             }
         }
         3 => {
             ensure!(items.len() == 2, "IC HashTree Leaf must have 2 elements");
-            if path.is_empty() {
-                Ok(Some(value_as_bytes(&items[1])?))
-            } else {
-                Ok(None)
-            }
+            Ok(None)
         }
         4 => {
             ensure!(items.len() == 2, "IC HashTree Pruned must have 2 elements");
             Ok(None)
+        }
+        other => bail!("unknown IC HashTree node tag {other}"),
+    }
+}
+
+fn collect_subtree_leaves<'a>(
+    node: &'a Value,
+    out: &mut Vec<&'a [u8]>,
+    depth: usize,
+) -> anyhow::Result<()> {
+    ensure!(
+        depth <= MAX_HASH_TREE_DEPTH,
+        "IC HashTree exceeds maximum depth {MAX_HASH_TREE_DEPTH}"
+    );
+    let items = match unwrap_tag(node) {
+        Value::Array(arr) => arr,
+        _ => bail!("IC HashTree node must be a CBOR array"),
+    };
+    ensure!(!items.is_empty(), "IC HashTree node array is empty");
+    match value_as_u64(&items[0])? {
+        0 | 4 => Ok(()),
+        1 => {
+            ensure!(items.len() == 3, "IC HashTree Fork must have 3 elements");
+            collect_subtree_leaves(&items[1], out, depth + 1)?;
+            collect_subtree_leaves(&items[2], out, depth + 1)
+        }
+        2 => {
+            ensure!(items.len() == 3, "IC HashTree Labeled must have 3 elements");
+            collect_subtree_leaves(&items[2], out, depth + 1)
+        }
+        3 => {
+            ensure!(items.len() == 2, "IC HashTree Leaf must have 2 elements");
+            out.push(value_as_bytes(&items[1])?);
+            Ok(())
         }
         other => bail!("unknown IC HashTree node tag {other}"),
     }
@@ -578,16 +847,6 @@ fn nat(n: u64) -> Value {
     Value::Integer(n.into())
 }
 
-fn body_snippet(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim();
-    if trimmed.len() > 240 {
-        format!("{}...", &trimmed[..240])
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -596,6 +855,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use candid::Encode;
+    use ic_verify_bls_signature::{PrivateKey, PublicKey};
 
     use super::*;
     use crate::http::{BoxFuture, HttpResponse};
@@ -644,17 +904,33 @@ mod tests {
         }
     }
 
+    fn test_bls_key(seed_byte: u8) -> PrivateKey {
+        let mut raw = [0u8; 32];
+        raw[31] = seed_byte;
+        PrivateKey::deserialize(&raw).unwrap()
+    }
+
     fn cbor_bytes(val: &Value) -> Vec<u8> {
         let mut out = Vec::new();
         ciborium::into_writer(val, &mut out).unwrap();
         out
     }
 
-    fn make_cert_with_status(
+    fn sign_tree(tree: &Value, sk: &PrivateKey) -> [u8; 48] {
+        let digest = hash_tree_digest(tree).unwrap();
+        let mut msg = Vec::with_capacity(1 + 13 + 32);
+        msg.push(13);
+        msg.extend_from_slice(b"ic-state-root");
+        msg.extend_from_slice(&digest);
+        sk.sign(&msg).serialize()
+    }
+
+    fn make_request_status_tree(
         request_id: &[u8; 32],
         status: &[u8],
         reply: Option<&[u8]>,
-    ) -> Vec<u8> {
+        time_secs: u64,
+    ) -> Value {
         let status_node = Value::Array(vec![
             nat(2),
             bytes(b"status"),
@@ -672,15 +948,127 @@ mod tests {
             ]),
             None => status_node,
         };
-        let tree = Value::Array(vec![
+        let req_branch = Value::Array(vec![
             nat(2),
             bytes(b"request_status"),
             Value::Array(vec![nat(2), bytes(request_id), inner]),
         ]);
+        let time_leaf = Value::Array(vec![
+            nat(2),
+            bytes(b"time"),
+            Value::Array(vec![
+                nat(3),
+                bytes(&encode_uleb128(time_secs * 1_000_000_000)),
+            ]),
+        ]);
+        Value::Array(vec![nat(1), req_branch, time_leaf])
+    }
+
+    fn make_signed_cert(tree: &Value, sk: &PrivateKey, delegation: Option<Value>) -> Vec<u8> {
+        let sig = sign_tree(tree, sk);
+        let mut entries = vec![
+            (text("tree"), tree.clone()),
+            (text("signature"), bytes(&sig)),
+        ];
+        if let Some(del) = delegation {
+            entries.push((text("delegation"), del));
+        }
         cbor_bytes(&Value::Tag(
             CBOR_SELF_DESCRIBE_TAG,
-            Box::new(Value::Map(vec![(text("tree"), tree)])),
+            Box::new(Value::Map(entries)),
         ))
+    }
+
+    fn make_delegation(
+        root_sk: &PrivateKey,
+        subnet_sk: &PrivateKey,
+        subnet_id: &[u8],
+        canister_ranges: &[(&[u8], &[u8])],
+        sharded: bool,
+        time_secs: u64,
+    ) -> Value {
+        let mut der_pk = IC_BLS_DER_PREFIX.to_vec();
+        der_pk.extend_from_slice(&subnet_sk.public_key().serialize());
+
+        let ranges_cbor = cbor_bytes(&Value::Array(
+            canister_ranges
+                .iter()
+                .map(|(lo, hi)| Value::Array(vec![bytes(lo), bytes(hi)]))
+                .collect(),
+        ));
+
+        let pk_branch = Value::Array(vec![
+            nat(2),
+            bytes(b"subnet"),
+            Value::Array(vec![
+                nat(2),
+                bytes(subnet_id),
+                if sharded {
+                    Value::Array(vec![
+                        nat(2),
+                        bytes(b"public_key"),
+                        Value::Array(vec![nat(3), bytes(&der_pk)]),
+                    ])
+                } else {
+                    Value::Array(vec![
+                        nat(1),
+                        Value::Array(vec![
+                            nat(2),
+                            bytes(b"public_key"),
+                            Value::Array(vec![nat(3), bytes(&der_pk)]),
+                        ]),
+                        Value::Array(vec![
+                            nat(2),
+                            bytes(b"canister_ranges"),
+                            Value::Array(vec![nat(3), bytes(&ranges_cbor)]),
+                        ]),
+                    ])
+                },
+            ]),
+        ]);
+
+        let time_leaf = Value::Array(vec![
+            nat(2),
+            bytes(b"time"),
+            Value::Array(vec![
+                nat(3),
+                bytes(&encode_uleb128(time_secs * 1_000_000_000)),
+            ]),
+        ]);
+
+        let tree = if sharded {
+            let sharded_ranges = Value::Array(vec![
+                nat(2),
+                bytes(b"canister_ranges"),
+                Value::Array(vec![
+                    nat(2),
+                    bytes(subnet_id),
+                    Value::Array(vec![
+                        nat(2),
+                        bytes(b"shard0"),
+                        Value::Array(vec![nat(3), bytes(&ranges_cbor)]),
+                    ]),
+                ]),
+            ]);
+            Value::Array(vec![
+                nat(1),
+                Value::Array(vec![nat(1), pk_branch, sharded_ranges]),
+                time_leaf,
+            ])
+        } else {
+            Value::Array(vec![nat(1), pk_branch, time_leaf])
+        };
+
+        let del_cert = make_signed_cert(&tree, root_sk, None);
+        Value::Map(vec![
+            (text("subnet_id"), bytes(subnet_id)),
+            (text("certificate"), bytes(&del_cert)),
+        ])
+    }
+
+    #[test]
+    fn mainnet_root_key_is_valid_bls12_381_g2_point() {
+        PublicKey::deserialize(&IC_MAINNET_ROOT_KEY).expect("valid IC mainnet root key");
     }
 
     #[test]
@@ -701,9 +1089,6 @@ mod tests {
 
     #[test]
     fn request_id_matches_ic_spec_test_vector() {
-        // Official IC Interface Specification representation-independent hash test vector:
-        // { request_type: "call", canister_id: 0x00000000000004d2, method_name: "hello",
-        //   arg: "DIDL\x00\xfd*" }
         let cid = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xd2];
         let hash = representation_independent_hash(&[
             ("request_type", HashVal::Str("call")),
@@ -716,7 +1101,6 @@ mod tests {
             "8781291c347db32a9d8c10eb62b710fce5a93be676474c42babc74c51858f94b"
         );
 
-        // Field ordering must not change the request ID.
         let reordered = representation_independent_hash(&[
             ("arg", HashVal::Bytes(b"DIDL\x00\xfd*")),
             ("method_name", HashVal::Str("hello")),
@@ -727,45 +1111,15 @@ mod tests {
     }
 
     #[test]
-    fn query_and_update_rejections_surface_code_and_message() {
+    fn certified_tip_verifies_bls_signature_and_delegation() {
+        let now = 1_797_060_000;
+        let root_sk = test_bls_key(1);
+        let subnet_sk = test_bls_key(2);
         let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
-        let rejected_query = cbor_bytes(&Value::Map(vec![
-            (text("status"), text("rejected")),
-            (text("reject_code"), nat(4)),
-            (text("reject_message"), text("canister trapped")),
-        ]));
-        let http = MockHttp::new(
-            1_797_060_000,
-            vec![HttpResponse {
-                status: 200,
-                body: rejected_query,
-            }],
-        );
-        let client = IcCanisterClient::new(&http, "https://icp-api.io", canister_id);
-        let err = block_on(client.tip()).unwrap_err();
-        assert!(err.to_string().contains("code 4"), "{err}");
-        assert!(err.to_string().contains("canister trapped"), "{err}");
+        let arg = encode_empty_args().unwrap();
+        let expiry = ingress_expiry_nanos(now);
+        let (_, req_id) = encode_call_envelope(&canister_id, "tip", &arg, expiry).unwrap();
 
-        let non_rep_rej = cbor_bytes(&Value::Map(vec![
-            (text("status"), text("non_replicated_rejection")),
-            (text("reject_code"), nat(5)),
-            (text("reject_message"), text("ingress expired")),
-        ]));
-        let http2 = MockHttp::new(
-            1_797_060_000,
-            vec![HttpResponse {
-                status: 200,
-                body: non_rep_rej,
-            }],
-        );
-        let client2 = IcCanisterClient::new(&http2, "https://icp-api.io", canister_id);
-        let err2 = block_on(client2.submit_headers(&[vec![0u8; 80]])).unwrap_err();
-        assert!(err2.to_string().contains("code 5"), "{err2}");
-        assert!(err2.to_string().contains("ingress expired"), "{err2}");
-    }
-
-    #[test]
-    fn query_tip_decodes_cbor_and_candid() {
         let tip = TipInfo {
             height: 979_776,
             hash: vec![0x42; 32],
@@ -773,68 +1127,98 @@ mod tests {
             chainwork: vec![0x01; 32],
         };
         let candid_reply = Encode!(&tip).unwrap();
-        let cbor_resp = cbor_bytes(&Value::Map(vec![
-            (text("status"), text("replied")),
-            (
-                text("reply"),
-                Value::Map(vec![(text("arg"), bytes(&candid_reply))]),
-            ),
-        ]));
-        let http = MockHttp::new(
-            1_797_060_000,
-            vec![HttpResponse {
-                status: 200,
-                body: cbor_resp,
-            }],
+        let tree = make_request_status_tree(&req_id, b"replied", Some(&candid_reply), now);
+        let delegation = make_delegation(
+            &root_sk,
+            &subnet_sk,
+            b"subnet-1",
+            &[(canister_id.as_slice(), canister_id.as_slice())],
+            true,
+            now,
         );
-        let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
-        let client = IcCanisterClient::new(&http, "https://icp-api.io", canister_id);
-        let got = block_on(client.tip()).unwrap();
-        assert_eq!(got, tip);
-        assert_eq!(
-            http.requests.borrow()[0].url,
-            "https://icp-api.io/api/v2/canister/rrkah-fqaaa-aaaaa-aaaaq-cai/query"
-        );
-    }
-
-    #[test]
-    fn submit_headers_v3_sync_replied_decodes_result() {
-        let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
-        let headers = vec![vec![0xaa; 80]];
-        let arg = encode_submit_headers_args(&headers).unwrap();
-        let expiry = ingress_expiry_nanos(1_797_060_000);
-        let (_, req_id) =
-            encode_call_envelope(&canister_id, "submit_headers", &arg, expiry).unwrap();
-
-        let expected: Result<SubmitHeadersResult, String> = Ok(SubmitHeadersResult {
-            accepted: 1,
-            tip_height: 979_777,
-            tip_hash: vec![0xbb; 32],
-        });
-        let candid_reply = Encode!(&expected).unwrap();
-        let cert = make_cert_with_status(&req_id, b"replied", Some(&candid_reply));
+        let cert = make_signed_cert(&tree, &subnet_sk, Some(delegation));
         let v3_body = cbor_bytes(&Value::Map(vec![
             (text("status"), text("replied")),
             (text("certificate"), bytes(&cert)),
         ]));
         let http = MockHttp::new(
-            1_797_060_000,
+            now,
             vec![HttpResponse {
                 status: 200,
                 body: v3_body,
             }],
         );
-        let client = IcCanisterClient::new(&http, "https://icp-api.io", canister_id);
-        let res = block_on(client.submit_headers(&headers)).unwrap();
-        assert_eq!(res, expected);
+        let client = IcCanisterClient::with_root_key(
+            &http,
+            "https://icp-api.io",
+            canister_id,
+            root_sk.public_key().serialize(),
+        );
+        let got = block_on(client.tip()).unwrap();
+        assert_eq!(got, tip);
+        assert_eq!(
+            http.requests.borrow()[0].url,
+            "https://icp-api.io/api/v3/canister/rrkah-fqaaa-aaaaa-aaaaq-cai/call"
+        );
     }
 
     #[test]
-    fn submit_headers_202_polls_read_state_until_replied() {
+    fn forged_signature_stale_cert_and_out_of_range_delegation_are_rejected() {
+        let now = 1_797_060_000;
+        let root_sk = test_bls_key(3);
+        let attacker_sk = test_bls_key(4);
+        let subnet_sk = test_bls_key(5);
+        let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let other_canister = Principal::from_text("ryjl3-tyaaa-aaaaa-aaaba-cai").unwrap();
+        let root_pk = root_sk.public_key().serialize();
+
+        let tree = make_request_status_tree(&[0xaa; 32], b"replied", Some(b"DIDL\x00\x00"), now);
+        // 1. Forged signature under attacker key must fail.
+        let forged_cert = make_signed_cert(&tree, &attacker_sk, None);
+        let err = verify_certificate(&forged_cert, &canister_id, &root_pk, now).unwrap_err();
+        assert!(err.to_string().contains("BLS12-381 signature"), "{err}");
+
+        // 2. Stale certificate timestamp (> 300s skew) must fail.
+        let stale_tree =
+            make_request_status_tree(&[0xaa; 32], b"replied", Some(b"DIDL\x00\x00"), now - 600);
+        let stale_cert = make_signed_cert(&stale_tree, &root_sk, None);
+        let err = verify_certificate(&stale_cert, &canister_id, &root_pk, now).unwrap_err();
+        assert!(err.to_string().contains("timestamp"), "{err}");
+
+        // 3. Delegation whose canister_ranges exclude `canister_id` must fail.
+        let wrong_range_del = make_delegation(
+            &root_sk,
+            &subnet_sk,
+            b"subnet-2",
+            &[(other_canister.as_slice(), other_canister.as_slice())],
+            false,
+            now,
+        );
+        let wrong_range_cert = make_signed_cert(&tree, &subnet_sk, Some(wrong_range_del));
+        let err = verify_certificate(&wrong_range_cert, &canister_id, &root_pk, now).unwrap_err();
+        assert!(err.to_string().contains("canister_ranges"), "{err}");
+
+        // 4. Legacy canister_ranges format covering `canister_id` must pass.
+        let valid_legacy_del = make_delegation(
+            &root_sk,
+            &subnet_sk,
+            b"subnet-2",
+            &[(canister_id.as_slice(), canister_id.as_slice())],
+            false,
+            now,
+        );
+        let valid_legacy_cert = make_signed_cert(&tree, &subnet_sk, Some(valid_legacy_del));
+        verify_certificate(&valid_legacy_cert, &canister_id, &root_pk, now).unwrap();
+    }
+
+    #[test]
+    fn submit_headers_202_polls_read_state_and_verifies_cert() {
+        let now = 1_797_060_000;
+        let root_sk = test_bls_key(6);
         let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
         let headers = vec![vec![0x11; 80]];
         let arg = encode_submit_headers_args(&headers).unwrap();
-        let expiry = ingress_expiry_nanos(1_797_060_000);
+        let expiry = ingress_expiry_nanos(now);
         let (_, req_id) =
             encode_call_envelope(&canister_id, "submit_headers", &arg, expiry).unwrap();
 
@@ -844,11 +1228,13 @@ mod tests {
             tip_hash: vec![0xcc; 32],
         });
         let candid_reply = Encode!(&expected).unwrap();
-        let processing_cert = make_cert_with_status(&req_id, b"processing", None);
-        let replied_cert = make_cert_with_status(&req_id, b"replied", Some(&candid_reply));
+        let processing_tree = make_request_status_tree(&req_id, b"processing", None, now);
+        let replied_tree = make_request_status_tree(&req_id, b"replied", Some(&candid_reply), now);
+        let processing_cert = make_signed_cert(&processing_tree, &root_sk, None);
+        let replied_cert = make_signed_cert(&replied_tree, &root_sk, None);
 
         let http = MockHttp::new(
-            1_797_060_000,
+            now,
             vec![
                 HttpResponse {
                     status: 202,
@@ -870,9 +1256,42 @@ mod tests {
                 },
             ],
         );
-        let client = IcCanisterClient::new(&http, "https://icp-api.io", canister_id);
+        let client = IcCanisterClient::with_root_key(
+            &http,
+            "https://icp-api.io",
+            canister_id,
+            root_sk.public_key().serialize(),
+        );
         let res = block_on(client.submit_headers(&headers)).unwrap();
         assert_eq!(res, expected);
         assert_eq!(http.requests.borrow().len(), 3);
+    }
+
+    #[test]
+    fn non_replicated_rejection_surfaces_code_and_message() {
+        let now = 1_797_060_000;
+        let root_sk = test_bls_key(7);
+        let canister_id = Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap();
+        let non_rep_rej = cbor_bytes(&Value::Map(vec![
+            (text("status"), text("non_replicated_rejection")),
+            (text("reject_code"), nat(5)),
+            (text("reject_message"), text("ingress expired")),
+        ]));
+        let http = MockHttp::new(
+            now,
+            vec![HttpResponse {
+                status: 200,
+                body: non_rep_rej,
+            }],
+        );
+        let client = IcCanisterClient::with_root_key(
+            &http,
+            "https://icp-api.io",
+            canister_id,
+            root_sk.public_key().serialize(),
+        );
+        let err = block_on(client.submit_headers(&[vec![0u8; 80]])).unwrap_err();
+        assert!(err.to_string().contains("code 5"), "{err}");
+        assert!(err.to_string().contains("ingress expired"), "{err}");
     }
 }

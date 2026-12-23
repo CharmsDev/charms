@@ -31,9 +31,13 @@ MAX_REORG_WALKBACK = "64"
 # raise on Workers Paid if desired).
 MAX_SUBREQUESTS_PER_TICK = "40"
 
+# Edge cache TTL (seconds) shared by `GET /health` and `GET /status` to prevent anonymous callers
+# from amplifying upstream API traffic (clamped to <= 300s; 0 disables caching).
+STATUS_CACHE_TTL_SECS = "30"
+
 # Leave a chain's *_CANISTER_ID empty to disable relaying for that chain.
-# Optional auth headers (BTC_AUTH_HEADER, LTC_AUTH_HEADER, DOGE_AUTH_HEADER) or endpoints with
-# embedded API keys should be set via `wrangler secret put` and never committed here.
+# Pass RPC credentials exclusively via `wrangler secret put` on `BTC_AUTH_HEADER`,
+# `LTC_AUTH_HEADER`, or `DOGE_AUTH_HEADER` — do not embed API keys in endpoint URLs.
 
 # Bitcoin (`finality_bitcoin`): Esplora, Blockbook, or JSON-RPC.
 BTC_CANISTER_ID = ""

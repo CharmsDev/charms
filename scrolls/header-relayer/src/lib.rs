@@ -4,8 +4,9 @@
 //! Exposes:
 //! - Cron Trigger (`#[event(scheduled)]`): advances enabled Bitcoin, Litecoin, and Dogecoin
 //!   finality canisters in bounded batches, resolving forks/reorgs via common-ancestor walkback.
-//! - Read-only HTTP endpoints (`#[event(fetch)]`): `GET /health` and `GET /status` returning JSON
-//!   tip height, hash, lag, and freshness window status for every configured chain.
+//! - Read-only HTTP endpoints (`#[event(fetch)]`): `GET /health` and `GET /status` returning
+//!   short-TTL edge-cached JSON tip height, hash, lag, and freshness window status for every
+//!   configured chain.
 
 #![warn(missing_docs)]
 
@@ -17,9 +18,9 @@ pub mod candid_types;
 pub mod config;
 /// Pure 80-byte PoW block header framing and linkage checks.
 pub mod header;
-/// Platform-independent HTTP transport and subrequest budget guard.
+/// Platform-independent HTTP transport, URL redaction, and subrequest budget guard.
 pub mod http;
-/// Pure-Rust Internet Computer HTTP API v2/v3 client.
+/// Pure-Rust Internet Computer HTTP API client with BLS12-381 certificate verification.
 pub mod ic;
 /// Core header relay loop, batching, reorg walkback, and status reporting.
 pub mod relayer;
@@ -30,12 +31,12 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use worker::{
-    console_error, console_log, event, Context, Date, Delay, Env, Fetch, Headers, Method, Request,
-    RequestInit, Response, ScheduleContext, ScheduledEvent,
+    console_error, console_log, event, Cache, Context, Date, Delay, Env, Fetch, Headers, Method,
+    Request, RequestInit, Response, ScheduleContext, ScheduledEvent,
 };
 
 use crate::config::RelayerConfig;
-use crate::http::{BoxFuture, HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::http::{redact_url, BoxFuture, HttpClient, HttpMethod, HttpRequest, HttpResponse};
 use crate::relayer::{collect_status, run_cron_tick};
 
 /// Cloudflare Workers `fetch`-backed [`HttpClient`].
@@ -44,6 +45,7 @@ pub struct WorkerHttpClient;
 impl HttpClient for WorkerHttpClient {
     fn send(&self, req: HttpRequest) -> BoxFuture<'_, anyhow::Result<HttpResponse>> {
         Box::pin(async move {
+            let safe_host = redact_url(&req.url);
             let headers = Headers::new();
             for (name, value) in &req.headers {
                 headers
@@ -61,16 +63,16 @@ impl HttpClient for WorkerHttpClient {
                 init.with_body(Some(array.into()));
             }
             let worker_req = Request::new_with_init(&req.url, &init)
-                .map_err(|e| anyhow!("failed to build request for {}: {e}", req.url))?;
+                .map_err(|e| anyhow!("failed to build request for {safe_host}: {e}"))?;
             let mut resp = Fetch::Request(worker_req)
                 .send()
                 .await
-                .map_err(|e| anyhow!("fetch {} failed: {e}", req.url))?;
+                .map_err(|e| anyhow!("fetch {safe_host} failed: {e}"))?;
             let status = resp.status_code();
             let body = resp
                 .bytes()
                 .await
-                .map_err(|e| anyhow!("reading body from {} failed: {e}", req.url))?;
+                .map_err(|e| anyhow!("reading body from {safe_host} failed: {e}"))?;
             Ok(HttpResponse { status, body })
         })
     }
@@ -101,19 +103,50 @@ fn load_config(env: &Env) -> anyhow::Result<RelayerConfig> {
     })
 }
 
-fn json_response(status: u16, body: &impl serde::Serialize) -> worker::Result<Response> {
-    let payload = serde_json::to_string(body)
-        .map_err(|e| worker::Error::RustError(format!("JSON serialization failed: {e}")))?;
+/// Builds a canonical cache key shared by `GET /health` and `GET /status`, stripping query
+/// parameters so callers cannot bypass edge caching with random query strings.
+pub fn status_cache_key(request_url: &str) -> Option<String> {
+    let origin = redact_url(request_url);
+    if origin == "<redacted-url>" {
+        None
+    } else {
+        Some(format!("{origin}/__status_cache"))
+    }
+}
+
+fn cache_control_header(ttl_secs: u64) -> String {
+    if ttl_secs == 0 {
+        "no-store".to_string()
+    } else {
+        format!("public, max-age={ttl_secs}")
+    }
+}
+
+fn json_payload_response(
+    status: u16,
+    payload: String,
+    cache_control: &str,
+    cache_status: Option<&str>,
+) -> worker::Result<Response> {
     let headers = Headers::new();
     headers.set("Content-Type", "application/json; charset=utf-8")?;
-    headers.set("Cache-Control", "no-store")?;
+    headers.set("Cache-Control", cache_control)?;
+    if let Some(tag) = cache_status {
+        headers.set("X-Cache", tag)?;
+    }
     Ok(Response::ok(payload)?
         .with_status(status)
         .with_headers(headers))
 }
 
+fn json_response(status: u16, body: &impl serde::Serialize) -> worker::Result<Response> {
+    let payload = serde_json::to_string(body)
+        .map_err(|e| worker::Error::RustError(format!("JSON serialization failed: {e}")))?;
+    json_payload_response(status, payload, "no-store", None)
+}
+
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
+async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
     let path = req.path();
     if path != "/health" && path != "/status" {
         return json_response(
@@ -148,13 +181,46 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
         }
     };
 
+    let ttl = config.status_cache_ttl_secs;
+    let cache_control = cache_control_header(ttl);
+    let cache_key = if ttl > 0 {
+        req.url().ok().and_then(|u| status_cache_key(u.as_str()))
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key {
+        if let Ok(Some(mut cached)) = Cache::default().get(key.clone(), true).await {
+            if let Ok(payload) = cached.text().await {
+                let ok = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|v| v.get("ok").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(false);
+                let status_code = if path == "/health" && !ok { 503 } else { 200 };
+                return json_payload_response(status_code, payload, &cache_control, Some("HIT"));
+            }
+        }
+    }
+
     let report = collect_status(&config, &WorkerHttpClient).await;
+    let payload = serde_json::to_string(&report)
+        .map_err(|e| worker::Error::RustError(format!("JSON serialization failed: {e}")))?;
+
+    if let Some(key) = cache_key {
+        if let Ok(to_cache) = json_payload_response(200, payload.clone(), &cache_control, None) {
+            ctx.wait_until(async move {
+                let _ = Cache::default().put(key, to_cache).await;
+            });
+        }
+    }
+
     let status_code = if path == "/health" && !report.ok {
         503
     } else {
         200
     };
-    json_response(status_code, &report)
+    let cache_tag = if ttl > 0 { Some("MISS") } else { None };
+    json_payload_response(status_code, payload, &cache_control, cache_tag)
 }
 
 #[event(scheduled)]
@@ -185,5 +251,29 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         console_error!("{log_payload}");
     } else {
         console_log!("{log_payload}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_cache_key_strips_path_and_query_params() {
+        assert_eq!(
+            status_cache_key("https://relayer.example.com/status?bust=123"),
+            Some("https://relayer.example.com/__status_cache".to_string())
+        );
+        assert_eq!(
+            status_cache_key("https://relayer.example.com/health?foo=bar"),
+            Some("https://relayer.example.com/__status_cache".to_string())
+        );
+        assert_eq!(status_cache_key("not-a-url"), None);
+    }
+
+    #[test]
+    fn cache_control_header_handles_zero_and_positive_ttl() {
+        assert_eq!(cache_control_header(0), "no-store");
+        assert_eq!(cache_control_header(30), "public, max-age=30");
     }
 }

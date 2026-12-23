@@ -40,6 +40,12 @@ pub const DEFAULT_MAX_SUBREQUESTS_PER_TICK: usize = 40;
 /// Default number of raw Dogecoin blocks fetched per JSON-RPC batch call.
 pub const DEFAULT_DOGE_RPC_BLOCK_BATCH_SIZE: usize = 4;
 
+/// Default edge cache TTL (seconds) for read-only `GET /health` and `GET /status` responses.
+pub const DEFAULT_STATUS_CACHE_TTL_SECS: u64 = 30;
+
+/// Maximum permitted `STATUS_CACHE_TTL_SECS` (kept well below the 2-hour freshness window).
+pub const MAX_STATUS_CACHE_TTL_SECS: u64 = 300;
+
 /// Supported PoW finality chains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Chain {
@@ -207,6 +213,8 @@ pub struct RelayerConfig {
     pub max_reorg_walkback: usize,
     /// Maximum outbound HTTP subrequests allowed in one invocation.
     pub max_subrequests_per_tick: usize,
+    /// Cache TTL (seconds) for `GET /health` and `GET /status` (`0` disables caching).
+    pub status_cache_ttl_secs: u64,
     /// Per-chain configurations in `[Bitcoin, Litecoin, Dogecoin]` order.
     pub chains: [ChainConfig; 3],
 }
@@ -238,6 +246,13 @@ impl RelayerConfig {
             "MAX_SUBREQUESTS_PER_TICK must be at least 4"
         );
 
+        let status_cache_ttl_secs = parse_u64_var(
+            &lookup,
+            "STATUS_CACHE_TTL_SECS",
+            DEFAULT_STATUS_CACHE_TTL_SECS,
+        )?
+        .min(MAX_STATUS_CACHE_TTL_SECS);
+
         let chains = [
             parse_chain_config(Chain::Bitcoin, &lookup)?,
             parse_chain_config(Chain::Litecoin, &lookup)?,
@@ -248,6 +263,7 @@ impl RelayerConfig {
             ic_host,
             max_reorg_walkback,
             max_subrequests_per_tick,
+            status_cache_ttl_secs,
             chains,
         })
     }
@@ -342,6 +358,18 @@ where
     }
 }
 
+fn parse_u64_var<F>(lookup: &F, key: &str, default: u64) -> anyhow::Result<u64>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(lookup(key)) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|e| anyhow!("invalid {key} '{raw}': {e}")),
+        None => Ok(default),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -387,6 +415,20 @@ mod tests {
             "https://rpc.example.com/doge"
         );
         cfg.chain(Chain::Dogecoin).validate_enabled().unwrap();
+    }
+
+    #[test]
+    fn clamps_status_cache_ttl_and_allows_zero() {
+        let clamped = RelayerConfig::from_lookup(|k| {
+            (k == "STATUS_CACHE_TTL_SECS").then(|| "9999".to_string())
+        })
+        .unwrap();
+        assert_eq!(clamped.status_cache_ttl_secs, MAX_STATUS_CACHE_TTL_SECS);
+
+        let disabled =
+            RelayerConfig::from_lookup(|k| (k == "STATUS_CACHE_TTL_SECS").then(|| "0".to_string()))
+                .unwrap();
+        assert_eq!(disabled.status_cache_ttl_secs, 0);
     }
 
     #[test]

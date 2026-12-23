@@ -12,7 +12,7 @@ use crate::header::{
     encode_pure_header, internal_to_rpc_hex, rpc_hex_to_internal, wire_block_hash,
     wire_prev_blockhash, PURE_HEADER_LEN,
 };
-use crate::http::{BoxFuture, HttpClient, HttpRequest};
+use crate::http::{redact_url, BoxFuture, HttpClient, HttpRequest};
 
 /// Canonical chain tip returned by an upstream source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,32 +81,27 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
     }
 
     async fn get_text(&self, url: String) -> anyhow::Result<String> {
-        let req = self.apply_auth(HttpRequest::get(url.clone()));
+        let safe_host = redact_url(&url);
+        let req = self.apply_auth(HttpRequest::get(url));
         let resp = self.http.send(req).await?;
         ensure!(
             resp.status == 200,
-            "GET {url} returned HTTP {}: {}",
-            resp.status,
-            snippet(&resp.body)
+            "GET {safe_host} returned HTTP {}",
+            resp.status
         );
-        String::from_utf8(resp.body).map_err(|e| anyhow!("GET {url} non-UTF8 response: {e}"))
+        String::from_utf8(resp.body).map_err(|e| anyhow!("GET {safe_host} non-UTF8 response: {e}"))
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: String) -> anyhow::Result<T> {
-        let req = self.apply_auth(HttpRequest::get(url.clone()));
+        let safe_host = redact_url(&url);
+        let req = self.apply_auth(HttpRequest::get(url));
         let resp = self.http.send(req).await?;
         ensure!(
             resp.status == 200,
-            "GET {url} returned HTTP {}: {}",
-            resp.status,
-            snippet(&resp.body)
+            "GET {safe_host} returned HTTP {}",
+            resp.status
         );
-        serde_json::from_slice(&resp.body).map_err(|e| {
-            anyhow!(
-                "GET {url} invalid JSON: {e} (body: {})",
-                snippet(&resp.body)
-            )
-        })
+        serde_json::from_slice(&resp.body).map_err(|e| anyhow!("GET {safe_host} invalid JSON: {e}"))
     }
 
     async fn esplora_tip(&self) -> anyhow::Result<SourceTip> {
@@ -246,19 +241,19 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
     ) -> anyhow::Result<Option<HeaderLink>> {
         let rpc_hex = internal_to_rpc_hex(&block_hash);
         let url = format!("{}/block/{rpc_hex}/header", self.config.endpoint);
-        let req = self.apply_auth(HttpRequest::get(url.clone()));
+        let safe_host = redact_url(&url);
+        let req = self.apply_auth(HttpRequest::get(url));
         let resp = self.http.send(req).await?;
         if resp.status == 404 {
             return Ok(None);
         }
         ensure!(
             resp.status == 200,
-            "GET {url} returned HTTP {}: {}",
-            resp.status,
-            snippet(&resp.body)
+            "GET {safe_host} returned HTTP {}",
+            resp.status
         );
         let hex_str =
-            String::from_utf8(resp.body).map_err(|e| anyhow!("GET {url} non-UTF8: {e}"))?;
+            String::from_utf8(resp.body).map_err(|e| anyhow!("GET {safe_host} non-UTF8: {e}"))?;
         let raw = hex::decode(hex_str.trim())
             .map_err(|e| anyhow!("invalid Esplora header hex for {rpc_hex}: {e}"))?;
         ensure!(
@@ -343,24 +338,24 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             "{}/api/v2/block/{rpc_hex}?page=1&pageSize=1",
             self.config.endpoint
         );
-        let req = self.apply_auth(HttpRequest::get(url.clone()));
+        let safe_host = redact_url(&url);
+        let req = self.apply_auth(HttpRequest::get(url));
         let resp = self.http.send(req).await?;
         if resp.status == 404 {
             return Ok(None);
         }
         ensure!(
             resp.status == 200,
-            "GET {url} returned HTTP {}: {}",
-            resp.status,
-            snippet(&resp.body)
+            "GET {safe_host} returned HTTP {}",
+            resp.status
         );
         let raw_json: Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| anyhow!("GET {url} invalid JSON: {e}"))?;
+            .map_err(|e| anyhow!("GET {safe_host} invalid JSON: {e}"))?;
         if raw_json.get("error").is_some() {
             return Ok(None);
         }
         let blk: BlockbookBlock = serde_json::from_value(raw_json)
-            .map_err(|e| anyhow!("GET {url} malformed block JSON: {e}"))?;
+            .map_err(|e| anyhow!("GET {safe_host} malformed block JSON: {e}"))?;
         let header = reconstruct_blockbook_header(&blk)?;
         ensure!(
             wire_block_hash(&header)? == block_hash,
@@ -400,6 +395,7 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
                 .collect();
             serde_json::to_vec(&batch)?
         };
+        let safe_host = redact_url(&self.config.endpoint);
         let req = self.apply_auth(HttpRequest::post(
             self.config.endpoint.clone(),
             "application/json",
@@ -417,26 +413,16 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         }
         ensure!(
             resp.status == 200,
-            "JSON-RPC POST {} returned HTTP {}: {}",
-            self.config.endpoint,
-            resp.status,
-            snippet(&resp.body)
+            "JSON-RPC POST {safe_host} returned HTTP {}",
+            resp.status
         );
         if calls.len() == 1 {
-            let single: RpcResponse = serde_json::from_slice(&resp.body).map_err(|e| {
-                anyhow!(
-                    "JSON-RPC invalid response: {e} (body: {})",
-                    snippet(&resp.body)
-                )
-            })?;
+            let single: RpcResponse = serde_json::from_slice(&resp.body)
+                .map_err(|e| anyhow!("JSON-RPC {safe_host} invalid response: {e}"))?;
             return Ok(vec![rpc_into_result(single)]);
         }
-        let batch_resp: Vec<RpcResponse> = serde_json::from_slice(&resp.body).map_err(|e| {
-            anyhow!(
-                "JSON-RPC invalid batch response: {e} (body: {})",
-                snippet(&resp.body)
-            )
-        })?;
+        let batch_resp: Vec<RpcResponse> = serde_json::from_slice(&resp.body)
+            .map_err(|e| anyhow!("JSON-RPC {safe_host} invalid batch response: {e}"))?;
         ensure!(
             batch_resp.len() == calls.len(),
             "JSON-RPC batch returned {} items, expected {}",
@@ -855,16 +841,6 @@ fn rpc_into_result(resp: RpcResponse) -> Result<Value, RpcError> {
     Ok(resp.result.unwrap_or(Value::Null))
 }
 
-fn snippet(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
-    let trimmed = text.trim();
-    if trimmed.len() > 240 {
-        format!("{}...", &trimmed[..240])
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1090,5 +1066,47 @@ mod tests {
         let src = HttpChainSource::new(&http, &cfg);
         let got = block_on(src.headers_in_range(100, 100)).unwrap();
         assert_eq!(got, vec![h.to_vec()]);
+    }
+
+    #[test]
+    fn http_errors_redact_credentials_and_omit_raw_error_bodies() {
+        let http = MockHttp::new(vec![
+            HttpResponse {
+                status: 503,
+                body:
+                    b"upstream 503 for https://user:pw@rpc.example.com/v2/SECRET_PATH?key=SECRET_Q"
+                        .to_vec(),
+            },
+            HttpResponse {
+                status: 503,
+                body: b"<html>503 SECRET_HTML_ECHO</html>".to_vec(),
+            },
+        ]);
+        let rpc_cfg = make_chain_config(
+            Chain::Bitcoin,
+            SourceKind::JsonRpc,
+            "https://user:pw@rpc.example.com/v2/SECRET_PATH?key=SECRET_Q",
+        );
+        let rpc_src = HttpChainSource::new(&http, &rpc_cfg);
+        let rpc_err = block_on(rpc_src.tip()).unwrap_err().to_string();
+        assert!(rpc_err.contains("https://rpc.example.com"), "{rpc_err}");
+        assert!(!rpc_err.contains("SECRET_PATH"), "{rpc_err}");
+        assert!(!rpc_err.contains("SECRET_Q"), "{rpc_err}");
+        assert!(!rpc_err.contains("user:pw"), "{rpc_err}");
+
+        let esplora_cfg = make_chain_config(
+            Chain::Bitcoin,
+            SourceKind::Esplora,
+            "https://esplora.example.com/SECRET_PATH?token=SECRET_T",
+        );
+        let esplora_src = HttpChainSource::new(&http, &esplora_cfg);
+        let esplora_err = block_on(esplora_src.tip()).unwrap_err().to_string();
+        assert!(
+            esplora_err.contains("https://esplora.example.com"),
+            "{esplora_err}"
+        );
+        assert!(!esplora_err.contains("SECRET_PATH"), "{esplora_err}");
+        assert!(!esplora_err.contains("SECRET_T"), "{esplora_err}");
+        assert!(!esplora_err.contains("SECRET_HTML_ECHO"), "{esplora_err}");
     }
 }

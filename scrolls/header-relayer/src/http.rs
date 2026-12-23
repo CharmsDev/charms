@@ -68,6 +68,28 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Strips userinfo, path, query string, and fragment from a URL so error messages and logs never
+/// expose embedded credentials or API keys.
+pub fn redact_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted-url>".to_string();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return "<redacted-url>".to_string();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    if host.is_empty() {
+        return "<redacted-url>".to_string();
+    }
+    format!("{scheme}://{host}")
+}
+
 /// Minimal async HTTP transport implemented by Cloudflare Workers `fetch` in Wasm and mocks in tests.
 pub trait HttpClient {
     /// Executes an outbound HTTP request.
@@ -127,5 +149,28 @@ impl<C: HttpClient> HttpClient for BudgetedHttpClient<'_, C> {
 
     fn now_secs(&self) -> u64 {
         self.inner.now_secs()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_url_strips_userinfo_path_query_and_fragment() {
+        assert_eq!(
+            redact_url("https://user:secret@rpc.example.com:8332/v2/api-key-123?key=abc#frag"),
+            "https://rpc.example.com:8332"
+        );
+        assert_eq!(
+            redact_url("https://mempool.space/api/blocks"),
+            "https://mempool.space"
+        );
+        assert_eq!(
+            redact_url("http://127.0.0.1:8332/?token=secret"),
+            "http://127.0.0.1:8332"
+        );
+        assert_eq!(redact_url("not-a-url"), "<redacted-url>");
+        assert_eq!(redact_url("https:///only-path"), "<redacted-url>");
     }
 }
