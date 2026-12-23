@@ -123,11 +123,11 @@ jobs:
           -p charms_metadata -p charms_blobs -p finality_pow -p finality_falcon -p scrolls_ethereum
           -p finality_bitcoin -p finality_litecoin -p finality_dogecoin -p finality_cardano
 
-      # dfx 0.30.1's Rust builder runs this command from the scrolls workspace
+      # icp-cli's @dfinity/rust recipe runs this command from the scrolls workspace
       # (cargo build --target wasm32-unknown-unknown --release -p <package> --locked).
       # The test step above never compiles scrolls_bitcoin, so a const error in
       # that canister still left this job green.
-      - name: Build the scrolls_bitcoin wasm the way dfx does
+      - name: Build the scrolls_bitcoin wasm the way icp-cli does
         run: >-
           env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID
           cargo build --target wasm32-unknown-unknown --release

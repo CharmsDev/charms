@@ -1,6 +1,6 @@
 # Charms v16 deploy runbook
 
-This runbook deploys Charms protocol version 16. It installs the six teeVM guests, the dedicated finality canisters, the Cardano validator, and the Ethereum contract upgrade, in that order. Each step records public keys that later steps compile in, so run the steps in order and do not skip one.
+This runbook deploys Charms protocol version 16. It installs the seven teeVM guests (eight modules, including the Cardano bootstrap stub), the five finality canisters, `charms_blobs`, the Cardano validator, and the Ethereum contract upgrade, in that order. Each step records public keys that later steps compile in, so run the steps in order and do not skip one.
 
 Do not run these commands as part of a code change. No pull request deploys, upgrades, or funds anything. This runbook has not been run yet.
 
@@ -20,7 +20,7 @@ Three rules apply to every step.
   | `scrolls_cardano` | `tty7k-waaaa-aaaak-qvngq-cai` |
 
   `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) also stays on its current wasm. `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`, hosted on the AMD SEV-SNP confidential subnet `re2t4-...`) upgrades to hedged Falcon-1024 finality signing for v16.
-- **Commit no secret.** Keep the teeVM hedge secret `S`, the five developer keys, the deploy identity, and the Ethereum admin key offline. Each finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_cardano`, and `scrolls_ethereum`) also has its own write-once hedge secret `S`. Keep two offline backups of every secret, and never commit or log one. The pins file holds public values only.
+- **Commit no secret.** Keep the teeVM hedge secret `S`, the six developer keys, the deploy identity, and the Ethereum admin key offline. Each finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`) also has its own write-once hedge secret `S`. Keep two offline backups of every secret, and never commit or log one. The pins file holds public values only.
 - **Guess no key.** Every pin comes from a command output in this runbook. An unset pin compiles to a sentinel that fails closed. The immutable spell checker can never be replaced, so a wrong or missing pin in step 6 breaks protocol version 16 for good.
 
 **Accepted risk.** A v16 Scrolls output is locked to a key `P` that only teeVM can sign with. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently. Losing the teeVM canister, its hedge secret `S`, or its vetKD key causes this.
@@ -31,17 +31,18 @@ Three rules apply to every step.
 | --- | --- |
 | Production teeVM canister | `tacke-5iaaa-aaaay-aae4q-cai` |
 | teeVM subnet | `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` |
-| teeVM runtime | `teevm/teevm` commit `b86b027cda6114fe59963fe49247d9cebde2b90b` |
+| teeVM checkout (`scripts/hedge-provision`) | `teevm/teevm` commit `2408393934f52e299b3ca7322f0547d5686fcd6b` (`Cargo.toml` pins `teevm-core` and `teevm-wasi-p3` at `91547a18dcb90f168aa15cb02d9681bbf3f2760f`; `scrolls/src/finality_falcon/Cargo.toml` pins `teevm-hedge` at `2408393934f52e299b3ca7322f0547d5686fcd6b`) |
 | `PRE_V16_BURN_SCRIPT_HASH` | `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313` |
 | `MITHRIL_NETWORK` | `mainnet` |
 | `MITHRIL_GENESIS_VK` | `bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` |
+| PoW finality checkpoints | Bitcoin `979,776`, Litecoin `3,231,648`, Dogecoin `6,507,432` |
 | Ethereum `Charms` proxy | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
 
-`finality_cardano` compiles in `MITHRIL_NETWORK`, `MITHRIL_GENESIS_VK`, and a minimum depth of 180 blocks.
+`finality_cardano` compiles in `MITHRIL_NETWORK`, `MITHRIL_GENESIS_VK`, and a minimum depth of 180 blocks. `finality_bitcoin`, `finality_litecoin`, and `finality_dogecoin` initialize `HeaderTree` from their compiled mainnet checkpoints in `finality_pow`.
 
 ## Scrolls signing nonce
 
-A v16 Scrolls output pays a Taproot output with internal key `NUMS_H` and one leaf `<P> OP_CHECKSIG`. `P` is the `Schnorr_Secp256k1` key from `public_keys(SCROLLS_BITCOIN_VK or SCROLLS_LITECOIN_VK, signing_nonce, {Schnorr_Secp256k1})`.
+On Bitcoin and Litecoin, a v16 Scrolls output pays a Taproot output with internal key `NUMS_H` and one leaf `<P> OP_CHECKSIG`, where `P` is the `Schnorr_Secp256k1` key from `public_keys(SCROLLS_BITCOIN_VK or SCROLLS_LITECOIN_VK, signing_nonce, {Schnorr_Secp256k1})`. On Dogecoin, a v16 Scrolls output pays a legacy P2PKH output whose compressed public key `P` is the `Ecdsa_Secp256k1` key from `public_keys(SCROLLS_DOGECOIN_VK, signing_nonce, {Ecdsa_Secp256k1})`.
 
 `signing_nonce` is `SHA-256` of a 40-byte preimage, `anchor_32 || prev_vout_le || vout_le`. The values come from the creating transaction's first input:
 
@@ -68,14 +69,14 @@ You need these tools:
 You need these accounts:
 
 - An ICP deploy identity. It is the sole controller of teeVM and holds a teeVM ledger credit account. `deploy`, `prepare`, `public_keys`, and `run` charge that account, and the `prices` query lists the rates.
-- An ICP identity with cycles to create the three finality canisters.
+- An ICP identity with cycles to create the four new finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`) and `charms_blobs`.
 - The Ethereum admin key of the `Charms` proxy.
 
 Set up the working directory. Run every later command from the root of this repository, in the same shell.
 
 ```bash
 export V16="$HOME/charms-v16"
-export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at b86b027cda6114fe59963fe49247d9cebde2b90b
+export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at 2408393934f52e299b3ca7322f0547d5686fcd6b
 export CHARMS_V16_PINS_FILE="$V16/pins.json"
 mkdir -p -m 700 "$V16/keys" "$V16/wasm"
 echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"
@@ -130,19 +131,19 @@ Verify the response before deploying modules:
 3. Confirm that the certified `module_hash` is the teeVM build from step 1, and that `controllers` lists only the deploy identity.
 4. Confirm that the 1793-byte `public_key` matches `teevm_core::MAINNET_ATTESTATION_KEY` (pinned in `teevm-core`). For a non-mainnet test canister, build with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<public_key hex>`.
 
-### 3. Create the five developer keys
+### 3. Create the six developer keys
 
 Each updatable chain guest has its own Falcon-1024 developer key. Whoever holds a guest's key can replace that guest's code, so the Scrolls keys control every v16 Scrolls output. Store the key files offline after the deploy.
 
 ```bash
-for guest in scrolls_bitcoin scrolls_litecoin cardano eth_verifier metadata; do
+for guest in scrolls_bitcoin scrolls_litecoin scrolls_dogecoin cardano eth_verifier metadata; do
 	charms teevm keygen --out "$V16/keys/$guest.json"
 	pin "${guest}_vk" "$(charms teevm vk --pubkey "$V16/keys/$guest.json")"
 done
-jq -r '[.scrolls_bitcoin_vk, .scrolls_litecoin_vk, .cardano_vk, .eth_verifier_vk, .metadata_vk] | length, (unique | length)' "$CHARMS_V16_PINS_FILE"
+jq -r '[.scrolls_bitcoin_vk, .scrolls_litecoin_vk, .scrolls_dogecoin_vk, .cardano_vk, .eth_verifier_vk, .metadata_vk] | length, (unique | length)' "$CHARMS_V16_PINS_FILE"
 ```
 
-The last command prints `5` twice when the five VKs are pairwise distinct.
+The last command prints `6` twice when the six VKs are pairwise distinct.
 
 ### 4. Seal the Cardano runtime key with a stub
 
@@ -178,7 +179,7 @@ pin cardano_vkey "$CARDANO_VKEY"
 pin cardano_vkey_hash "$(printf '%s' "$CARDANO_VKEY" | xxd -r -p | b2sum -l 224 | cut -d' ' -f1)"
 ```
 
-### 5. Compile the Cardano validator and deploy the finality canisters
+### 5. Compile the Cardano validator, deploy the finality canisters, and deploy `charms_blobs`
 
 Compile `V16_CARDANO_SCRIPT` with `CARDANO_VKEY_HASH` hardcoded. Write the blueprint to `plutus-mainnet.json` so local `aiken build` runs keep using the default zero placeholder.
 
@@ -194,16 +195,16 @@ pin v16_cardano_script "$(jq -r '.validators[] | select(.title == "v16_charms.v1
 
 Every `pre_v16_burn` entry must still print `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313`. Every `v16_charms` entry must print a hash other than `1aaa6463c127ca8e743d8748262458c2ec07aa915a367639cff490f6`, which is the default zero-hash placeholder build.
 
-The four finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_cardano`, and `scrolls_ethereum`) sign finality certificates with hedged Falcon-1024 (`fn-dsa = "=0.4.0"`, 1,793-byte public keys, 1,280-byte signatures). Each canister derives one keypair from IC vetKD (`key_1` by default, under the Charms finality domain `charms/finality/v1/fn-dsa-1024-v0-4-0/vetkd`) mixed with a write-once 32-byte operator hedge secret `S` (`teevm-hedge`). Each canister caches `(sk, pk)` in zeroizing Wasm heap memory and caches `pk` in stable memory bound to `(check_value(S), vetkd_key_name)`. Steady-state `certify_final` calls sign locally with 32 bytes from `raw_rand`, without calling vetKD or regenerating the keypair.
+The five finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`) sign finality certificates with hedged Falcon-1024 (`fn-dsa = "=0.4.0"`, 1,793-byte public keys, 1,280-byte signatures). Each canister derives one keypair from IC vetKD (`key_1` by default, under the Charms finality domain `charms/finality/v1/fn-dsa-1024-v0-4-0/vetkd`) mixed with a write-once 32-byte operator hedge secret `S` (`teevm-hedge`). Each canister caches `(sk, pk)` in zeroizing Wasm heap memory and caches `pk` in stable memory bound to `(check_value(S), vetkd_key_name)`. Steady-state `certify_final` calls sign locally with 32 bytes from `raw_rand`, without calling vetKD or regenerating the keypair.
 
 **AMD SEV-SNP confidential subnet assumption.** Deploy every finality canister onto an AMD SEV-SNP confidential subnet, such as the teeVM confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` (`re2t4-...`). On a confidential subnet, node operators cannot read canister Wasm heap or stable memory to extract `S` or the cached Falcon-1024 secret key. Without a confidential subnet, the post-quantum hedge reduces to the classical vetKD trust assumption.
 
-Deploy `finality_bitcoin`, `finality_litecoin`, and `finality_cardano` onto the confidential subnet by creating each canister with `--subnet "$CONFIDENTIAL_SUBNET"`, and upgrade `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`, already hosted on `$CONFIDENTIAL_SUBNET`) in place to its hedged Falcon-1024 wasm. The spell checker compiles all four public keys in permanently, so never delete these canisters.
+Deploy `finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, and `finality_cardano` onto the confidential subnet by creating each canister with `--subnet "$CONFIDENTIAL_SUBNET"`, and upgrade `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`, already hosted on `$CONFIDENTIAL_SUBNET`) in place to its hedged Falcon-1024 wasm. The spell checker compiles all five public keys in permanently, so never delete these canisters.
 
 ```bash
 export CONFIDENTIAL_SUBNET=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
 cd scrolls
-for canister in finality_bitcoin finality_litecoin finality_cardano; do
+for canister in finality_bitcoin finality_litecoin finality_dogecoin finality_cardano; do
 	icp canister create "$canister" -e ic --subnet "$CONFIDENTIAL_SUBNET" --cycles <creation cycles>
 	icp deploy "$canister" --no-create -e ic
 done
@@ -211,7 +212,7 @@ done
 icp deploy scrolls_ethereum --mode upgrade --no-create -e ic
 
 # Verify every finality canister is hosted on the confidential subnet before provisioning S.
-for canister in finality_bitcoin finality_litecoin finality_cardano scrolls_ethereum; do
+for canister in finality_bitcoin finality_litecoin finality_dogecoin finality_cardano scrolls_ethereum; do
 	icp canister status "$canister" -e ic
 	icp canister metadata "$canister" subnet -e ic
 done
@@ -220,16 +221,33 @@ cd ..
 
 Confirm each canister's subnet matches `$CONFIDENTIAL_SUBNET` (`re2t4-...`) before provisioning `S`. Do not provision `S` into a canister on a non-confidential subnet.
 
-All four canisters expose teeVM's `provisioning_key`, `provision`, and `hedge_status` Candid interface. Provision each canister's own write-once hedge secret `S` before querying its public key:
+All five finality canisters expose teeVM's `provisioning_key`, `provision`, and `hedge_status` Candid interface. Provision each canister's own write-once hedge secret `S` using `$TEEVM_DIR/scripts/hedge-provision` (see "Provisioning S" in `$TEEVM_DIR/IMPLEMENTATION.md`) before querying its public key:
 
 1. Make the deploy identity the sole controller of each finality canister before provisioning.
-2. Run `scripts/hedge-provision` from `$TEEVM_DIR` against each of `finality_bitcoin`, `finality_litecoin`, `finality_cardano`, and `scrolls_ethereum`. Follow "Provisioning S" in `IMPLEMENTATION.md` of the teeVM checkout. Keep each `S` out of `icp.yaml`, environment variables, CI, and logs, and keep two offline backups of each canister's `S`.
-3. Confirm that `hedge_status` returns `Ready` with the expected `check_value` of that canister's `S`.
-4. Query each canister's 1,793-byte Falcon-1024 public key as a free query. `vkey` returns 3,586 hex characters, and `finality_public_key` returns a raw 1,793-byte blob.
+2. For each canister in `finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`, generate an independent secret `S` offline (mode `0600`), read the canister's ephemeral provisioning key via a certified update call (never `--query`), seal `S` to that canister principal and provisioning key, submit `provision`, and verify the check value returned by `hedge_status`. Keep each `S` out of `icp.yaml`, environment variables, CI, and logs, and keep two offline backups of each canister's `S`.
+
+   ```bash
+   # Repeat for each canister: finality_bitcoin, finality_litecoin, finality_dogecoin,
+   # finality_cardano, scrolls_ethereum.
+   "$TEEVM_DIR/scripts/hedge-provision" gen "$V16/keys/hedge-<canister>.bin"
+   (cd scrolls && icp canister call <canister> provisioning_key -e ic)
+   SEALED=$("$TEEVM_DIR/scripts/hedge-provision" seal \
+   	--canister <canister-principal> \
+   	--pk <provisioning-key-hex> \
+   	--secret "$V16/keys/hedge-<canister>.bin" \
+   	--candid)
+   (cd scrolls && icp canister call <canister> provision "$SEALED" -e ic)
+   (cd scrolls && icp canister call <canister> hedge_status -e ic)
+   "$TEEVM_DIR/scripts/hedge-provision" verify \
+   	--secret "$V16/keys/hedge-<canister>.bin" \
+   	--check <check-value-hex>
+   ```
+
+3. Query each canister's 1,793-byte Falcon-1024 public key as a free query. `vkey` returns 3,586 hex characters, and `finality_public_key` returns a raw 1,793-byte blob.
 
    ```bash
    cd scrolls
-   for canister in finality_bitcoin finality_litecoin finality_cardano; do
+   for canister in finality_bitcoin finality_litecoin finality_dogecoin finality_cardano; do
    	icp canister call "$canister" vkey --query -e ic
    done
    icp canister call scrolls_ethereum finality_public_key --query -e ic
@@ -238,23 +256,37 @@ All four canisters expose teeVM's `provisioning_key`, `provision`, and `hedge_st
 
 Upgrading a finality canister in place preserves `S` and the cached public key. `post_upgrade` warms `(sk, pk)` back into heap memory in the background. Reinstalling clears `S`, and re-provisioning the same `S` on the same canister ID and `vetkd_key_name` reproduces the same Falcon-1024 public key.
 
-Pin the four 1,793-byte Falcon-1024 keys as hex:
+The three PoW finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`) initialize `HeaderTree` from their compiled mainnet checkpoints (`979,776`, `3,231,648`, and `6,507,432`). Sync header batches through `submit_headers` and check `icp canister call <canister> tip --query -e ic` before calling `certify_final` on recent blocks.
+
+Pin the five 1,793-byte Falcon-1024 keys as hex:
 
 ```bash
 pin bitcoin_finality_vkey <finality_bitcoin vkey>
 pin litecoin_finality_vkey <finality_litecoin vkey>
+pin dogecoin_finality_vkey <finality_dogecoin vkey>
 pin cardano_finality_vkey <finality_cardano vkey>
 pin ethereum_finality_vkey <scrolls_ethereum finality_public_key hex>
 ```
 
-All four finality pins must be valid, pairwise distinct Falcon-1024 verifying keys. `ETHEREUM_FINALITY.vkey` in `charms-client/src/ethereum_tx.rs` is `None`. The `ethereum_finality_vkey` pin supplies the production key alongside `ETHEREUM_FINALITY.chain_id` (`1`) and `ETHEREUM_FINALITY.charms` (`0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`).
+All five finality pins must be valid, pairwise distinct Falcon-1024 verifying keys. `ETHEREUM_FINALITY.vkey` in `charms-client/src/ethereum_tx.rs` is `None`. The `ethereum_finality_vkey` pin supplies the production key alongside `ETHEREUM_FINALITY.chain_id` (`1`) and `ETHEREUM_FINALITY.charms` (`0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`).
+
+Deploy `charms_blobs` for off-chain BLAKE3 spell payloads. Because `charms_blobs` stores public immutable blobs and holds no signing secret, it deploys on a standard application subnet and requires no hedge secret. Omitting `ConfigUpdate` initializes it with the default config (`max_blob_bytes = 2_097_152`, `base_fee_cycles = 50_000_000`, `cycles_per_byte = 50_000`).
+
+```bash
+cd scrolls
+icp canister create charms_blobs -e ic --cycles <creation cycles>
+icp deploy charms_blobs --no-create -e ic
+icp canister call charms_blobs get_config --query -e ic
+icp canister call charms_blobs stats --query -e ic
+cd ..
+```
 
 ### 6. Deploy the immutable spell checker
 
-The spell checker compiles in `scrolls_bitcoin_vk`, `scrolls_litecoin_vk`, `cardano_vkey_hash`, `v16_cardano_script`, `pre_v16_burn_script_hash`, and the four finality keys (plus `teevm_core::PINNED_ATTESTATION_KEY`). Confirm that every one of these pins is set before you build. You cannot replace this module.
+The spell checker compiles in `scrolls_bitcoin_vk`, `scrolls_litecoin_vk`, `scrolls_dogecoin_vk`, `cardano_vkey_hash`, `v16_cardano_script`, `pre_v16_burn_script_hash`, and the five finality keys (plus `teevm_core::PINNED_ATTESTATION_KEY`). Confirm that every one of these pins is set before you build. You cannot replace this module.
 
 ```bash
-jq '{scrolls_bitcoin_vk, scrolls_litecoin_vk, cardano_vkey_hash, v16_cardano_script, pre_v16_burn_script_hash, bitcoin_finality_vkey, litecoin_finality_vkey, cardano_finality_vkey, ethereum_finality_vkey} | map_values(. != null)' "$CHARMS_V16_PINS_FILE"
+jq '{scrolls_bitcoin_vk, scrolls_litecoin_vk, scrolls_dogecoin_vk, cardano_vkey_hash, v16_cardano_script, pre_v16_burn_script_hash, bitcoin_finality_vkey, litecoin_finality_vkey, dogecoin_finality_vkey, cardano_finality_vkey, ethereum_finality_vkey} | map_values(. != null)' "$CHARMS_V16_PINS_FILE"
 
 guests/build-guests.sh
 cp target/teevm-guests/charms-spell-checker.wasm "$V16/wasm/spell-checker.wasm"
@@ -296,13 +328,14 @@ teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob 
 
 ### 8. Deploy the Scrolls, Ethereum verifier, and metadata guests
 
-Each of these four guests pins `(SPELL_VK, V16_FALCON_PUBKEY)` and deploys directly at version 1 under its own developer key.
+Each of these five guests pins `(SPELL_VK, V16_FALCON_PUBKEY)` and deploys directly at version 1 under its own developer key.
 
 ```bash
 guests/build-guests.sh
 for pair in \
 	scrolls_bitcoin:charms-scrolls-bitcoin-guest \
 	scrolls_litecoin:charms-scrolls-litecoin-guest \
+	scrolls_dogecoin:charms-scrolls-dogecoin-guest \
 	eth_verifier:charms-eth-verifier-guest \
 	metadata:charms-metadata-guest
 do
@@ -335,6 +368,7 @@ The pins file is now final. Open one pull request that commits these files:
 
 - `$CHARMS_V16_PINS_FILE`, as the pins that release builds of `charms` and `charms-verifier` compile in.
 - The `[config.mainnet]` section of `cardano/aiken.toml` and `cardano/plutus-mainnet.json`.
+- `scrolls/.icp/data/mappings/ic.ids.json` with the newly created canister IDs (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `charms_blobs`).
 
 After it merges, build `charms` from that commit and confirm that `charms spell vk` prints `SPELL_VK`. Anyone can rebuild `charms-spell-checker` with the committed pins file and compare its BLAKE3 hash with `SPELL_VK`.
 

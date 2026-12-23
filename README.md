@@ -23,20 +23,15 @@ It runs the apps' contracts, checks every previous transaction the spell depends
 values. teeVM signs that output with a key that only this module can use, so the base chain needs no changes. Spells
 from versions 0 through 15 keep their Groth16 proofs, and the spell checker still verifies them.
 
-Five developer-signed teeVM modules carry spells onto each chain:
+Developer-signed teeVM modules under `guests/` carry spells onto each chain:
 
-- **Bitcoin and Litecoin.** The spell sits in an `OP_RETURN` output. Scrolls outputs are Taproot outputs whose key
-  teeVM derives per output. The Scrolls module for each chain signs a spend only for a transaction with a valid spell.
-- **Cardano.** Charms are plain Cardano native tokens, so ordinary transfers need no script. Mints, burns, and Scrolls
-  spends go through one Aiken validator, which requires a signature from the Cardano module.
-- **Ethereum.** The `Charms` contract verifies BIP-340 signatures from the Ethereum verifier module for spells and from
-  the metadata module for v16 token metadata.
+- **Bitcoin and Litecoin.** A 39-byte `OP_RETURN` BLAKE3 commitment (`OP_RETURN PUSH4(0xf09f928e) PUSH32(blake3(cbor))`) commits to the off-chain CBOR `(NormalizedSpell, Proof)` payload, which can be stored in the `charms_blobs` ICP canister and fetched over Candid or HTTP. Inline `OP_RETURN` payloads remain accepted for compatibility. Scrolls outputs are Taproot outputs whose key teeVM derives per output. The Scrolls module for each chain signs a spend only for a transaction with a valid spell.
+- **Cardano.** Charms are plain Cardano native tokens, so ordinary transfers need no script. Mints, burns, and Scrolls spends go through one Aiken validator, which requires a signature from the Cardano module.
+- **Ethereum.** The `Charms` contract verifies BIP-340 signatures from the Ethereum verifier module for spells and from the metadata module for v16 token metadata.
 
-Beams between chains need the source transaction to be final. A dedicated finality canister on the Internet Computer
-certifies this for each chain: proof-of-work headers for Bitcoin and Litecoin, Mithril certificates for Cardano, and the
-beacon chain for Ethereum. The spell checker verifies the canister's Ed25519 signature.
+Beams between chains need the source transaction to be final. A dedicated finality canister on the Internet Computer certifies this for each chain: checkpointed `HeaderTree` proof-of-work header chains for UTXO chains, Mithril certificates for Cardano, and a beacon light client for Ethereum. Each finality canister signs with hedged Falcon-1024 (`fn-dsa` 0.4.0, combining ICP vetKD with an operator hedge secret on an AMD SEV-SNP confidential subnet), and the spell checker verifies that Falcon-1024 signature.
 
-The `charms` CLI is the `charms-cli` WASI component plus a POSIX shell wrapper. Wasmtime 51 runs the component. The `charms` component exposes two WIT methods, `prove` and `extract-and-verify-spell`, and calls teeVM through `teevm-wasi-p3`. `extract-and-verify-spell` takes JSON of a transaction and returns CBOR of the verified spell. jco 1.44 hosts these components in JavaScript. Node 26 or a JSPI-enabled browser is required. `charms-verifier` is a separate WASI component for reading a spell. It is much smaller than the `charms` component. Apps and teeVM guests stay `wasm32-wasip1`.
+The `charms` CLI is the `charms-cli` WASI P3 component (`wasm32-wasip3`) plus the POSIX shell wrapper `bin/charms`. Wasmtime 51 runs the component. The root `charms` WASI P3 component exposes two WIT methods, `prove` and `extract-and-verify-spell`, and calls teeVM through `teevm-wasi-p3`. `extract-and-verify-spell` takes JSON of a transaction and returns CBOR of the verified spell. jco 1.44 hosts these components in JavaScript; Node 26 or a JSPI-enabled browser is required. `charms-verifier` is a separate, much smaller WASI P3 component for reading and verifying a spell without proving. Apps and teeVM guests under `guests/` target `wasm32-wasip1`.
 
 ## Get Started
 

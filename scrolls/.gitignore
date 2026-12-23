@@ -7,9 +7,6 @@
 .DS_Store
 **/.DS_Store
 
-# dfx temporary files
-.dfx/
-
 # icp-cli cache (data/ is committed: holds mainnet canister-id mappings)
 .icp/cache/
 
