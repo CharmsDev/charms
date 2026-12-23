@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, ensure};
 use serde::Deserialize;
 
 use crate::config::MAX_DOGECOIN_WIRE_HEADER_BYTES;
-use crate::header::{PURE_HEADER_LEN, rpc_hex_to_internal, wire_version};
+use crate::header::{rpc_hex_to_internal, wire_version, PURE_HEADER_LEN};
 
 /// AuxPoW version bit (`BLOCK_VERSION_AUXPOW`).
 pub const BLOCK_VERSION_AUXPOW: u32 = 0x100;
@@ -286,8 +286,7 @@ fn skip_consensus_tx(data: &[u8], pos: &mut usize) -> anyhow::Result<()> {
                 skip_bytes(
                     data,
                     pos,
-                    usize::try_from(item_len)
-                        .map_err(|_| anyhow!("witness item len overflow"))?,
+                    usize::try_from(item_len).map_err(|_| anyhow!("witness item len overflow"))?,
                     "coinbase tx witness item",
                 )?;
             }
@@ -359,7 +358,11 @@ fn skip_bytes(data: &[u8], pos: &mut usize, len: usize, label: &str) -> anyhow::
         .checked_add(len)
         .ok_or_else(|| anyhow!("{label} offset overflow"))?;
     if next > data.len() {
-        bail!("truncated {label}: need {len} bytes at offset {}, len {}", *pos, data.len());
+        bail!(
+            "truncated {label}: need {len} bytes at offset {}, len {}",
+            *pos,
+            data.len()
+        );
     }
     *pos = next;
     Ok(())
@@ -446,7 +449,10 @@ mod tests {
         // Everything except the 32-byte ignored hashBlock must match byte-for-byte.
         let hash_block_start = tx_start + (verbose.tx.hex.len() / 2);
         assert_eq!(&reencoded[..hash_block_start], &wire[..hash_block_start]);
-        assert_eq!(&reencoded[hash_block_start..hash_block_start + 32], &[0u8; 32]);
+        assert_eq!(
+            &reencoded[hash_block_start..hash_block_start + 32],
+            &[0u8; 32]
+        );
         assert_eq!(
             &reencoded[hash_block_start + 32..],
             &wire[hash_block_start + 32..]

@@ -43,7 +43,9 @@ pub fn encode_submit_headers_args(headers: &[Vec<u8>]) -> anyhow::Result<Vec<u8>
 }
 
 /// Decodes the Candid response of `submit_headers`.
-pub fn decode_submit_headers_result(bytes: &[u8]) -> anyhow::Result<Result<SubmitHeadersResult, String>> {
+pub fn decode_submit_headers_result(
+    bytes: &[u8],
+) -> anyhow::Result<Result<SubmitHeadersResult, String>> {
     Decode!(bytes, Result<SubmitHeadersResult, String>)
         .map_err(|e| anyhow!("failed to decode SubmitHeadersResult: {e}"))
 }

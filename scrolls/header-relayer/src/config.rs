@@ -297,10 +297,7 @@ where
         &max_headers_key,
         chain.default_max_headers_per_tick(),
     )?;
-    ensure!(
-        max_headers_raw >= 1,
-        "{max_headers_key} must be at least 1"
-    );
+    ensure!(max_headers_raw >= 1, "{max_headers_key} must be at least 1");
     let max_headers_per_tick = max_headers_raw.min(chain.canister_max_batch_headers());
 
     let rpc_batch_key = format!("{prefix}_RPC_BLOCK_BATCH_SIZE");
@@ -356,7 +353,10 @@ mod tests {
         let cfg = RelayerConfig::from_lookup(|_| None).unwrap();
         assert_eq!(cfg.ic_host, DEFAULT_IC_HOST);
         assert_eq!(cfg.max_reorg_walkback, DEFAULT_MAX_REORG_WALKBACK);
-        assert_eq!(cfg.max_subrequests_per_tick, DEFAULT_MAX_SUBREQUESTS_PER_TICK);
+        assert_eq!(
+            cfg.max_subrequests_per_tick,
+            DEFAULT_MAX_SUBREQUESTS_PER_TICK
+        );
         for chain_cfg in &cfg.chains {
             assert!(!chain_cfg.is_enabled());
         }

@@ -138,11 +138,32 @@ mod tests {
 
     #[test]
     fn encode_pure_header_and_verify_contiguous_chain() {
-        let h0 = encode_pure_header(0x2000_0000, [0x00; 32], [0x11; 32], 1_700_000_000, 0x1d00_ffff, 1);
+        let h0 = encode_pure_header(
+            0x2000_0000,
+            [0x00; 32],
+            [0x11; 32],
+            1_700_000_000,
+            0x1d00_ffff,
+            1,
+        );
         let h0_hash = wire_block_hash(&h0).unwrap();
-        let h1 = encode_pure_header(0x2000_0000, h0_hash, [0x22; 32], 1_700_000_600, 0x1d00_ffff, 2);
+        let h1 = encode_pure_header(
+            0x2000_0000,
+            h0_hash,
+            [0x22; 32],
+            1_700_000_600,
+            0x1d00_ffff,
+            2,
+        );
         let h1_hash = wire_block_hash(&h1).unwrap();
-        let h2 = encode_pure_header(0x2000_0000, h1_hash, [0x33; 32], 1_700_001_200, 0x1d00_ffff, 3);
+        let h2 = encode_pure_header(
+            0x2000_0000,
+            h1_hash,
+            [0x33; 32],
+            1_700_001_200,
+            0x1d00_ffff,
+            3,
+        );
         let h2_hash = wire_block_hash(&h2).unwrap();
 
         let tip = verify_contiguous_chain(h0_hash, &[h1.to_vec(), h2.to_vec()]).unwrap();

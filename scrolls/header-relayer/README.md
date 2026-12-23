@@ -1,0 +1,84 @@
+# header-relayer
+
+Cloudflare Rust Worker that keeps the Scrolls PoW finality canisters' (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`) header trees synced within their 2-hour freshness window.
+
+It is its own Cargo workspace isolated from `scrolls/Cargo.toml` so `wasm32-unknown-unknown` Worker builds do not collide with the ICP canister no-JS stubs.
+
+## How It Works
+
+- **Cron Trigger (`*/5 * * * *`)**: On every 5-minute tick, queries `tip()` on each enabled canister via the Internet Computer HTTP API (`/api/v2/canister/{id}/query`), fetches missing raw headers from the configured upstream source, and submits them in bounded batches via `/api/v3/canister/{id}/call` (with `/api/v2/canister/{id}/read_state` polling on `202 Accepted`).
+- **Read-only HTTP endpoints**:
+  - `GET /health`: returns JSON tip/lag/freshness status for all chains (`200` when every enabled chain is reachable and fresh within 7,200 seconds; `503` otherwise).
+  - `GET /status`: returns the same JSON payload with HTTP `200`.
+- **Per-chain enablement**: Any chain whose `*_CANISTER_ID` var is empty or unset is skipped so chains can be turned on one by one.
+- **Reorg handling**:
+  - When the canister tip disagrees with the upstream canonical chain at the same height, Tier 1 walks `prev_blockhash` via the upstream node to locate the exact lowest common ancestor (LCA) without probing the canister.
+  - If the upstream node no longer knows the orphaned tip, Tier 2 exponentially probes single canonical headers (`1, 2, 4, ..., MAX_REORG_WALKBACK`) against `submit_headers` until one attaches to a header in the canister tree.
+  - If a fork exceeds `*_MAX_HEADERS_PER_TICK`, binary search locates the frontier of side-branch headers accepted on earlier ticks so multi-tick reorgs always make forward progress.
+- **Batch and Worker bounds**:
+  - Submissions are capped per tick by `*_MAX_HEADERS_PER_TICK` (clamped to canister batch caps: 256 for Bitcoin, 128 for Litecoin, 64 for Dogecoin), split whenever cumulative wire bytes would exceed `1_500_000` bytes, and guarded globally by `MAX_SUBREQUESTS_PER_TICK` (default 40, leaving headroom under the Workers Free 50-subrequest limit).
+
+## Configuration
+
+Non-secret defaults live in `wrangler.toml`:
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `IC_HOST` | IC HTTP API host | `https://icp-api.io` |
+| `MAX_REORG_WALKBACK` | Max blocks walked back on a fork | `64` |
+| `MAX_SUBREQUESTS_PER_TICK` | Subrequest ceiling per invocation | `40` |
+| `BTC_CANISTER_ID` | `finality_bitcoin` principal (empty disables) | `""` |
+| `BTC_SOURCE_KIND` | `esplora`, `blockbook`, or `jsonrpc` | `esplora` |
+| `BTC_ENDPOINT` | Bitcoin upstream API base URL | `https://mempool.space/api` |
+| `BTC_MAX_HEADERS_PER_TICK` | Max Bitcoin headers per tick (clamped `<= 256`) | `40` |
+| `LTC_CANISTER_ID` | `finality_litecoin` principal (empty disables) | `""` |
+| `LTC_SOURCE_KIND` | `esplora`, `blockbook`, or `jsonrpc` | `esplora` |
+| `LTC_ENDPOINT` | Litecoin upstream API base URL | `https://litecoinspace.org/api` |
+| `LTC_MAX_HEADERS_PER_TICK` | Max Litecoin headers per tick (clamped `<= 128`) | `40` |
+| `DOGE_CANISTER_ID` | `finality_dogecoin` principal (empty disables) | `""` |
+| `DOGE_SOURCE_KIND` | Must be `jsonrpc` (for AuxPoW raw blocks) | `jsonrpc` |
+| `DOGE_ENDPOINT` | Dogecoin Core-compatible JSON-RPC URL | `""` |
+| `DOGE_MAX_HEADERS_PER_TICK` | Max Dogecoin AuxPoW headers per tick (clamped `<= 64`) | `16` |
+| `DOGE_RPC_BLOCK_BATCH_SIZE` | Blocks per `getblock <hash> false` JSON-RPC batch | `4` |
+
+Set credentials or endpoints containing API keys as Wrangler secrets rather than committing them:
+
+```bash
+wrangler secret put BTC_AUTH_HEADER   # e.g. "Basic <base64>" or "Bearer <token>"
+wrangler secret put LTC_AUTH_HEADER
+wrangler secret put DOGE_AUTH_HEADER
+wrangler secret put DOGE_ENDPOINT     # optional if URL embeds an API key
+```
+
+## Local Development and Testing
+
+Run unit tests and check the `wasm32-unknown-unknown` build from the repository root:
+
+```bash
+cargo test --locked --manifest-path scrolls/header-relayer/Cargo.toml
+cargo check --locked --target wasm32-unknown-unknown --manifest-path scrolls/header-relayer/Cargo.toml
+```
+
+Run locally with Wrangler (put local overrides in `.dev.vars`, which is gitignored):
+
+```bash
+cd scrolls/header-relayer
+npx wrangler dev --test-scheduled
+```
+
+Trigger a local cron run and inspect status while `wrangler dev` is running:
+
+```bash
+curl "http://127.0.0.1:8787/__scheduled?cron=*/5+*+*+*+*"
+curl "http://127.0.0.1:8787/status"
+curl -i "http://127.0.0.1:8787/health"
+```
+
+## Deploy
+
+Configure the canister IDs (and `DOGE_ENDPOINT` if enabling Dogecoin) in `wrangler.toml` or via Wrangler secrets, then deploy:
+
+```bash
+cd scrolls/header-relayer
+npx wrangler deploy
+```

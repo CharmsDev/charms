@@ -11,8 +11,8 @@ use ciborium::Value;
 use sha2::{Digest, Sha256};
 
 use crate::candid_types::{
-    SubmitHeadersResult, TipInfo, decode_submit_headers_result, decode_tip_info,
-    encode_empty_args, encode_submit_headers_args,
+    decode_submit_headers_result, decode_tip_info, encode_empty_args, encode_submit_headers_args,
+    SubmitHeadersResult, TipInfo,
 };
 use crate::http::{HttpClient, HttpRequest};
 
@@ -84,8 +84,7 @@ impl<'a, C: HttpClient> IcCanisterClient<'a, C> {
     /// fallback if the boundary node returns `202 Accepted`.
     pub async fn call_raw(&self, method_name: &str, arg: &[u8]) -> anyhow::Result<Vec<u8>> {
         let expiry = ingress_expiry_nanos(self.http.now_secs());
-        let (body, request_id) =
-            encode_call_envelope(&self.canister_id, method_name, arg, expiry)?;
+        let (body, request_id) = encode_call_envelope(&self.canister_id, method_name, arg, expiry)?;
         let url = format!(
             "{}/api/v3/canister/{}/call",
             self.ic_host,
@@ -339,8 +338,8 @@ fn parse_certificate_request_status(
 ) -> anyhow::Result<RequestPollStatus> {
     let cert_val = decode_cbor(cert_cbor)?;
     let cert_map = as_map(&cert_val)?;
-    let tree = map_get(cert_map, "tree")
-        .ok_or_else(|| anyhow!("IC certificate missing hash tree"))?;
+    let tree =
+        map_get(cert_map, "tree").ok_or_else(|| anyhow!("IC certificate missing hash tree"))?;
 
     let status_leaf = lookup_hash_tree(tree, &[b"request_status", request_id, b"status"])?;
     let Some(status_bytes) = status_leaf else {
@@ -371,6 +370,9 @@ fn parse_certificate_request_status(
     }
 }
 
+/// Maximum recursion depth when traversing an untrusted CBOR IC `HashTree`.
+const MAX_HASH_TREE_DEPTH: usize = 64;
+
 /// Looks up a path in a CBOR-encoded IC `HashTree`.
 ///
 /// Node encodings per IC Interface Specification:
@@ -379,10 +381,19 @@ fn parse_certificate_request_status(
 /// - `[2, label_bytes, subtree]` Labeled
 /// - `[3, value_bytes]` Leaf
 /// - `[4, hash_bytes]` Pruned
-pub fn lookup_hash_tree<'a>(
+pub fn lookup_hash_tree<'a>(node: &'a Value, path: &[&[u8]]) -> anyhow::Result<Option<&'a [u8]>> {
+    lookup_hash_tree_bounded(node, path, 0)
+}
+
+fn lookup_hash_tree_bounded<'a>(
     node: &'a Value,
     path: &[&[u8]],
+    depth: usize,
 ) -> anyhow::Result<Option<&'a [u8]>> {
+    ensure!(
+        depth <= MAX_HASH_TREE_DEPTH,
+        "IC HashTree exceeds maximum depth {MAX_HASH_TREE_DEPTH}"
+    );
     let items = match unwrap_tag(node) {
         Value::Array(arr) => arr,
         _ => bail!("IC HashTree node must be a CBOR array"),
@@ -393,10 +404,10 @@ pub fn lookup_hash_tree<'a>(
         0 => Ok(None),
         1 => {
             ensure!(items.len() == 3, "IC HashTree Fork must have 3 elements");
-            if let Some(found) = lookup_hash_tree(&items[1], path)? {
+            if let Some(found) = lookup_hash_tree_bounded(&items[1], path, depth + 1)? {
                 return Ok(Some(found));
             }
-            lookup_hash_tree(&items[2], path)
+            lookup_hash_tree_bounded(&items[2], path, depth + 1)
         }
         2 => {
             ensure!(items.len() == 3, "IC HashTree Labeled must have 3 elements");
@@ -405,7 +416,7 @@ pub fn lookup_hash_tree<'a>(
             };
             let label = value_as_bytes(&items[1])?;
             if label == head {
-                lookup_hash_tree(&items[2], tail)
+                lookup_hash_tree_bounded(&items[2], tail, depth + 1)
             } else {
                 Ok(None)
             }
@@ -639,7 +650,11 @@ mod tests {
         out
     }
 
-    fn make_cert_with_status(request_id: &[u8; 32], status: &[u8], reply: Option<&[u8]>) -> Vec<u8> {
+    fn make_cert_with_status(
+        request_id: &[u8; 32],
+        status: &[u8],
+        reply: Option<&[u8]>,
+    ) -> Vec<u8> {
         let status_node = Value::Array(vec![
             nat(2),
             bytes(b"status"),
@@ -670,7 +685,15 @@ mod tests {
 
     #[test]
     fn uleb128_roundtrips_boundary_values() {
-        for v in [0u64, 1, 127, 128, 16_384, 1_797_840_000_000_000_000, u64::MAX] {
+        for v in [
+            0u64,
+            1,
+            127,
+            128,
+            16_384,
+            1_797_840_000_000_000_000,
+            u64::MAX,
+        ] {
             let enc = encode_uleb128(v);
             assert_eq!(decode_uleb128(&enc).unwrap(), v);
         }
@@ -780,7 +803,8 @@ mod tests {
         let headers = vec![vec![0xaa; 80]];
         let arg = encode_submit_headers_args(&headers).unwrap();
         let expiry = ingress_expiry_nanos(1_797_060_000);
-        let (_, req_id) = encode_call_envelope(&canister_id, "submit_headers", &arg, expiry).unwrap();
+        let (_, req_id) =
+            encode_call_envelope(&canister_id, "submit_headers", &arg, expiry).unwrap();
 
         let expected: Result<SubmitHeadersResult, String> = Ok(SubmitHeadersResult {
             accepted: 1,
@@ -811,7 +835,8 @@ mod tests {
         let headers = vec![vec![0x11; 80]];
         let arg = encode_submit_headers_args(&headers).unwrap();
         let expiry = ingress_expiry_nanos(1_797_060_000);
-        let (_, req_id) = encode_call_envelope(&canister_id, "submit_headers", &arg, expiry).unwrap();
+        let (_, req_id) =
+            encode_call_envelope(&canister_id, "submit_headers", &arg, expiry).unwrap();
 
         let expected: Result<SubmitHeadersResult, String> = Ok(SubmitHeadersResult {
             accepted: 1,

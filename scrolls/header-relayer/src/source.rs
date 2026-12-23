@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::auxpow::extract_auxpow_header_from_raw_block;
 use crate::config::{ChainConfig, SourceKind};
 use crate::header::{
-    PURE_HEADER_LEN, encode_pure_header, internal_to_rpc_hex, rpc_hex_to_internal, wire_block_hash,
-    wire_prev_blockhash,
+    encode_pure_header, internal_to_rpc_hex, rpc_hex_to_internal, wire_block_hash,
+    wire_prev_blockhash, PURE_HEADER_LEN,
 };
 use crate::http::{BoxFuture, HttpClient, HttpRequest};
 
@@ -55,7 +55,10 @@ pub trait ChainSource {
 
     /// Looks up a header's `prev_blockhash` by internal block hash, including orphaned blocks when
     /// known to the upstream node. Returns `Ok(None)` if the upstream node does not have it.
-    fn header_link(&self, block_hash: [u8; 32]) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>>;
+    fn header_link(
+        &self,
+        block_hash: [u8; 32],
+    ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>>;
 }
 
 /// Concrete [`ChainSource`] backed by an [`HttpClient`] and a [`ChainConfig`].
@@ -98,8 +101,12 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             resp.status,
             snippet(&resp.body)
         );
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| anyhow!("GET {url} invalid JSON: {e} (body: {})", snippet(&resp.body)))
+        serde_json::from_slice(&resp.body).map_err(|e| {
+            anyhow!(
+                "GET {url} invalid JSON: {e} (body: {})",
+                snippet(&resp.body)
+            )
+        })
     }
 
     async fn esplora_tip(&self) -> anyhow::Result<SourceTip> {
@@ -125,11 +132,16 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         }
         if start_height == end_height {
             let hash_hex = self
-                .get_text(format!("{}/block-height/{start_height}", self.config.endpoint))
+                .get_text(format!(
+                    "{}/block-height/{start_height}",
+                    self.config.endpoint
+                ))
                 .await?;
             return Ok(vec![rpc_hex_to_internal(&hash_hex)?]);
         }
-        let blocks = self.esplora_fetch_blocks_range(start_height, end_height).await?;
+        let blocks = self
+            .esplora_fetch_blocks_range(start_height, end_height)
+            .await?;
         let mut hashes = Vec::with_capacity(blocks.len());
         for h in start_height..=end_height {
             let blk = blocks
@@ -148,7 +160,9 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         if start_height > end_height {
             return Ok(Vec::new());
         }
-        let blocks = self.esplora_fetch_blocks_range(start_height, end_height).await?;
+        let blocks = self
+            .esplora_fetch_blocks_range(start_height, end_height)
+            .await?;
         let mut out = Vec::with_capacity((end_height - start_height + 1) as usize);
         for h in start_height..=end_height {
             let blk = blocks
@@ -158,7 +172,9 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             if let Some(reconstructed) = try_reconstruct_esplora_header(blk, expected_hash)? {
                 out.push(reconstructed.to_vec());
             } else {
-                let raw = self.esplora_fetch_raw_header(&blk.id, expected_hash).await?;
+                let raw = self
+                    .esplora_fetch_raw_header(&blk.id, expected_hash)
+                    .await?;
                 out.push(raw);
             }
         }
@@ -224,7 +240,10 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         Ok(raw)
     }
 
-    async fn esplora_header_link(&self, block_hash: [u8; 32]) -> anyhow::Result<Option<HeaderLink>> {
+    async fn esplora_header_link(
+        &self,
+        block_hash: [u8; 32],
+    ) -> anyhow::Result<Option<HeaderLink>> {
         let rpc_hex = internal_to_rpc_hex(&block_hash);
         let url = format!("{}/block/{rpc_hex}/header", self.config.endpoint);
         let req = self.apply_auth(HttpRequest::get(url.clone()));
@@ -265,7 +284,10 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             Some(ref h) if !h.trim().is_empty() => rpc_hex_to_internal(h)?,
             _ => {
                 let idx: BlockbookIndex = self
-                    .get_json(format!("{}/api/v2/block-index/{height}", self.config.endpoint))
+                    .get_json(format!(
+                        "{}/api/v2/block-index/{height}",
+                        self.config.endpoint
+                    ))
                     .await?;
                 rpc_hex_to_internal(&idx.block_hash)?
             }
@@ -384,6 +406,15 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             body,
         ));
         let resp = self.http.send(req).await?;
+        // Bitcoin/Litecoin/Dogecoin Core return HTTP 500 with a JSON-RPC error object for
+        // application-level errors such as `-5 Block not found`.
+        if calls.len() == 1 && resp.status == 500 {
+            if let Ok(single) = serde_json::from_slice::<RpcResponse>(&resp.body) {
+                if single.error.is_some() {
+                    return Ok(vec![rpc_into_result(single)]);
+                }
+            }
+        }
         ensure!(
             resp.status == 200,
             "JSON-RPC POST {} returned HTTP {}: {}",
@@ -462,9 +493,8 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         let mut hashes = Vec::with_capacity(results.len());
         for (offset, res) in results.into_iter().enumerate() {
             let h = start_height + offset as u64;
-            let val = res.map_err(|e| {
-                anyhow!("getblockhash({h}) RPC error ({}): {}", e.code, e.message)
-            })?;
+            let val = res
+                .map_err(|e| anyhow!("getblockhash({h}) RPC error ({}): {}", e.code, e.message))?;
             let hex_str = val
                 .as_str()
                 .ok_or_else(|| anyhow!("getblockhash({h}) did not return string"))?;
@@ -497,7 +527,11 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
             for (idx, (res, expected_hash)) in results.into_iter().zip(hashes.iter()).enumerate() {
                 let h = start_height + idx as u64;
                 let val = res.map_err(|e| {
-                    anyhow!("getblockheader(height={h}) RPC error ({}): {}", e.code, e.message)
+                    anyhow!(
+                        "getblockheader(height={h}) RPC error ({}): {}",
+                        e.code,
+                        e.message
+                    )
                 })?;
                 let raw_hex = val
                     .as_str()
@@ -526,7 +560,12 @@ impl<'a, C: HttpClient> HttpChainSource<'a, C> {
         for (chunk_idx, chunk) in hashes.chunks(chunk_size).enumerate() {
             let calls: Vec<(&str, Value)> = chunk
                 .iter()
-                .map(|h| ("getblock", serde_json::json!([internal_to_rpc_hex(h), false])))
+                .map(|h| {
+                    (
+                        "getblock",
+                        serde_json::json!([internal_to_rpc_hex(h), false]),
+                    )
+                })
                 .collect();
             let results = self.rpc_call_batch(calls).await?;
             for (offset, (res, expected_hash)) in results.into_iter().zip(chunk.iter()).enumerate()
@@ -609,7 +648,10 @@ impl<C: HttpClient> ChainSource for HttpChainSource<'_, C> {
     ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
         Box::pin(async move {
             match self.config.source_kind {
-                SourceKind::Esplora => self.esplora_canonical_hashes(start_height, end_height).await,
+                SourceKind::Esplora => {
+                    self.esplora_canonical_hashes(start_height, end_height)
+                        .await
+                }
                 SourceKind::Blockbook => {
                     self.blockbook_canonical_hashes(start_height, end_height)
                         .await
@@ -626,7 +668,10 @@ impl<C: HttpClient> ChainSource for HttpChainSource<'_, C> {
     ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
         Box::pin(async move {
             match self.config.source_kind {
-                SourceKind::Esplora => self.esplora_headers_in_range(start_height, end_height).await,
+                SourceKind::Esplora => {
+                    self.esplora_headers_in_range(start_height, end_height)
+                        .await
+                }
                 SourceKind::Blockbook => {
                     self.blockbook_headers_in_range(start_height, end_height)
                         .await
@@ -636,7 +681,10 @@ impl<C: HttpClient> ChainSource for HttpChainSource<'_, C> {
         })
     }
 
-    fn header_link(&self, block_hash: [u8; 32]) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
+    fn header_link(
+        &self,
+        block_hash: [u8; 32],
+    ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
         Box::pin(async move {
             match self.config.source_kind {
                 SourceKind::Esplora => self.esplora_header_link(block_hash).await,
@@ -748,8 +796,9 @@ fn i64_to_header_version(v: i64) -> anyhow::Result<u32> {
 
 fn parse_bits_value(val: &Value) -> anyhow::Result<u32> {
     match val {
-        Value::String(s) => u32::from_str_radix(s.trim(), 16)
-            .map_err(|e| anyhow!("invalid hex bits '{s}': {e}")),
+        Value::String(s) => {
+            u32::from_str_radix(s.trim(), 16).map_err(|e| anyhow!("invalid hex bits '{s}': {e}"))
+        }
         Value::Number(n) => n
             .as_u64()
             .and_then(|u| u32::try_from(u).ok())
@@ -885,9 +934,23 @@ mod tests {
 
     #[test]
     fn esplora_reconstructs_and_verifies_headers_from_blocks_page() {
-        let h0 = encode_pure_header(0x2000_0000, [0x01; 32], [0xaa; 32], 1_700_000_000, 0x1d00_ffff, 42);
+        let h0 = encode_pure_header(
+            0x2000_0000,
+            [0x01; 32],
+            [0xaa; 32],
+            1_700_000_000,
+            0x1d00_ffff,
+            42,
+        );
         let h0_hash = wire_block_hash(&h0).unwrap();
-        let h1 = encode_pure_header(0x2000_0000, h0_hash, [0xbb; 32], 1_700_000_600, 0x1d00_ffff, 43);
+        let h1 = encode_pure_header(
+            0x2000_0000,
+            h0_hash,
+            [0xbb; 32],
+            1_700_000_600,
+            0x1d00_ffff,
+            43,
+        );
         let h1_hash = wire_block_hash(&h1).unwrap();
 
         let page_json = serde_json::json!([
@@ -917,7 +980,11 @@ mod tests {
             status: 200,
             body: serde_json::to_vec(&page_json).unwrap(),
         }]);
-        let cfg = make_chain_config(Chain::Bitcoin, SourceKind::Esplora, "https://mempool.space/api");
+        let cfg = make_chain_config(
+            Chain::Bitcoin,
+            SourceKind::Esplora,
+            "https://mempool.space/api",
+        );
         let src = HttpChainSource::new(&http, &cfg);
 
         let headers = block_on(src.headers_in_range(100, 101)).unwrap();
@@ -953,39 +1020,54 @@ mod tests {
                 .unwrap(),
             },
         ]);
-        let cfg = make_chain_config(Chain::Dogecoin, SourceKind::JsonRpc, "https://doge-rpc.example");
+        let cfg = make_chain_config(
+            Chain::Dogecoin,
+            SourceKind::JsonRpc,
+            "https://doge-rpc.example",
+        );
         let src = HttpChainSource::new(&http, &cfg);
 
         let headers = block_on(src.headers_in_range(6_507_433, 6_507_433)).unwrap();
         assert_eq!(headers, vec![expected_wire]);
         // Verify Authorization header was forwarded.
-        assert!(
-            http.requests.borrow()[0]
-                .headers
-                .iter()
-                .any(|(k, v)| k == "Authorization" && v == "Bearer test-token")
-        );
+        assert!(http.requests.borrow()[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer test-token"));
     }
 
     #[test]
     fn jsonrpc_header_link_returns_none_on_block_not_found() {
-        let http = MockHttp::new(vec![HttpResponse {
-            status: 200,
-            body: serde_json::to_vec(&serde_json::json!({
-                "id": 0,
-                "result": null,
-                "error": { "code": -5, "message": "Block not found" }
-            }))
-            .unwrap(),
-        }]);
-        let cfg = make_chain_config(Chain::Bitcoin, SourceKind::JsonRpc, "https://btc-rpc.example");
-        let src = HttpChainSource::new(&http, &cfg);
-        assert_eq!(block_on(src.header_link([0x42; 32])).unwrap(), None);
+        for status in [200u16, 500u16] {
+            let http = MockHttp::new(vec![HttpResponse {
+                status,
+                body: serde_json::to_vec(&serde_json::json!({
+                    "id": 0,
+                    "result": null,
+                    "error": { "code": -5, "message": "Block not found" }
+                }))
+                .unwrap(),
+            }]);
+            let cfg = make_chain_config(
+                Chain::Bitcoin,
+                SourceKind::JsonRpc,
+                "https://btc-rpc.example",
+            );
+            let src = HttpChainSource::new(&http, &cfg);
+            assert_eq!(block_on(src.header_link([0x42; 32])).unwrap(), None);
+        }
     }
 
     #[test]
     fn blockbook_reconstructs_header_with_hex_bits() {
-        let h = encode_pure_header(0x2000_0000, [0x01; 32], [0xaa; 32], 1_700_000_000, 0x1702_1709, 99);
+        let h = encode_pure_header(
+            0x2000_0000,
+            [0x01; 32],
+            [0xaa; 32],
+            1_700_000_000,
+            0x1702_1709,
+            99,
+        );
         let hash = wire_block_hash(&h).unwrap();
         let blk_json = serde_json::json!({
             "hash": internal_to_rpc_hex(&hash),
@@ -1000,7 +1082,11 @@ mod tests {
             status: 200,
             body: serde_json::to_vec(&blk_json).unwrap(),
         }]);
-        let cfg = make_chain_config(Chain::Litecoin, SourceKind::Blockbook, "https://ltc.blockbook.example");
+        let cfg = make_chain_config(
+            Chain::Litecoin,
+            SourceKind::Blockbook,
+            "https://ltc.blockbook.example",
+        );
         let src = HttpChainSource::new(&http, &cfg);
         let got = block_on(src.headers_in_range(100, 100)).unwrap();
         assert_eq!(got, vec![h.to_vec()]);
