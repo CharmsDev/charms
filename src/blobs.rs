@@ -226,6 +226,9 @@ impl<T: CanisterTransport> BlobsClient<T> {
     }
 
     /// Checks whether a blob with 32-byte BLAKE3 digest `hash` is stored via Candid `has(blob)`.
+    ///
+    /// This is an uncertified IC query for advisory checks only; do not treat `true` as proof
+    /// that the subnet has durably stored the blob.
     pub async fn has(&self, hash: &[u8; 32]) -> anyhow::Result<bool> {
         let canister = self.config.require_canister_id()?;
         let arg = candid::encode_one(ByteArray::new(*hash))
@@ -318,21 +321,9 @@ impl<T: CanisterTransport> BlobsClient<T> {
         Ok(expected_hash)
     }
 
-    /// Stores `blob` only when `has(&blake3::hash(blob))` is false, avoiding duplicate `put` fees.
-    pub async fn ensure_put(&self, blob: &[u8]) -> anyhow::Result<[u8; 32]> {
-        ensure!(
-            !blob.is_empty(),
-            "cannot store an empty blob in charms_blobs"
-        );
-        let expected_hash = *blake3::hash(blob).as_bytes();
-        if self.has(&expected_hash).await? {
-            return Ok(expected_hash);
-        }
-        self.put(blob).await
-    }
-
-    /// Uploads the attached off-chain spell CBOR of a commitment-backed UTXO transaction if not
-    /// already stored, after verifying it matches the transaction's 32-byte `OP_RETURN` digest.
+    /// Uploads the attached off-chain spell CBOR of a commitment-backed UTXO transaction via a
+    /// replicated `put` call, after verifying it matches the transaction's 32-byte `OP_RETURN`
+    /// digest.
     pub async fn store_utxo_spell(&self, tx: &Tx) -> anyhow::Result<Option<[u8; 32]>> {
         let Some(spell_bytes) = tx.utxo_spell_bytes() else {
             return Ok(None);
@@ -351,7 +342,7 @@ impl<T: CanisterTransport> BlobsClient<T> {
             hex::encode(actual),
             hex::encode(commitment)
         );
-        let stored = self.ensure_put(spell_bytes).await?;
+        let stored = self.put(spell_bytes).await?;
         Ok(Some(stored))
     }
 }
@@ -774,11 +765,12 @@ mod tests {
             }
         );
 
-        // ensure_put skips paid update when already stored.
+        // Re-putting an existing blob still issues a replicated `put` update rather than trusting
+        // an uncertified `has` query, and remains idempotent.
         let calls_before = transport.calls.lock().unwrap().len();
-        assert_eq!(client.ensure_put(&payload).await.unwrap(), expected_hash);
+        assert_eq!(client.put(&payload).await.unwrap(), expected_hash);
         let new_calls: Vec<String> = transport.calls.lock().unwrap()[calls_before..].to_vec();
-        assert_eq!(new_calls, vec!["query:has"]);
+        assert_eq!(new_calls, vec!["update:put"]);
 
         // Corrupted Candid reply fails closed on BLAKE3 verification.
         *transport.corrupt_next_get.lock().unwrap() = true;

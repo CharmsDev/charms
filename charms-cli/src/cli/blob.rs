@@ -58,17 +58,14 @@ pub fn load_put_payload(params: &BlobPutParams) -> Result<Vec<u8>> {
     Ok(spell.to_vec())
 }
 
-/// Uploads a blob using `client` and returns its lowercase hex BLAKE3 digest.
+/// Uploads a blob using `client` via a replicated `put` call and returns its lowercase hex BLAKE3
+/// digest.
 pub async fn put_with_client<T: CanisterTransport>(
     client: &BlobsClient<T>,
     params: &BlobPutParams,
 ) -> Result<String> {
     let payload = load_put_payload(params)?;
-    let hash = if params.force {
-        client.put(&payload).await?
-    } else {
-        client.ensure_put(&payload).await?
-    };
+    let hash = client.put(&payload).await?;
     Ok(hex::encode(hash))
 }
 
@@ -223,7 +220,6 @@ mod tests {
             hex: Some(hex::encode(&payload)),
             tx: None,
             chain: Chain::Bitcoin,
-            force: false,
             blobs: BlobsParams::default(),
             ic: IcEndpointParams::default(),
             identity: OptionalIdentityParams::default(),
@@ -273,7 +269,6 @@ mod tests {
             hex: None,
             tx: Some(ext_json),
             chain: Chain::Bitcoin,
-            force: false,
             blobs: BlobsParams::default(),
             ic: IcEndpointParams::default(),
             identity: OptionalIdentityParams::default(),

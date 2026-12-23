@@ -662,10 +662,6 @@ pub struct BlobPutParams {
     #[arg(long, default_value = "bitcoin")]
     pub chain: Chain,
 
-    /// Always invoke `put` instead of checking `has` first.
-    #[arg(long, default_value_t = false)]
-    pub force: bool,
-
     /// `charms_blobs` canister and cycle overrides.
     #[command(flatten)]
     pub blobs: BlobsParams,
@@ -726,7 +722,7 @@ pub enum BlobCommands {
     Put(#[command(flatten)] BlobPutParams),
     /// Fetch a blob by its 32-byte BLAKE3 digest and verify its hash.
     Get(#[command(flatten)] BlobGetParams),
-    /// Check whether a 32-byte BLAKE3 digest is stored in `charms_blobs`.
+    /// Check whether a 32-byte BLAKE3 digest is stored in `charms_blobs` (uncertified IC query).
     Has(#[command(flatten)] BlobHasParams),
 }
 
