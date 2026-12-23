@@ -7,7 +7,7 @@ It is its own Cargo workspace isolated from `scrolls/Cargo.toml` so `wasm32-unkn
 ## How It Works
 
 - **Cron Trigger (`*/5 * * * *`)**: On every 5-minute tick, calls `tip()` on each enabled canister via replicated Internet Computer HTTP API calls (`/api/v3/canister/{id}/call` with `/api/v2/canister/{id}/read_state` polling on HTTP `202 Accepted`), fetches missing raw headers from the configured upstream source, and submits them in bounded batches via `submit_headers`.
-- **IC certificate verification**: Every `tip()` and `submit_headers()` certificate is verified in Wasm using BLS12-381 (`ic-verify-bls-signature`) against the hardcoded IC mainnet root public key, including subnet delegation, canister ID range checks (sharded and legacy formats), and `/time` freshness within 5 minutes.
+- **IC certificate verification**: Every `tip()` and `submit_headers()` certificate is parsed with `ic-cbor` and verified in Wasm with `ic-certificate-verification` and `ic-certification` against the hardcoded IC mainnet root public key (`IC_MAINNET_ROOT_KEY_DER`), checking BLS12-381 signatures, single-level subnet delegation, canister ID range authorization (sharded and legacy formats), and response certificate `/time` freshness within ±5 minutes (matching `ic-certificate-verification`, delegation `/time` is not checked).
 - **Read-only HTTP endpoints**:
   - `GET /health`: returns JSON tip/lag/freshness status for all chains (`200` when every enabled chain is reachable and fresh within 7,200 seconds; `503` otherwise).
   - `GET /status`: returns the same JSON payload with HTTP `200`.
