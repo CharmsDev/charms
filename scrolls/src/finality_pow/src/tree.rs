@@ -801,6 +801,11 @@ impl<S: HeaderStore> HeaderTree<S> {
     ) -> anyhow::Result<u32> {
         let h0 = self.checkpoint.height;
         if target_height < h0 {
+            ensure!(
+                target_height + 1 == h0,
+                "pre-checkpoint ancestor lookup at height {target_height} failed: only h0 - 1 ({}) can be served from checkpoint.retarget_ref_time; an earlier height indicates a non-boundary checkpoint or invalid lookup",
+                h0.saturating_sub(1),
+            );
             return Ok(self.checkpoint.retarget_ref_time);
         }
 
@@ -958,6 +963,43 @@ impl<S: HeaderStore> HeaderTree<S> {
         for (height, hash) in to_remove {
             overlay.remove_side_block(height, hash);
             overlay.remove_header(&hash);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::{LITECOIN_MAINNET, LITECOIN_MAINNET_CHECKPOINT};
+
+    #[test]
+    fn ancestor_time_on_branch_serves_only_h0_minus_1_from_checkpoint_retarget_ref_time() {
+        let cp = LITECOIN_MAINNET_CHECKPOINT;
+        let tree = HeaderTree::new(LITECOIN_MAINNET, cp, InMemoryStore::new()).unwrap();
+        let h0 = cp.height;
+        let h0_hash = cp.expected_hash;
+        let h0_rec = tree.get_header(&h0_hash).unwrap();
+        let overlay = StagedDiff::new((h0_hash, h0));
+
+        assert_eq!(
+            tree.ancestor_time_on_branch(&overlay, h0_hash, h0_rec, h0 - 1)
+                .unwrap(),
+            cp.retarget_ref_time
+        );
+
+        for invalid_height in [h0 - 2, 0] {
+            let err = tree
+                .ancestor_time_on_branch(&overlay, h0_hash, h0_rec, invalid_height)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("only h0 - 1") && err.contains("checkpoint.retarget_ref_time"),
+                "unexpected error for height {invalid_height}: {err}"
+            );
+            assert!(
+                err.contains("non-boundary checkpoint") && err.contains("invalid lookup"),
+                "unexpected error for height {invalid_height}: {err}"
+            );
         }
     }
 }

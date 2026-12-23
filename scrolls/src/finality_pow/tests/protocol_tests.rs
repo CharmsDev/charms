@@ -1601,3 +1601,48 @@ fn side_branch_retarget_uses_side_branch_ancestors_not_canonical() {
     assert_eq!(tree.tip_info().height, 48);
     assert_eq!(tree.tip_info().hash, right_48.block_hash().to_vec());
 }
+
+#[test]
+fn non_boundary_checkpoint_retarget_rejects_pre_checkpoint_lookup_before_h0_minus_1() {
+    let interval = 6u64;
+    let target_timespan = 600u64;
+    let pow_limit = pow_limit_from_compact(0x207f_ffff);
+    let bits = 0x1e7f_ffff;
+    let base_time = 1_700_000_000u32;
+
+    // Non-boundary checkpoint at height 62 (62 % 6 != 0): retarget at height 66 needs h - 6 = 60 < h0 - 1 (61).
+    let cp = synthetic_checkpoint(62, base_time, bits, 100);
+    let spec = synthetic_spec(
+        PowRule::Sha256d,
+        RetargetRule::Bitcoin {
+            interval,
+            target_timespan,
+        },
+        2,
+        8,
+        20,
+    );
+    let mut tree = HeaderTree::new(spec, cp, InMemoryStore::new()).unwrap();
+
+    let mut prev = cp.expected_hash;
+    let mut last_time = base_time;
+    for h in 63..=65u64 {
+        last_time += 100;
+        let hdr = mine_sha256d_header(prev, [h as u8; 32], last_time, bits, pow_limit);
+        tree.submit_headers(&[&hdr.raw], u64::from(last_time))
+            .unwrap();
+        prev = hdr.block_hash();
+    }
+
+    let hdr_66 = mine_sha256d_header(prev, [66u8; 32], last_time + 100, bits, pow_limit);
+    let err = tree
+        .submit_headers(&[&hdr_66.raw], u64::from(last_time + 100))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("only h0 - 1")
+            && err.contains("checkpoint.retarget_ref_time")
+            && err.contains("non-boundary checkpoint"),
+        "expected non-boundary checkpoint rejection, got: {err}"
+    );
+}
