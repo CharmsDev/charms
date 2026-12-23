@@ -5,22 +5,81 @@ use super::{
     request::ProveRequest,
     validate::{ensure_hosted_tx_builds, validate_prove_request, validate_request_structure},
 };
-use crate::tx::{
-    bitcoin_tx,
-    cardano_tx::{self, V16Cardano},
-    scrolls_bitcoin,
+use crate::{
+    blobs::BlobsClient,
+    finality::{PowFinalityBundle, PowFinalityClient},
+    ic::{BlobHttpTransport, CanisterTransport},
+    tx::{
+        bitcoin_tx,
+        cardano_tx::{self, V16Cardano},
+        scrolls_bitcoin,
+    },
 };
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use charms_client::{
-    NormalizedSpell, SpellProverInput, attested_pins,
+    NormalizedSpell, SpellProverInput, VerificationPins, attested_pins,
     bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx},
     cardano_tx::CardanoTx,
     ethereum_tx::{hosting_chain, record_with_proof},
     scrolls::is_coinbase_hosted_spell,
     tx::{Chain, Tx, by_txid},
 };
-use charms_data::{AppInput, util};
+use charms_data::{AppInput, TxId, util};
 use cml_chain::address::Address;
+use std::collections::BTreeMap;
+
+/// Optional off-chain blob and PoW finality services wired around spell proving and verification.
+pub struct UtxoServices<'a, B, F> {
+    /// `charms_blobs` client for reading missing `prev_txs` off-chain spell blobs and publishing
+    /// newly proven UTXO spell blobs.
+    pub blobs: Option<&'a BlobsClient<B>>,
+    /// PoW finality client for submitting headers and fetching Falcon-1024 certificates.
+    pub finality: Option<&'a PowFinalityClient<F>>,
+    /// Per-`TxId` block inclusion proofs (and optional headers) to certify on UTXO `prev_txs`.
+    pub finality_proofs: BTreeMap<TxId, PowFinalityBundle>,
+    /// When true, uploads newly proven UTXO transactions' off-chain spell CBOR to `charms_blobs`.
+    pub publish_blobs: bool,
+}
+
+impl<B, F> Default for UtxoServices<'_, B, F> {
+    fn default() -> Self {
+        Self {
+            blobs: None,
+            finality: None,
+            finality_proofs: BTreeMap::new(),
+            publish_blobs: false,
+        }
+    }
+}
+
+/// Hydrates UTXO `prev_txs` with missing off-chain spell blobs from `charms_blobs` and Falcon-1024
+/// finality certificates from PoW finality canisters.
+pub async fn hydrate_prev_txs<B, F>(
+    mut prev_txs: Vec<Tx>,
+    blobs: Option<&BlobsClient<B>>,
+    finality: Option<&PowFinalityClient<F>>,
+    finality_proofs: &BTreeMap<TxId, PowFinalityBundle>,
+    pins: Option<&VerificationPins>,
+) -> anyhow::Result<Vec<Tx>>
+where
+    B: CanisterTransport + BlobHttpTransport,
+    F: CanisterTransport,
+{
+    if let Some(blobs) = blobs
+        && blobs.config().is_read_configured()
+    {
+        prev_txs = blobs.fetch_prev_tx_spells(prev_txs).await?;
+    }
+    if !finality_proofs.is_empty() {
+        let finality = finality.ok_or_else(|| {
+            anyhow!("finality_proofs were provided without a configured PoW finality client")
+        })?;
+        prev_txs = finality
+            .attach_prev_tx_finality(prev_txs, finality_proofs, pins)
+            .await?;
+    }
+    Ok(prev_txs)
+}
 
 /// Validates a [`ProveRequest`], proves it on teeVM, and builds the chain transactions.
 pub struct ProveSpellTxImpl<T> {
@@ -32,6 +91,54 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
     /// A prover that uses `prover` for teeVM calls.
     pub fn new(prover: TeeVmSpellProver<T>) -> Self {
         Self { prover }
+    }
+
+    /// Hydrates UTXO `prev_txs` (off-chain spell blobs and PoW finality certificates), proves the
+    /// spell on teeVM, and optionally publishes newly created UTXO spell blobs to `charms_blobs`.
+    pub async fn prove_spell_tx_with_services<B, F>(
+        &self,
+        mut prove_request: ProveRequest,
+        services: &UtxoServices<'_, B, F>,
+    ) -> anyhow::Result<Vec<Tx>>
+    where
+        B: CanisterTransport + BlobHttpTransport,
+        F: CanisterTransport,
+    {
+        if services.publish_blobs
+            && matches!(
+                prove_request.chain,
+                Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin
+            )
+        {
+            let blobs = services.blobs.ok_or_else(|| {
+                anyhow!("publish_blobs requires a configured charms_blobs client")
+            })?;
+            ensure!(
+                blobs.config().is_write_configured(),
+                "publish_blobs requires CHARMS_BLOBS_CANISTER (or --blobs-canister)"
+            );
+        }
+
+        let pins = self.prover.verification_pins();
+        validate_request_structure(&mut prove_request, &pins)?;
+        prove_request.prev_txs = hydrate_prev_txs(
+            prove_request.prev_txs,
+            services.blobs,
+            services.finality,
+            &services.finality_proofs,
+            Some(&pins),
+        )
+        .await?;
+
+        let txs = self.prove_spell_tx(prove_request).await?;
+        if services.publish_blobs
+            && let Some(blobs) = services.blobs
+        {
+            for tx in &txs {
+                blobs.store_utxo_spell(tx).await?;
+            }
+        }
+        Ok(txs)
     }
 
     /// Validates `prove_request`, proves the spell, and returns the unsigned chain transactions.
@@ -222,13 +329,20 @@ pub fn is_teevm_failure(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::spell::prove::{
-        test_transport::{FakeTeeVm, pins, prover},
-        verify_bip340,
-    };
     use crate::tx::bitcoin_tx::{
         CHANGE_OUTPUT_WEIGHT_UNITS, KEY_PATH_WITNESS_WEIGHT_UNITS, LEGACY_P2PKH_INPUT_WEIGHT_UNITS,
         prevout,
+    };
+    use crate::{
+        blobs::{BlobsClient, BlobsConfig, test_support::FakeBlobsTransport},
+        finality::{
+            PowFinalityBundle, PowFinalityClient, PowFinalityConfig,
+            test_support::FakeFinalityTransport,
+        },
+        spell::prove::{
+            test_transport::{FakeTeeVm, pins, prover},
+            verify_bip340,
+        },
     };
     use bitcoin::{
         Amount, CompressedPublicKey, FeeRate, Network, OutPoint, PubkeyHash, ScriptBuf, TxIn,
@@ -237,6 +351,9 @@ pub(crate) mod tests {
         script::{Builder, Instruction},
         secp256k1::{Keypair, Message, Secp256k1, SecretKey, ecdsa},
     };
+    use candid::Principal;
+    use charms_client::attestation::FALCON_1024_SIG_LEN;
+    use charms_client::{BeamSource, bitcoin_tx::LitecoinTx, utxo_id_hash_with_nonce};
     use charms_client::{
         NormalizedCharms, NormalizedSpell, VerificationPins,
         bitcoin_tx::{DogecoinTx, spell_commitment_op_return},
@@ -253,7 +370,6 @@ pub(crate) mod tests {
     use charms_data::{
         App, AppSignature, B32, Data, NativeOutput, TOKEN, TxId, UtxoId, VersionedApp,
     };
-    use charms_client::attestation::FALCON_1024_SIG_LEN;
     use cml_chain::{
         Value,
         address::EnterpriseAddress,
@@ -1363,5 +1479,310 @@ app_public_inputs: {}
         scroll_req.fee_rate = 1.0;
         let err = prover.prove_spell_tx(scroll_req).await.unwrap_err();
         assert_eq!(err.to_string(), "SCROLLS_DOGECOIN_VK is not pinned");
+    }
+
+    #[tokio::test]
+    async fn end_to_end_utxo_blobs_and_pow_finality_support_cross_chain_beam_claims() {
+        let blobs_id = Principal::from_slice(&[0x70; 10]);
+        let btc_fin = Principal::from_slice(&[0x71; 10]);
+        let ltc_fin = Principal::from_slice(&[0x72; 10]);
+        let doge_fin = Principal::from_slice(&[0x73; 10]);
+
+        let blobs_transport = FakeBlobsTransport::new(blobs_id);
+        let blobs_client = BlobsClient::new(
+            &blobs_transport,
+            BlobsConfig::default().with_canister_id(Some(blobs_id)),
+        );
+
+        let finality_transport = FakeFinalityTransport::new(btc_fin, ltc_fin, doge_fin);
+        let finality_client = PowFinalityClient::new(
+            &finality_transport,
+            PowFinalityConfig::default()
+                .with_canister_for(Chain::Bitcoin, Some(btc_fin))
+                .unwrap()
+                .with_canister_for(Chain::Litecoin, Some(ltc_fin))
+                .unwrap()
+                .with_canister_for(Chain::Dogecoin, Some(doge_fin))
+                .unwrap(),
+        );
+
+        let mut deployment = pins();
+        deployment.bitcoin_finality_vkey = Some(finality_transport.vkey(Chain::Bitcoin));
+        deployment.litecoin_finality_vkey = Some(finality_transport.vkey(Chain::Litecoin));
+        deployment.dogecoin_finality_vkey = Some(finality_transport.vkey(Chain::Dogecoin));
+        let vpins = VerificationPins::from_deployment_pins(&deployment);
+
+        let prover = ProveSpellTxImpl::new(
+            TeeVmSpellProver::new(
+                FakeTeeVm::new(deployment.teevm_canister_id()),
+                deployment.clone(),
+            )
+            .with_test_attestation_key(
+                crate::spell::prove::test_transport::falcon_keypair()
+                    .1
+                    .clone(),
+            ),
+        );
+
+        // Exercise all three UTXO chains as finality-certified beam sources -> destination UTXO chain.
+        let ltc_change = {
+            let mut payload = vec![48u8];
+            payload.extend_from_slice(&[0x55; 20]);
+            base58ck::encode_check(&payload)
+        };
+        let btc_change = bitcoin::Address::from_script(&p2wpkh(0x56), Network::Regtest)
+            .unwrap()
+            .to_string();
+
+        for (source_chain, dest_chain, source_change, dest_change, source_spk, dest_spk) in [
+            (
+                Chain::Bitcoin,
+                Chain::Litecoin,
+                btc_change.clone(),
+                ltc_change.clone(),
+                p2wpkh(0x11),
+                p2wpkh(0x12),
+            ),
+            (
+                Chain::Litecoin,
+                Chain::Dogecoin,
+                ltc_change.clone(),
+                doge_change_address(0x57),
+                p2wpkh(0x13),
+                doge_p2pkh(0x14),
+            ),
+            (
+                Chain::Dogecoin,
+                Chain::Bitcoin,
+                doge_change_address(0x58),
+                btc_change.clone(),
+                doge_p2pkh(0x15),
+                p2wpkh(0x16),
+            ),
+        ] {
+            let wrap_simple = |chain: Chain, inner: bitcoin::Transaction| match chain {
+                Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::Simple(inner)),
+                Chain::Litecoin => Tx::Litecoin(LitecoinTx::Simple(inner)),
+                Chain::Dogecoin => Tx::Dogecoin(DogecoinTx::Simple(inner)),
+                _ => unreachable!(),
+            };
+
+            // Destination funding UTXO whose UtxoId anchors the beam hash.
+            let dest_funding = wrap_simple(
+                dest_chain,
+                bitcoin::Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![spending([0x81; 32], 0)],
+                    output: vec![TxOut {
+                        value: Amount::from_sat(30_000_000),
+                        script_pubkey: dest_spk.clone(),
+                    }],
+                },
+            );
+            let claim_utxo = UtxoId(dest_funding.tx_id(), 0);
+            let dest_hash = utxo_id_hash_with_nonce(&claim_utxo, None);
+
+            // Source funding UTXO + source v16 beam-out spell, published to charms_blobs.
+            let source_funding = wrap_simple(
+                source_chain,
+                bitcoin::Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: vec![spending([0x82; 32], 0)],
+                    output: vec![TxOut {
+                        value: Amount::from_sat(30_000_000),
+                        script_pubkey: source_spk.clone(),
+                    }],
+                },
+            );
+            let mut beam_out_spell = NormalizedSpell::default();
+            beam_out_spell.tx.ins = Some(vec![UtxoId(source_funding.tx_id(), 0)]);
+            beam_out_spell.tx.outs = vec![NormalizedCharms::new()];
+            beam_out_spell.tx.beamed_outs = Some(BTreeMap::from([(0, dest_hash)]));
+            beam_out_spell.tx.coins = Some(vec![NativeOutput {
+                amount: 10_000_000,
+                dest: source_spk.to_bytes(),
+                content: None,
+            }]);
+            let mut beam_out_req = request(beam_out_spell, vec![source_funding], source_chain);
+            beam_out_req.change_address = source_change;
+            beam_out_req.fee_rate = 10.0;
+
+            let publish_services = UtxoServices::<_, FakeFinalityTransport> {
+                blobs: Some(&blobs_client),
+                finality: None,
+                finality_proofs: BTreeMap::new(),
+                publish_blobs: true,
+            };
+            let [source_proven] = prover
+                .prove_spell_tx_with_services(beam_out_req, &publish_services)
+                .await
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let source_commitment = source_proven.utxo_spell_commitment().unwrap();
+            assert!(blobs_client.has(&source_commitment).await.unwrap());
+
+            // Strip off-chain spell & finality down to bare on-chain transaction bytes.
+            let bare_source = wrap_simple(
+                source_chain,
+                bitcoin::consensus::deserialize(&source_proven.utxo_consensus_bytes().unwrap())
+                    .unwrap(),
+            );
+            assert!(bare_source.utxo_spell_bytes().is_none());
+            assert!(!bare_source.proven_final_with_pins(&vpins));
+
+            // Claim on dest_chain: hydrate bare_source spell from charms_blobs + fetch Falcon finality cert.
+            let mut claim_spell = NormalizedSpell::default();
+            claim_spell.tx.ins = Some(vec![claim_utxo]);
+            claim_spell.tx.outs = vec![NormalizedCharms::new()];
+            claim_spell.tx.coins = Some(vec![NativeOutput {
+                amount: 10_000_000,
+                dest: dest_spk.to_bytes(),
+                content: None,
+            }]);
+            let mut claim_req = request(
+                claim_spell,
+                vec![dest_funding.clone(), bare_source.clone()],
+                dest_chain,
+            );
+            claim_req.tx_ins_beamed_source_utxos =
+                BTreeMap::from([(0, BeamSource(UtxoId(bare_source.tx_id(), 0), None))]);
+            claim_req.change_address = dest_change;
+            claim_req.fee_rate = 10.0;
+
+            // Without finality proof, beam claim fails before reaching teeVM.
+            let no_finality_services = UtxoServices::<_, FakeFinalityTransport> {
+                blobs: Some(&blobs_client),
+                finality: None,
+                finality_proofs: BTreeMap::new(),
+                publish_blobs: false,
+            };
+            assert!(
+                prover
+                    .prove_spell_tx_with_services(
+                        ProveRequest {
+                            spell: claim_req.spell.clone(),
+                            app_private_inputs: BTreeMap::new(),
+                            tx_ins_beamed_source_utxos: claim_req
+                                .tx_ins_beamed_source_utxos
+                                .clone(),
+                            binaries: BTreeMap::new(),
+                            app_signatures: BTreeMap::new(),
+                            prev_txs: vec![dest_funding, bare_source.clone()],
+                            change_address: claim_req.change_address.clone(),
+                            fee_rate: claim_req.fee_rate,
+                            chain: dest_chain,
+                            collateral_utxo: None,
+                        },
+                        &no_finality_services,
+                    )
+                    .await
+                    .is_err()
+            );
+
+            // With blobs + PoW finality services, claim proves end to end and publishes its own blob.
+            let claim_services = UtxoServices {
+                blobs: Some(&blobs_client),
+                finality: Some(&finality_client),
+                finality_proofs: BTreeMap::from([(
+                    bare_source.tx_id(),
+                    PowFinalityBundle {
+                        block_hash: [0x99; 32],
+                        merkle_branch: vec![[0x88; 32]],
+                        tx_index: 2,
+                        headers: vec![vec![0u8; 80]],
+                    },
+                )]),
+                publish_blobs: true,
+            };
+            let [claimed] = prover
+                .prove_spell_tx_with_services(claim_req, &claim_services)
+                .await
+                .unwrap()
+                .try_into()
+                .unwrap();
+
+            // Bare claimed tx hydrates from charms_blobs and verifies cleanly under deployment pins.
+            let bare_claimed = wrap_simple(
+                dest_chain,
+                bitcoin::consensus::deserialize(&claimed.utxo_consensus_bytes().unwrap()).unwrap(),
+            );
+            let hydrated_claimed = blobs_client.fetch_utxo_spell(bare_claimed).await.unwrap();
+            hydrated_claimed
+                .extract_and_verify_spell_with_pins(&SPELL_VK, &vpins)
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_request_rejects_before_fetching_blobs_or_spending_finality_cycles() {
+        let blobs_id = Principal::from_slice(&[0x74; 10]);
+        let btc_fin = Principal::from_slice(&[0x75; 10]);
+        let ltc_fin = Principal::from_slice(&[0x76; 10]);
+        let doge_fin = Principal::from_slice(&[0x77; 10]);
+
+        let blobs_transport = FakeBlobsTransport::new(blobs_id);
+        let blobs_client = BlobsClient::new(
+            &blobs_transport,
+            BlobsConfig::default().with_canister_id(Some(blobs_id)),
+        );
+        let finality_transport = FakeFinalityTransport::new(btc_fin, ltc_fin, doge_fin);
+        let finality_client = PowFinalityClient::new(
+            &finality_transport,
+            PowFinalityConfig::default()
+                .with_canister_for(Chain::Bitcoin, Some(btc_fin))
+                .unwrap(),
+        );
+
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![spending([0x91; 32], 0)],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: p2wpkh(1),
+            }],
+        }));
+        let dup_utxo = UtxoId(prev.tx_id(), 0);
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![dup_utxo.clone(), dup_utxo]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+        spell.tx.coins = Some(vec![NativeOutput {
+            amount: 10_000,
+            dest: p2wpkh(2).to_bytes(),
+            content: None,
+        }]);
+        let mut req = request(spell, vec![prev.clone()], Chain::Bitcoin);
+        req.change_address = bitcoin::Address::from_script(&p2wpkh(3), Network::Regtest)
+            .unwrap()
+            .to_string();
+
+        let services = UtxoServices {
+            blobs: Some(&blobs_client),
+            finality: Some(&finality_client),
+            finality_proofs: BTreeMap::from([(
+                prev.tx_id(),
+                PowFinalityBundle {
+                    block_hash: [0xaa; 32],
+                    merkle_branch: vec![],
+                    tx_index: 0,
+                    headers: vec![vec![0u8; 80]],
+                },
+            )]),
+            publish_blobs: true,
+        };
+
+        let prover = prove_spell_tx();
+        let err = prover
+            .prove_spell_tx_with_services(req, &services)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        assert!(blobs_transport.calls.lock().unwrap().is_empty());
+        assert!(finality_transport.submitted_batches.lock().unwrap().is_empty());
+        assert!(finality_transport.certified_txids.lock().unwrap().is_empty());
+        assert!(prover.prover.transport.calls.lock().unwrap().is_empty());
     }
 }

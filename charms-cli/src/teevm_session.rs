@@ -14,6 +14,8 @@ use anyhow::bail;
 ))]
 use candid::Principal;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use charms::ic::{IcClientConfig, wasi::WasiIcTransport};
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use charms::session::SessionTransport;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use charms::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
@@ -109,13 +111,40 @@ pub fn pins_for_canister(
     Ok(pins)
 }
 
+/// Resolves the IC HTTP URL for `Session::open`: explicit `--ic-url`, else `CHARMS_IC_URL`,
+/// else `https://ic0.app`.
+#[cfg(any(
+    test,
+    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+))]
+pub fn resolve_test_ic_url(
+    cli_url: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> String {
+    cli_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            env("CHARMS_IC_URL")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "https://ic0.app".into())
+}
+
 /// Builds a `Session::open` config for `canister_id`.
 ///
-/// `CHARMS_IC_URL` defaults to `https://ic0.app`. `CHARMS_TEVM_LEDGER` defaults to the
-/// mainnet credit ledger. An empty `CHARMS_IC_ROOT_KEY` uses the mainnet root key.
+/// `ic_url` takes precedence over `CHARMS_IC_URL` (defaulting to `https://ic0.app`).
+/// `CHARMS_TEVM_LEDGER` defaults to the mainnet credit ledger. An empty `CHARMS_IC_ROOT_KEY` uses
+/// the mainnet root key.
 #[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
-pub fn test_config(identity: Identity, canister_id: String) -> anyhow::Result<Config> {
-    let url = std::env::var("CHARMS_IC_URL").unwrap_or_else(|_| "https://ic0.app".into());
+pub fn test_config(
+    identity: Identity,
+    canister_id: String,
+    ic_url: Option<&str>,
+) -> anyhow::Result<Config> {
+    let url = resolve_test_ic_url(ic_url, |name| std::env::var(name).ok());
     let ledger_id = std::env::var("CHARMS_TEVM_LEDGER")
         .unwrap_or_else(|_| "thdmq-qqaaa-aaaay-aae4a-cai".into());
     let root_key = match std::env::var("CHARMS_IC_ROOT_KEY") {
@@ -149,6 +178,25 @@ pub fn identity_from_pem_file(path: &std::path::Path) -> anyhow::Result<Identity
     PemIdentity::from_pem(&pem)
         .map_err(|e| anyhow!("{}: {e}", path.display()))?
         .identity()
+}
+
+/// Reads `path` when provided, or returns [`Identity::anonymous`] for free queries and
+/// permissionless updates.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn optional_identity_from_pem_file(path: Option<&std::path::Path>) -> anyhow::Result<Identity> {
+    match path {
+        Some(path) => identity_from_pem_file(path),
+        None => Ok(Identity::anonymous()),
+    }
+}
+
+/// Builds a WASI P3 IC HTTP transport from `config` and `identity`.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn wasi_ic_transport(
+    config: &IcClientConfig,
+    identity: Identity,
+) -> anyhow::Result<WasiIcTransport> {
+    WasiIcTransport::from_config(config, identity)
 }
 
 #[cfg(test)]
@@ -241,5 +289,20 @@ mod tests {
             pins.teevm_canister_id(),
             V16DeploymentPins::default().teevm_canister_id()
         );
+    }
+
+    #[test]
+    fn resolve_test_ic_url_prefers_cli_flag_over_env_and_default() {
+        assert_eq!(
+            resolve_test_ic_url(Some("http://127.0.0.1:4943"), |_| {
+                Some("https://env.example".into())
+            }),
+            "http://127.0.0.1:4943"
+        );
+        assert_eq!(
+            resolve_test_ic_url(None, |_| Some("https://env.example".into())),
+            "https://env.example"
+        );
+        assert_eq!(resolve_test_ic_url(None, |_| None), "https://ic0.app");
     }
 }
