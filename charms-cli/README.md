@@ -14,7 +14,7 @@ cargo build --locked --profile=test --target wasm32-wasip3 -p charms-cli --featu
 v16 UTXO transactions commit to their CBOR `(NormalizedSpell, Proof)` payload with a 32-byte BLAKE3 digest in `OP_RETURN` and carry Falcon-1024 finality certificates in `UtxoTx::Extended.finality`.
 
 - `charms blob put | get | has` writes, fetches, and checks BLAKE3-indexed blobs against `charms_blobs`.
-- `charms finality tip | vkey | submit-headers | certify` queries PoW finality canisters, submits block headers, and attaches Falcon-1024 finality certificates to UTXO transactions across Bitcoin, Litecoin, and the third UTXO chain.
+- `charms finality tip | vkey | submit-headers | certify` queries PoW finality canisters, submits block headers, and attaches Falcon-1024 finality certificates to UTXO transactions across Bitcoin, Litecoin, and the third UTXO chain. `finality tip` and `finality vkey` are uncertified IC queries; always compare `finality vkey` output against the deployment's pinned finality key rather than trusting the query response directly.
 - `charms spell prove` hydrates missing off-chain spells on commitment-backed `prev_txs` when a `charms_blobs` endpoint is configured, fetches and attaches PoW finality certificates via `--finality-proofs <PATH>`, and uploads newly built UTXO spell blobs when `--publish-blobs` is passed.
 - `charms spell check` and `charms tx show-spell` hydrate missing off-chain spell blobs automatically when a `charms_blobs` endpoint is configured (`spell check` also accepts `--finality-proofs <PATH>`).
 

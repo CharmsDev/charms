@@ -845,9 +845,10 @@ pub struct FinalityCertifyParams {
 /// `charms finality` subcommands.
 #[derive(Subcommand)]
 pub enum FinalityCommands {
-    /// Query the canonical header-tree tip of a PoW finality canister.
+    /// Query the canonical header-tree tip of a PoW finality canister (uncertified IC query).
     Tip(#[command(flatten)] FinalityTipParams),
-    /// Query the Falcon-1024 verifying key of a PoW finality canister.
+    /// Query the Falcon-1024 verifying key of a PoW finality canister (uncertified IC query;
+    /// compare the output against the pinned finality key before trusting it).
     Vkey(#[command(flatten)] FinalityVkeyParams),
     /// Permissionlessly submit wire block headers to a PoW finality canister.
     SubmitHeaders(#[command(flatten)] FinalitySubmitHeadersParams),

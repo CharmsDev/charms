@@ -317,6 +317,9 @@ impl<T> PowFinalityClient<T> {
 
 impl<T: CanisterTransport> PowFinalityClient<T> {
     /// Queries the canonical header-tree tip of the finality canister for `chain`.
+    ///
+    /// This is an uncertified IC query for operational inspection only; do not rely on it as
+    /// consensus-certified state.
     pub async fn tip(&self, chain: Chain) -> anyhow::Result<TipInfo> {
         let canister = self.config.canister_for(chain)?;
         let arg = candid::encode_args(()).context("encoding finality::tip argument")?;
@@ -336,6 +339,9 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
     }
 
     /// Queries and validates the 1,793-byte Falcon-1024 verifying key of `chain`'s finality canister.
+    ///
+    /// This is an uncertified IC query; callers must compare the returned key against the
+    /// deployment's pinned finality verifying key rather than trusting the query response directly.
     pub async fn vkey(&self, chain: Chain) -> anyhow::Result<Vec<u8>> {
         let canister = self.config.canister_for(chain)?;
         let arg = candid::encode_args(()).context("encoding finality::vkey argument")?;
