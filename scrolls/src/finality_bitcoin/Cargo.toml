@@ -9,13 +9,15 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [dependencies]
-anyhow = { version = "1.0.105" }
-bitcoin = { version = "0.32" }
 candid = { version = "0.10.42" }
 charms-client = { version = "16.0.0", path = "../../../charms-client", default-features = false }
 finality_falcon = { path = "../finality_falcon" }
 finality_pow = { path = "../finality_pow" }
 hex = { version = "0.4.3" }
 ic-cdk = { version = "0.20.4" }
-serde = { version = "1.0.230", features = ["derive"] }
+ic-stable-structures = "0.7.2"
 serde_bytes = "0.11"
+
+[dev-dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157" }

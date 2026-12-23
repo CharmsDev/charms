@@ -64,6 +64,13 @@ canisters:
         package: finality_litecoin
         candid: src/finality_litecoin/finality_litecoin.did
 
+  - name: finality_dogecoin
+    recipe:
+      type: "@dfinity/rust@v3.2.0"
+      configuration:
+        package: finality_dogecoin
+        candid: src/finality_dogecoin/finality_dogecoin.did
+
   - name: finality_cardano
     recipe:
       type: "@dfinity/rust@v3.2.0"

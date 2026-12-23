@@ -10,6 +10,7 @@ members = [
     "src/finality_falcon",
     "src/finality_bitcoin",
     "src/finality_litecoin",
+    "src/finality_dogecoin",
     "src/finality_cardano",
 ]
 resolver = "2"

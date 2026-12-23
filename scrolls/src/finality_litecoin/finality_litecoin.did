@@ -1,13 +1,20 @@
-// Falcon-1024 signature over `litecoin_finality_message(txid, block_height)`.
-type FinalityCert = record { signature : blob; block_height : nat64 };
-// Consensus-encoded Litecoin data proving `tx` final: `coinbase_proof` places `coinbase_tx`
-// first in the block `tx_proof` places `tx` in, and `headers` extend that block.
+// Falcon-1024 finality certificate returned by `certify_final`.
+type FinalityCert = record {
+  // 1,280-byte hedged Falcon-1024 signature over the chain's finality message digest.
+  signature : blob;
+  // Height of the finalized canonical block containing the transaction.
+  block_height : nat64;
+};
+// Input to `certify_final` across all PoW finality canisters.
 type FinalityProof = record {
+  // Consensus-encoded raw transaction bytes.
   tx : blob;
-  tx_proof : blob;
-  coinbase_proof : blob;
-  headers : vec blob;
-  coinbase_tx : blob;
+  // Zero-based transaction index within the block.
+  tx_index : nat32;
+  // Canonical block hash (32 bytes, internal byte order).
+  block_hash : blob;
+  // Sibling 32-byte Merkle branch hashes from leaf to root (internal byte order).
+  merkle_branch : vec blob;
 };
 type HedgeError = variant {
   NotReady;
@@ -25,11 +32,34 @@ type InitArgs = record {
 type Result = variant { Ok : FinalityCert; Err : text };
 type Result_1 = variant { Ok : HedgeStatus; Err : HedgeError };
 type Result_2 = variant { Ok : blob; Err : HedgeError };
-type Result_3 = variant { Ok : text; Err : text };
+type Result_3 = variant { Ok : SubmitHeadersResult; Err : text };
+type Result_4 = variant { Ok : text; Err : text };
+// Result returned by `submit_headers`.
+type SubmitHeadersResult = record {
+  // Canonical tip height after applying the batch.
+  tip_height : nat64;
+  // Canonical tip block hash (32 bytes, internal byte order) after applying the batch.
+  tip_hash : blob;
+  // Number of newly accepted headers in the batch (duplicates already in the tree are skipped).
+  accepted : nat32;
+};
+// Summary of the current canonical tip returned by `tip` queries.
+type TipInfo = record {
+  // Canonical tip height.
+  height : nat64;
+  // Cumulative chainwork from the checkpoint (32 bytes, big-endian).
+  chainwork : blob;
+  // Canonical tip block hash (32 bytes, internal byte order).
+  hash : blob;
+  // Canonical tip header timestamp (Unix seconds).
+  time : nat32;
+};
 service : (opt InitArgs) -> {
   certify_final : (FinalityProof) -> (Result);
   hedge_status : () -> (Result_1);
   provision : (blob) -> (Result_1);
   provisioning_key : () -> (Result_2);
-  vkey : () -> (Result_3) query;
+  submit_headers : (vec blob) -> (Result_3);
+  tip : () -> (TipInfo) query;
+  vkey : () -> (Result_4) query;
 }

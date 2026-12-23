@@ -1,62 +1,54 @@
 //! ICP canister that certifies Bitcoin transaction finality.
 //!
-//! `certify_final` checks Merkle inclusion, the BIP34 height, and accumulated header
-//! work, then signs the Bitcoin finality message with hedged Falcon-1024.
+//! Maintains a checkpointed, retarget-validated canonical Bitcoin header tree rooted at mainnet
+//! height 979,776. `submit_headers` permissionlessly extends the header tree, and `certify_final`
+//! checks tip freshness, hybrid depth/chainwork finality, and transaction Merkle inclusion before
+//! signing `SHA-256("charms/bitcoin/finality/v1" || txid || u64_be(height))` with hedged
+//! Falcon-1024.
 
 #![warn(missing_docs)]
 
-mod verify;
-
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use bitcoin::{MerkleBlock, Transaction, block::Header, consensus::deserialize, hashes::Hash};
-use candid::{CandidType, Deserialize};
 use charms_client::finality::bitcoin_finality_message;
 use finality_falcon::{
-    FinalityChain, FinalitySigner, HedgeStatusResult, InitArgs, ProvisionResult,
-    ProvisioningKeyResult, StableHedgeStore, schedule_warmup,
+    FIRST_APP_MEMORY_ID, FinalityChain, FinalitySigner, HedgeStatusResult, InitArgs,
+    ProvisionResult, ProvisioningKeyResult, StableHedgeStore, app_memory, schedule_warmup,
 };
+use finality_pow::{
+    BITCOIN_MAINNET, BITCOIN_MAINNET_CHECKPOINT, FinalityCert, FinalityProof, HeaderTree,
+    PURE_HEADER_LEN, StableHeaderStore, SubmitHeadersResult, TipInfo, check_batch_bounds,
+    check_proof_bounds,
+};
+use ic_stable_structures::memory_manager::MemoryId;
 use serde_bytes::ByteBuf;
-use verify::verify_bitcoin_finality;
 
 const FINALITY_CHAIN: FinalityChain = FinalityChain::Bitcoin;
 
-/// Compact target whose work is the Bitcoin proof-of-work finality threshold, about six
-/// mainnet blocks at `0x16507000`.
-const FINALITY_TARGET_BITS: u32 = 0x1650_7000;
-
-const MAX_HEADERS: usize = 256;
-const MAX_TX_BYTES: usize = 1_000_000;
-const MAX_PROOF_BYTES: usize = 512_000;
-const HEADER_BYTES: usize = 80;
+const MAX_HEADERS_PER_BATCH: usize = 256;
 #[cfg(not(test))]
 const VERIFY_CYCLES_FEE: u128 = 5_000_000_000;
 
 thread_local! {
     static SIGNER: Rc<FinalitySigner> = Rc::new(FinalitySigner::new());
+    static TREE: RefCell<HeaderTree<StableHeaderStore>> = RefCell::new(init_header_tree());
+}
+
+fn init_header_tree() -> HeaderTree<StableHeaderStore> {
+    let store = StableHeaderStore::init(
+        app_memory(MemoryId::new(FIRST_APP_MEMORY_ID)),
+        app_memory(MemoryId::new(FIRST_APP_MEMORY_ID + 1)),
+        app_memory(MemoryId::new(FIRST_APP_MEMORY_ID + 2)),
+        app_memory(MemoryId::new(FIRST_APP_MEMORY_ID + 3)),
+    );
+    HeaderTree::new(BITCOIN_MAINNET, BITCOIN_MAINNET_CHECKPOINT, store)
+        .unwrap_or_else(|e| panic!("failed to initialize Bitcoin header tree: {e}"))
 }
 
 fn signer() -> Rc<FinalitySigner> {
     SIGNER.with(Rc::clone)
-}
-
-/// Consensus-encoded Bitcoin data proving `tx` final: `coinbase_proof` places `coinbase_tx`
-/// first in the block `tx_proof` places `tx` in, and `headers` extend that block.
-#[derive(CandidType, Deserialize, Clone, Debug)]
-struct FinalityProof {
-    tx: Vec<u8>,
-    coinbase_tx: Vec<u8>,
-    coinbase_proof: Vec<u8>,
-    tx_proof: Vec<u8>,
-    headers: Vec<Vec<u8>>,
-}
-
-/// Falcon-1024 signature over `bitcoin_finality_message(txid, block_height)`.
-#[derive(CandidType, Deserialize, Clone, Debug)]
-struct FinalityCert {
-    block_height: u64,
-    signature: Vec<u8>,
 }
 
 #[ic_cdk::init]
@@ -64,6 +56,7 @@ fn init(args: Option<InitArgs>) {
     StableHedgeStore
         .init(args)
         .unwrap_or_else(|e| ic_cdk::trap(&e));
+    TREE.with(|_| {});
 }
 
 #[ic_cdk::post_upgrade]
@@ -71,6 +64,7 @@ fn post_upgrade(args: Option<InitArgs>) {
     StableHedgeStore
         .post_upgrade(args)
         .unwrap_or_else(|e| ic_cdk::trap(&e));
+    TREE.with(|_| {});
     if FinalitySigner::is_ready(&StableHedgeStore) {
         schedule_warmup(Duration::ZERO, || async {
             if !FinalitySigner::is_ready(&StableHedgeStore) {
@@ -112,11 +106,6 @@ fn hedge_status() -> HedgeStatusResult {
     FinalitySigner::hedge_status(&StableHedgeStore)
 }
 
-#[ic_cdk::update]
-async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
-    certify(&proof, FINALITY_TARGET_BITS).await
-}
-
 #[ic_cdk::query]
 fn vkey() -> Result<String, String> {
     let key_name = StableHedgeStore.vetkd_key_name();
@@ -125,74 +114,41 @@ fn vkey() -> Result<String, String> {
         .map(hex::encode)
 }
 
-async fn certify(
-    proof: &FinalityProof,
-    min_finality_target_bits: u32,
-) -> Result<FinalityCert, String> {
-    check_bounds(proof).map_err(|e| format!("Input error: {e}"))?;
+#[ic_cdk::query]
+fn tip() -> TipInfo {
+    TREE.with(|tree| tree.borrow().tip_info())
+}
+
+#[ic_cdk::update]
+fn submit_headers(headers: Vec<Vec<u8>>) -> Result<SubmitHeadersResult, String> {
+    check_batch_bounds(&headers, MAX_HEADERS_PER_BATCH, PURE_HEADER_LEN)
+        .map_err(|e| format!("Input error: {e}"))?;
+    let refs: Vec<&[u8]> = headers.iter().map(Vec::as_slice).collect();
+    let now = verifier_time();
+    TREE.with(|tree| tree.borrow_mut().submit_headers(&refs, now))
+        .map_err(|e| format!("Input error: {e}"))
+}
+
+#[ic_cdk::update]
+async fn certify_final(proof: FinalityProof) -> Result<FinalityCert, String> {
+    check_proof_bounds(&proof).map_err(|e| format!("Input error: {e}"))?;
     signer().require_signing_ready(&StableHedgeStore)?;
     charge_certify_cycles()?;
-    let (message, block_height) = finality_message(proof, min_finality_target_bits)
+    let now = verifier_time();
+    let verified = TREE
+        .with(|tree| tree.borrow().verify_final_proof(&proof, now))
         .map_err(|e| format!("Input error: {e}"))?;
+    let message = bitcoin_finality_message(&verified.txid, verified.block_height);
     let signature = sign(&message).await?;
     Ok(FinalityCert {
-        block_height,
+        block_height: verified.block_height,
         signature,
     })
 }
 
-fn check_bounds(proof: &FinalityProof) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        proof.headers.len() <= MAX_HEADERS,
-        "too many headers: {} > {MAX_HEADERS}",
-        proof.headers.len()
-    );
-    anyhow::ensure!(
-        proof.tx.len() <= MAX_TX_BYTES,
-        "tx exceeds {MAX_TX_BYTES} bytes"
-    );
-    anyhow::ensure!(
-        proof.coinbase_tx.len() <= MAX_TX_BYTES,
-        "coinbase_tx exceeds {MAX_TX_BYTES} bytes"
-    );
-    anyhow::ensure!(
-        proof.coinbase_proof.len() <= MAX_PROOF_BYTES,
-        "coinbase_proof exceeds {MAX_PROOF_BYTES} bytes"
-    );
-    anyhow::ensure!(
-        proof.tx_proof.len() <= MAX_PROOF_BYTES,
-        "tx_proof exceeds {MAX_PROOF_BYTES} bytes"
-    );
-    anyhow::ensure!(
-        proof.headers.iter().all(|h| h.len() == HEADER_BYTES),
-        "each header must be {HEADER_BYTES} bytes"
-    );
-    Ok(())
-}
-
-fn finality_message(
-    proof: &FinalityProof,
-    min_finality_target_bits: u32,
-) -> anyhow::Result<([u8; 32], u64)> {
-    let tx: Transaction = deserialize(&proof.tx)?;
-    let coinbase_tx: Transaction = deserialize(&proof.coinbase_tx)?;
-    let coinbase_proof: MerkleBlock = deserialize(&proof.coinbase_proof)?;
-    let tx_proof: MerkleBlock = deserialize(&proof.tx_proof)?;
-    let headers = proof
-        .headers
-        .iter()
-        .map(|header| deserialize(header))
-        .collect::<Result<Vec<Header>, _>>()?;
-    let block_height = verify_bitcoin_finality(
-        &tx,
-        &coinbase_tx,
-        &coinbase_proof,
-        &tx_proof,
-        &headers,
-        min_finality_target_bits,
-    )?;
-    let message = bitcoin_finality_message(&tx.compute_txid().to_byte_array(), block_height);
-    Ok((message, block_height))
+#[cfg(not(test))]
+fn verifier_time() -> u64 {
+    ic_cdk::api::time() / 1_000_000_000
 }
 
 #[cfg(not(test))]
@@ -218,6 +174,11 @@ async fn sign(message: &[u8; 32]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
+fn verifier_time() -> u64 {
+    tests::test_time()
+}
+
+#[cfg(test)]
 fn charge_certify_cycles() -> Result<(), String> {
     Ok(())
 }
@@ -238,19 +199,53 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use bitcoin::consensus::serialize;
+    use std::cell::Cell;
+    use std::task::{Context, Poll, Waker};
+
     use charms_client::finality::verify_falcon_finality;
     use finality_falcon::{
         CachedPublicKey, FinalityHedgeStore, HedgeSlot, PROVISIONED_TAG, PUBLIC_KEY_LEN,
         RecordBytes, SECRET_LEN, SIGNATURE_LEN, check_value, keypair_from_parts, sign_from_parts,
     };
-    use std::task::{Context, Poll, Waker};
-    use verify::tests::{SIX_REGTEST_BLOCKS_BITS, fixture};
+    use finality_pow::PureHeader;
+    use serde::Deserialize;
+
+    use super::*;
 
     const TEST_SEED0: [u8; 32] = [0x11; 32];
     const TEST_HEDGE: [u8; 32] = [0xb7; 32];
     const TEST_RAW_RAND: [u8; 32] = [0x33; 32];
+
+    thread_local! {
+        static TEST_TIME: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn test_time() -> u64 {
+        TEST_TIME.with(Cell::get)
+    }
+
+    #[derive(Deserialize)]
+    struct ChainFixture {
+        headers: Vec<String>,
+        block_height: u64,
+        block_hash_internal: String,
+        tx_hex: String,
+        tx_index: u32,
+        merkle_branch_internal: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct Fixtures {
+        bitcoin: ChainFixture,
+    }
+
+    fn fixture() -> ChainFixture {
+        let f: Fixtures = serde_json::from_str(include_str!(
+            "../../finality_pow/testdata/mainnet_fixtures.json"
+        ))
+        .expect("valid mainnet_fixtures.json");
+        f.bitcoin
+    }
 
     fn setup_test_hedge() {
         let key_name = StableHedgeStore.vetkd_key_name();
@@ -287,54 +282,77 @@ mod tests {
         }
     }
 
-    fn finality_proof() -> (Transaction, FinalityProof) {
-        let f = fixture();
-        let proof = FinalityProof {
-            tx: serialize(&f.tx),
-            coinbase_tx: serialize(&f.coinbase_tx),
-            coinbase_proof: serialize(&f.coinbase_proof),
-            tx_proof: serialize(&f.tx_proof),
-            headers: f.headers.iter().map(serialize).collect(),
-        };
-        (f.tx, proof)
+    fn mainnet_proof(f: &ChainFixture) -> FinalityProof {
+        FinalityProof {
+            tx: hex::decode(&f.tx_hex).unwrap(),
+            block_hash: hex::decode(&f.block_hash_internal).unwrap(),
+            merkle_branch: f
+                .merkle_branch_internal
+                .iter()
+                .map(|h| hex::decode(h).unwrap())
+                .collect(),
+            tx_index: f.tx_index,
+        }
     }
 
     #[test]
-    fn the_certificate_verifies_as_bitcoin_finality() {
-        setup_test_hedge();
-        let (tx, proof) = finality_proof();
-        let cert = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap();
-        assert_eq!(cert.block_height, 840_000);
-        assert_eq!(cert.signature.len(), SIGNATURE_LEN);
+    fn mainnet_headers_and_certificate_verify_as_bitcoin_finality() {
+        std::thread::spawn(|| {
+            setup_test_hedge();
+            let f = fixture();
+            let headers: Vec<Vec<u8>> = f.headers.iter().map(|h| hex::decode(h).unwrap()).collect();
+            let tip6_time = u64::from(PureHeader::from_bytes(&headers[5]).unwrap().time);
+            TEST_TIME.with(|t| t.set(tip6_time));
 
-        let vkey_hex = vkey().unwrap();
-        assert_eq!(vkey_hex.len(), PUBLIC_KEY_LEN * 2);
-        let finality_vkey = hex::decode(vkey_hex).unwrap();
-        assert_eq!(finality_vkey.len(), PUBLIC_KEY_LEN);
+            assert_eq!(tip().height, 979_776);
 
-        let txid = tx.compute_txid().to_byte_array();
-        let message = bitcoin_finality_message(&txid, 840_000);
-        assert!(verify_falcon_finality(
-            Some(&finality_vkey),
-            &message,
-            &cert.signature
-        ));
+            let res5 = submit_headers(headers[..5].to_vec()).unwrap();
+            assert_eq!(res5.accepted, 5);
+            assert_eq!(res5.tip_height, 979_781);
 
-        let wrong_height_message = bitcoin_finality_message(&txid, cert.block_height + 1);
-        assert!(!verify_falcon_finality(
-            Some(&finality_vkey),
-            &wrong_height_message,
-            &cert.signature
-        ));
+            let proof = mainnet_proof(&f);
+            let err = block_on(certify_final(proof.clone())).unwrap_err();
+            assert!(err.contains("insufficient depth"), "{err}");
+
+            let res6 = submit_headers(vec![headers[5].clone()]).unwrap();
+            assert_eq!(res6.accepted, 1);
+            assert_eq!(res6.tip_height, 979_782);
+
+            let cert = block_on(certify_final(proof)).unwrap();
+            assert_eq!(cert.block_height, f.block_height);
+            assert_eq!(cert.signature.len(), SIGNATURE_LEN);
+
+            let vkey_hex = vkey().unwrap();
+            assert_eq!(vkey_hex.len(), PUBLIC_KEY_LEN * 2);
+            let finality_vkey = hex::decode(vkey_hex).unwrap();
+            let verified = TREE.with(|t| {
+                t.borrow()
+                    .verify_final_proof(&mainnet_proof(&f), tip6_time)
+                    .unwrap()
+            });
+            let message = bitcoin_finality_message(&verified.txid, f.block_height);
+            assert!(verify_falcon_finality(
+                Some(&finality_vkey),
+                &message,
+                &cert.signature
+            ));
+            assert!(!verify_falcon_finality(
+                Some(&finality_vkey),
+                &bitcoin_finality_message(&verified.txid, cert.block_height + 1),
+                &cert.signature
+            ));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
     fn unprovisioned_canister_rejects_vkey_and_certify_final() {
         std::thread::spawn(|| {
+            let f = fixture();
             let err = vkey().unwrap_err();
             assert!(err.contains("not provisioned"), "{err}");
-            let (_, proof) = finality_proof();
-            let err = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap_err();
+            let err = block_on(certify_final(mainnet_proof(&f))).unwrap_err();
             assert!(err.contains("not provisioned"), "{err}");
         })
         .join()
@@ -342,28 +360,18 @@ mod tests {
     }
 
     #[test]
-    fn the_mainnet_threshold_rejects_regtest_work() {
-        setup_test_hedge();
-        let (_, proof) = finality_proof();
-        let err = block_on(certify_final(proof)).unwrap_err();
-        assert_eq!(err, "Input error: insufficient work");
-    }
+    fn bounds_reject_oversized_batches_and_bad_block_hash() {
+        std::thread::spawn(|| {
+            let err = submit_headers(vec![vec![0u8; 80]; MAX_HEADERS_PER_BATCH + 1]).unwrap_err();
+            assert!(err.contains("too many headers"), "{err}");
 
-    #[test]
-    fn undecodable_input_is_rejected() {
-        setup_test_hedge();
-        let (_, mut proof) = finality_proof();
-        proof.headers.push(vec![0; 79]);
-        let err = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap_err();
-        assert!(err.starts_with("Input error: "), "{err}");
-    }
-
-    #[test]
-    fn too_many_headers_are_rejected_before_deserializing() {
-        let (_, mut proof) = finality_proof();
-        proof.headers = vec![vec![0; HEADER_BYTES]; MAX_HEADERS + 1];
-        let err = block_on(certify(&proof, SIX_REGTEST_BLOCKS_BITS)).unwrap_err();
-        assert!(err.contains("too many headers"), "{err}");
+            let mut proof = mainnet_proof(&fixture());
+            proof.block_hash = vec![0u8; 31];
+            let err = block_on(certify_final(proof)).unwrap_err();
+            assert!(err.contains("block_hash must be 32 bytes"), "{err}");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

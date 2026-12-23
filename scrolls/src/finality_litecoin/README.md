@@ -1,16 +1,16 @@
 # finality_litecoin
 
-ICP canister that certifies Litecoin transaction finality with hedged Falcon-1024 (`fn-dsa` 0.4.0) signatures.
+ICP canister that certifies Litecoin transaction finality with hedged Falcon-1024 (`fn-dsa` 0.4.0) signatures over a checkpointed, retarget-validated canonical header chain.
 
-`certify_final` checks Merkle inclusion of the transaction and the coinbase, reads the block height, checks accumulated scrypt header work, and signs `SHA-256("charms/litecoin/finality/v1" || txid || u64_be(block_height))` with a 1,280-byte Falcon-1024 signature. Shared header checks live in `finality_pow`, and shared hedged signing logic lives in `finality_falcon`.
+## Header-Chain Finality Model
 
-## Hedged Falcon-1024 Signing and Security Model
+- **Checkpoint**: mainnet height `3,231,648` (`945ceb278e4bf1f99053cd47b44c21ba98dbeb29a1c3d909e200d674b05da002`), initialized with its 11 prior timestamps and `t(3,231,647)`. Header state is persisted in `ic-stable-structures` (`MemoryId(3..=6)` via `finality_falcon::app_memory`) and survives canister upgrades.
+- **Parameters**: `k = 24`, `W = 576`, `MAX_REORG_DEPTH = 8,064` (4 retarget epochs at 150s spacing, ~2 weeks, matching Bitcoin's reorg horizon and exceeding Litecoin's 2,017-block retarget lookback), `powLimit = 0x1e0fffff`, 2,016-block retarget using `h - 2017` span clamped to `[1/4, 4]` with Litecoin Core's 1-bit right-shift overflow guard when `bnNew.bits() > bnPowLimit.bits() - 1`.
+- **`submit_headers : (vec blob) -> (Result<SubmitHeadersResult, text>)`**: permissionless update validating 80-byte Litecoin wire headers with Scrypt(N=1024, r=1, p=1) PoW, retarget checks, `MTP(11) < time <= verifier_time + 2h`, cumulative `U256` chainwork, strict `>` tip selection, and stale side-branch pruning.
+- **`certify_final : (FinalityProof) -> (Result<FinalityCert, text>)`**: checks 2-hour tip freshness, canonical inclusion at height `h`, hybrid finality (`depth >= 24` and `chainwork(tip) - chainwork(B.parent) >= 24 * w_ref`), and transaction Merkle inclusion against the stored canonical `merkle_root` (rejecting 64-byte base transactions), then signs `SHA-256("charms/litecoin/finality/v1" || txid || u64_be(h))` with hedged Falcon-1024.
+- **`tip : () -> (TipInfo) query`**: free query returning the canonical tip height, internal block hash, timestamp, and big-endian cumulative chainwork.
 
-The canister derives a single Falcon-1024 keypair from the chain-scoped ICP vetKD key (`input = "litecoin"`) mixed with a 32-byte write-once operator hedge secret `S` via `teevm-hedge`. The signing keypair stays cached in zeroizing heap memory, so steady-state `certify_final` calls sign locally using 32 bytes from `raw_rand` without calling vetKD or regenerating the keypair.
-
-Because the Falcon-1024 secret key lives in canister memory and `S` lives in stable memory, production deployment assumes an AMD SEV-SNP confidential ICP subnet so node operators cannot read canister memory.
-
-## Initialization and Provisioning
+## Hedged Falcon-1024 Signing and Provisioning
 
 Install or upgrade with optional `InitArgs`:
 
@@ -18,20 +18,13 @@ Install or upgrade with optional `InitArgs`:
 opt record { vetkd_key_name = opt "key_1" }
 ```
 
-`vetkd_key_name` defaults to `"key_1"` on `init` and is preserved across upgrades when omitted. Changing `vetkd_key_name` clears the cached public key.
+Controller-only hedge endpoints (`provisioning_key`, `provision`, `hedge_status`) and `vkey` query are provided by `finality_falcon` (`input = "litecoin"`).
 
-Before signing, a canister controller provisions `S` using the `hedge-provision` CLI against the controller-only update endpoints:
+## Cycle Pricing
 
-- `provisioning_key : () -> (Result_2)`: returns a one-time hybrid ML-KEM-1024 + P-384 public key.
-- `provision : (blob) -> (Result_1)`: opens the sealed secret, commits `S` write-once in stable memory, derives and caches `(sk, pk)`, and stores the public key in stable memory.
-- `hedge_status : () -> (Result_1)`: certified update reporting provisioning state (`WaitingForProvisioningKey`, `AwaitingSecret`, or `Ready`) and `check_value(S)`.
-
-After an upgrade, `post_upgrade` schedules a background warmup timer with exponential backoff to re-derive `(sk, pk)` into heap memory automatically.
-
-## Querying and Cycle Pricing
-
-- `vkey : () -> (Result_3) query`: free query returning the 3,586-character hex encoding of the 1,793-byte Falcon-1024 verifying key from heap or stable cache immediately after provisioning and across upgrades.
-- `certify_final`: requires `5_000_000_000` cycles (`VERIFY_CYCLES_FEE`, with no threshold-signing surcharge). Bounds checks, hedge readiness checks, and sufficient-cycle checks run before accepting cycles (returning a full refund if rejected); the verification fee is then accepted before scrypt PoW verification, so rejected proofs still pay the verification fee while excess cycles are refunded.
+- `vkey` and `tip`: free queries.
+- `submit_headers`: free permissionless update (bounded to 128 headers / 1.5 MB per batch).
+- `certify_final`: requires `5_000_000_000` cycles (`VERIFY_CYCLES_FEE`). Bounds, signing-readiness, and sufficient-cycle checks run before accepting cycles; excess cycles are refunded.
 
 ```sh
 cargo test --locked --manifest-path scrolls/Cargo.toml -p finality_litecoin

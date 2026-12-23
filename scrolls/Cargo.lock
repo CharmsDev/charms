@@ -2609,16 +2609,16 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 name = "finality_bitcoin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "bitcoin",
  "candid",
  "charms-client",
  "finality_falcon",
  "finality_pow",
  "hex",
  "ic-cdk",
+ "ic-stable-structures",
  "serde",
  "serde_bytes",
+ "serde_json",
 ]
 
 [[package]]
@@ -2634,6 +2634,22 @@ dependencies = [
  "hex-literal",
  "ic-cdk",
  "mithril-common",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+]
+
+[[package]]
+name = "finality_dogecoin"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "charms-client",
+ "finality_falcon",
+ "finality_pow",
+ "hex",
+ "ic-cdk",
+ "ic-stable-structures",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -2664,17 +2680,16 @@ dependencies = [
 name = "finality_litecoin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "bitcoin",
  "candid",
  "charms-client",
  "finality_falcon",
  "finality_pow",
  "hex",
  "ic-cdk",
- "scrypt",
+ "ic-stable-structures",
  "serde",
  "serde_bytes",
+ "serde_json",
 ]
 
 [[package]]
@@ -2683,7 +2698,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitcoin",
- "charms-client",
+ "candid",
+ "hex",
+ "ic-stable-structures",
+ "scrypt",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
