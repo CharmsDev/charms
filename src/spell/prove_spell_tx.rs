@@ -328,6 +328,10 @@ pub fn is_teevm_failure(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::tx::bitcoin_tx::{
+        CHANGE_OUTPUT_WEIGHT_UNITS, KEY_PATH_WITNESS_WEIGHT_UNITS, LEGACY_P2PKH_INPUT_WEIGHT_UNITS,
+        prevout,
+    };
     use crate::{
         blobs::{BlobsClient, BlobsConfig, test_support::FakeBlobsTransport},
         finality::{
@@ -339,12 +343,6 @@ pub(crate) mod tests {
             verify_bip340,
         },
     };
-    use candid::Principal;
-    use charms_client::{BeamSource, bitcoin_tx::LitecoinTx, utxo_id_hash_with_nonce};
-    use crate::tx::bitcoin_tx::{
-        CHANGE_OUTPUT_WEIGHT_UNITS, KEY_PATH_WITNESS_WEIGHT_UNITS, LEGACY_P2PKH_INPUT_WEIGHT_UNITS,
-        prevout,
-    };
     use bitcoin::{
         Amount, CompressedPublicKey, FeeRate, Network, OutPoint, PubkeyHash, ScriptBuf, TxIn,
         TxOut, Txid, WPubkeyHash, Weight, Witness,
@@ -352,6 +350,9 @@ pub(crate) mod tests {
         script::{Builder, Instruction},
         secp256k1::{Keypair, Message, Secp256k1, SecretKey, ecdsa},
     };
+    use candid::Principal;
+    use charms_client::attestation::FALCON_1024_SIG_LEN;
+    use charms_client::{BeamSource, bitcoin_tx::LitecoinTx, utxo_id_hash_with_nonce};
     use charms_client::{
         NormalizedCharms, NormalizedSpell, VerificationPins,
         bitcoin_tx::{DogecoinTx, spell_commitment_op_return},
@@ -368,7 +369,6 @@ pub(crate) mod tests {
     use charms_data::{
         App, AppSignature, B32, Data, NativeOutput, TOKEN, TxId, UtxoId, VersionedApp,
     };
-    use charms_client::attestation::FALCON_1024_SIG_LEN;
     use cml_chain::{
         Value,
         address::EnterpriseAddress,
@@ -1664,7 +1664,9 @@ app_public_inputs: {}
                         ProveRequest {
                             spell: claim_req.spell.clone(),
                             app_private_inputs: BTreeMap::new(),
-                            tx_ins_beamed_source_utxos: claim_req.tx_ins_beamed_source_utxos.clone(),
+                            tx_ins_beamed_source_utxos: claim_req
+                                .tx_ins_beamed_source_utxos
+                                .clone(),
                             binaries: BTreeMap::new(),
                             app_signatures: BTreeMap::new(),
                             prev_txs: vec![dest_funding, bare_source.clone()],

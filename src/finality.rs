@@ -137,7 +137,10 @@ impl PowFinalityConfig {
             Chain::Litecoin => self.litecoin_canister = canister,
             Chain::Dogecoin => self.dogecoin_canister = canister,
             Chain::Cardano | Chain::Ethereum => {
-                bail!("chain {} does not use a PoW finality canister", chain.as_ref())
+                bail!(
+                    "chain {} does not use a PoW finality canister",
+                    chain.as_ref()
+                )
             }
         }
         Ok(self)
@@ -252,7 +255,9 @@ pub struct PowFinalityBundle {
 
 #[serde_as]
 #[derive(Clone, Debug, Deserialize)]
-struct FinalityProofsFile(#[serde_as(as = "BTreeMap<DisplayFromStr, _>")] BTreeMap<TxId, PowFinalityBundle>);
+struct FinalityProofsFile(
+    #[serde_as(as = "BTreeMap<DisplayFromStr, _>")] BTreeMap<TxId, PowFinalityBundle>,
+);
 
 /// Reads a YAML or JSON map of `txid -> PowFinalityBundle` from `path`.
 pub fn read_finality_proofs(path: &Path) -> anyhow::Result<BTreeMap<TxId, PowFinalityBundle>> {
@@ -341,10 +346,11 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
             .with_context(|| format!("calling {} finality::vkey", chain.as_ref()))?;
         let result: Result<String, String> =
             candid::decode_one(&reply).context("decoding finality::vkey reply")?;
-        let vkey_hex = result
-            .map_err(|e| anyhow!("{} finality canister vkey failed: {e}", chain.as_ref()))?;
-        let bytes = hex::decode(vkey_hex.trim())
-            .with_context(|| format!("{} finality canister returned non-hex vkey", chain.as_ref()))?;
+        let vkey_hex =
+            result.map_err(|e| anyhow!("{} finality canister vkey failed: {e}", chain.as_ref()))?;
+        let bytes = hex::decode(vkey_hex.trim()).with_context(|| {
+            format!("{} finality canister returned non-hex vkey", chain.as_ref())
+        })?;
         ensure!(
             bytes.len() == FALCON_1024_PUBKEY_LEN,
             "{} finality vkey must be {FALCON_1024_PUBKEY_LEN} bytes, got {}",
@@ -429,8 +435,12 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
     ) -> anyhow::Result<FinalityCert> {
         let canister = self.config.canister_for(chain)?;
         validate_proof(proof)?;
-        let tx: Transaction = deserialize(&proof.tx)
-            .context("finality proof tx is not a valid UTXO transaction")?;
+        let tx: Transaction =
+            deserialize(&proof.tx).context("finality proof tx is not a valid UTXO transaction")?;
+        ensure!(
+            tx.base_size() != 64,
+            "64-byte UTXO transactions cannot be certified against a Bitcoin-style Merkle tree"
+        );
         let txid = tx.compute_txid().to_byte_array();
 
         let candid_proof = CandidFinalityProof {
@@ -458,7 +468,10 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
         let result: Result<CandidFinalityCert, String> =
             candid::decode_one(&reply).context("decoding finality::certify_final reply")?;
         let raw = result.map_err(|e| {
-            anyhow!("{} finality::certify_final rejected proof: {e}", chain.as_ref())
+            anyhow!(
+                "{} finality::certify_final rejected proof: {e}",
+                chain.as_ref()
+            )
         })?;
         ensure!(
             raw.signature.len() == FALCON_1024_SIG_LEN,
@@ -583,7 +596,10 @@ fn batch_limits_for(chain: Chain) -> anyhow::Result<(usize, usize, bool)> {
             false,
         )),
         Chain::Cardano | Chain::Ethereum => {
-            bail!("chain {} does not use a PoW finality canister", chain.as_ref())
+            bail!(
+                "chain {} does not use a PoW finality canister",
+                chain.as_ref()
+            )
         }
     }
 }
@@ -626,13 +642,20 @@ fn chunk_headers<'a>(chain: Chain, headers: &'a [Vec<u8>]) -> anyhow::Result<Vec
     Ok(chunks)
 }
 
-fn finality_message_for(chain: Chain, txid: &[u8; 32], block_height: u64) -> anyhow::Result<[u8; 32]> {
+fn finality_message_for(
+    chain: Chain,
+    txid: &[u8; 32],
+    block_height: u64,
+) -> anyhow::Result<[u8; 32]> {
     match chain {
         Chain::Bitcoin => Ok(bitcoin_finality_message(txid, block_height)),
         Chain::Litecoin => Ok(litecoin_finality_message(txid, block_height)),
         Chain::Dogecoin => Ok(dogecoin_finality_message(txid, block_height)),
         Chain::Cardano | Chain::Ethereum => {
-            bail!("chain {} does not use a PoW finality canister", chain.as_ref())
+            bail!(
+                "chain {} does not use a PoW finality canister",
+                chain.as_ref()
+            )
         }
     }
 }
@@ -723,11 +746,8 @@ pub(crate) mod test_support {
             let txid = tx.compute_txid().to_byte_array();
             let block_height = self.block_heights[&chain];
             let msg = finality_message_for(chain, &txid, block_height)?;
-            let mut sig = sign_falcon_1024(
-                &self.keys[&chain].0,
-                &msg,
-                &mut StdRng::seed_from_u64(42),
-            )?;
+            let mut sig =
+                sign_falcon_1024(&self.keys[&chain].0, &msg, &mut StdRng::seed_from_u64(42))?;
             let mut tamper = self.tamper_next_signature.lock().unwrap();
             if *tamper {
                 *tamper = false;
@@ -797,7 +817,10 @@ pub(crate) mod test_support {
                     .canisters
                     .get(&fwd.canister)
                     .ok_or_else(|| anyhow!("unknown forwarded canister {}", fwd.canister))?;
-                ensure!(fwd.method_name == "certify_final", "unexpected forwarded method");
+                ensure!(
+                    fwd.method_name == "certify_final",
+                    "unexpected forwarded method"
+                );
                 let inner = self.handle_certify_final(chain, &fwd.args, fwd.cycles)?;
                 let ok: Result<WalletCallResultMirror, String> = Ok(WalletCallResultMirror {
                     return_bytes: ByteBuf::from(inner),
@@ -1060,7 +1083,10 @@ mod tests {
             .attach_prev_tx_finality(vec![tx], &proofs, None)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("does not match any transaction"), "{err}");
+        assert!(
+            err.to_string().contains("does not match any transaction"),
+            "{err}"
+        );
         assert!(transport.certified_txids.lock().unwrap().is_empty());
     }
 }

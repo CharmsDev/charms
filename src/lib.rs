@@ -9,6 +9,8 @@
 
 /// `charms_blobs` off-chain spell data-availability client.
 pub mod blobs;
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+mod component;
 /// Raw Ethereum transactions and the inverse of a Charms `transact` call.
 pub mod ethereum_raw;
 /// Proof-of-work finality canister client for UTXO chains.
@@ -17,8 +19,6 @@ pub mod finality;
 pub mod ic;
 /// v16 Scrolls Taproot scripts.
 pub mod script;
-#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
-mod component;
 #[cfg(all(feature = "teevm", target_os = "wasi", target_env = "p3"))]
 /// teeVM session transport for the proving component and the CLI.
 pub mod session;

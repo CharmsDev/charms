@@ -268,7 +268,10 @@ impl<T: CanisterTransport> BlobsClient<T> {
     /// When `config.ic.cycles_wallet` is configured, queries `get_config()` to compute the exact
     /// cycle fee (respecting `config.max_cycles` when set) and forwards `put` via `wallet_call128`.
     pub async fn put(&self, blob: &[u8]) -> anyhow::Result<[u8; 32]> {
-        ensure!(!blob.is_empty(), "cannot store an empty blob in charms_blobs");
+        ensure!(
+            !blob.is_empty(),
+            "cannot store an empty blob in charms_blobs"
+        );
         let canister = self.config.require_canister_id()?;
         let expected_hash = *blake3::hash(blob).as_bytes();
         let cycles = if self.config.ic.cycles_wallet.is_some() {
@@ -317,7 +320,10 @@ impl<T: CanisterTransport> BlobsClient<T> {
 
     /// Stores `blob` only when `has(&blake3::hash(blob))` is false, avoiding duplicate `put` fees.
     pub async fn ensure_put(&self, blob: &[u8]) -> anyhow::Result<[u8; 32]> {
-        ensure!(!blob.is_empty(), "cannot store an empty blob in charms_blobs");
+        ensure!(
+            !blob.is_empty(),
+            "cannot store an empty blob in charms_blobs"
+        );
         let expected_hash = *blake3::hash(blob).as_bytes();
         if self.has(&expected_hash).await? {
             return Ok(expected_hash);
@@ -360,11 +366,10 @@ impl<T: BlobHttpTransport> BlobsClient<T> {
             )
         })?;
         let url = format!("{base}/{}?format=raw", hex::encode(hash));
-        let (status, body) = self
-            .transport
-            .get(&url)
-            .await
-            .with_context(|| format!("fetching blob {} from HTTP gateway", hex::encode(hash)))?;
+        let (status, body) =
+            self.transport.get(&url).await.with_context(|| {
+                format!("fetching blob {} from HTTP gateway", hex::encode(hash))
+            })?;
         match status {
             200 => Ok(Some(verify_blob_digest(body, hash)?)),
             404 => Ok(None),
@@ -565,7 +570,10 @@ pub(crate) mod test_support {
             method: &str,
             args: &[u8],
         ) -> anyhow::Result<Vec<u8>> {
-            ensure!(canister == self.canister_id, "unexpected canister {canister}");
+            ensure!(
+                canister == self.canister_id,
+                "unexpected canister {canister}"
+            );
             self.calls.lock().unwrap().push(format!("query:{method}"));
             match method {
                 "get" => {
@@ -605,7 +613,10 @@ pub(crate) mod test_support {
             args: &[u8],
         ) -> anyhow::Result<Vec<u8>> {
             if Some(canister) == self.wallet_id && method == "wallet_call128" {
-                self.calls.lock().unwrap().push("update:wallet_call128".into());
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push("update:wallet_call128".into());
                 let fwd: WalletCall128ArgsMirror = candid::decode_one(args)?;
                 ensure!(fwd.canister == self.canister_id, "wrong forwarded canister");
                 ensure!(fwd.method_name == "put", "wrong forwarded method");
@@ -615,7 +626,10 @@ pub(crate) mod test_support {
                 });
                 return Ok(candid::encode_one(ok)?);
             }
-            ensure!(canister == self.canister_id, "unexpected canister {canister}");
+            ensure!(
+                canister == self.canister_id,
+                "unexpected canister {canister}"
+            );
             self.calls.lock().unwrap().push(format!("update:{method}"));
             match method {
                 "put" => self.handle_put(args, 0),
@@ -720,7 +734,10 @@ mod tests {
             .with_http_url(Some("http://127.0.0.1:4943/".into()))
             .unwrap()
             .with_max_cycles(Some(500));
-        assert_eq!(overridden.http_url.as_deref(), Some("http://127.0.0.1:4943"));
+        assert_eq!(
+            overridden.http_url.as_deref(),
+            Some("http://127.0.0.1:4943")
+        );
         assert_eq!(overridden.max_cycles, Some(500));
     }
 
@@ -740,7 +757,10 @@ mod tests {
         let stored = client.put(&payload).await.unwrap();
         assert_eq!(stored, expected_hash);
         assert!(client.has(&expected_hash).await.unwrap());
-        assert_eq!(client.get(&expected_hash).await.unwrap(), Some(payload.clone()));
+        assert_eq!(
+            client.get(&expected_hash).await.unwrap(),
+            Some(payload.clone())
+        );
         assert_eq!(
             client.stats().await.unwrap(),
             BlobStats {
@@ -780,7 +800,10 @@ mod tests {
                 .with_max_cycles(Some(expected_fee - 1)),
         );
         let err = capped.put(&payload).await.unwrap_err();
-        assert!(err.to_string().contains("exceeding configured max"), "{err}");
+        assert!(
+            err.to_string().contains("exceeding configured max"),
+            "{err}"
+        );
 
         let client = BlobsClient::new(
             &transport,
@@ -839,9 +862,21 @@ mod tests {
         let tx_b = commitment_tx(&spell_b);
         let tx_c = commitment_tx(&spell_c);
 
-        let ext_a = Tx::Bitcoin(BitcoinTx::extended(tx_a.clone(), Some(spell_a.clone()), None));
-        let ext_b = Tx::Litecoin(LitecoinTx::extended(tx_b.clone(), Some(spell_b.clone()), None));
-        let ext_c = Tx::Dogecoin(DogecoinTx::extended(tx_c.clone(), Some(spell_c.clone()), None));
+        let ext_a = Tx::Bitcoin(BitcoinTx::extended(
+            tx_a.clone(),
+            Some(spell_a.clone()),
+            None,
+        ));
+        let ext_b = Tx::Litecoin(LitecoinTx::extended(
+            tx_b.clone(),
+            Some(spell_b.clone()),
+            None,
+        ));
+        let ext_c = Tx::Dogecoin(DogecoinTx::extended(
+            tx_c.clone(),
+            Some(spell_c.clone()),
+            None,
+        ));
 
         assert_eq!(
             client.store_utxo_spell(&ext_a).await.unwrap(),
@@ -870,6 +905,10 @@ mod tests {
         // Mismatched attachment refuses to upload.
         let bad = Tx::Bitcoin(BitcoinTx::extended(tx_a, Some(b"wrong".to_vec()), None));
         let err = client.store_utxo_spell(&bad).await.unwrap_err();
-        assert!(err.to_string().contains("does not match OP_RETURN commitment"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("does not match OP_RETURN commitment"),
+            "{err}"
+        );
     }
 }

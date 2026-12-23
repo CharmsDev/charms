@@ -251,8 +251,7 @@ pub async fn update_with_cycles<T: CanisterTransport>(
         args: ByteBuf::from(args.to_vec()),
         cycles,
     };
-    let encoded = candid::encode_one(&forward)
-        .context("encoding wallet_call128 arguments")?;
+    let encoded = candid::encode_one(&forward).context("encoding wallet_call128 arguments")?;
     let reply = transport
         .update(wallet, "wallet_call128", &encoded)
         .await
@@ -263,8 +262,8 @@ pub async fn update_with_cycles<T: CanisterTransport>(
                 canister.to_text()
             )
         })?;
-    let result: Result<WalletCallResult, String> = candid::decode_one(&reply)
-        .context("decoding wallet_call128 reply")?;
+    let result: Result<WalletCallResult, String> =
+        candid::decode_one(&reply).context("decoding wallet_call128 reply")?;
     match result {
         Ok(ok) => Ok(ok.return_bytes.into_vec()),
         Err(err) => bail!(
@@ -570,7 +569,9 @@ pub mod wasi {
         send_http(request).await
     }
 
-    async fn send_http(request: http::Request<Full<bytes::Bytes>>) -> anyhow::Result<(u16, Vec<u8>)> {
+    async fn send_http(
+        request: http::Request<Full<bytes::Bytes>>,
+    ) -> anyhow::Result<(u16, Vec<u8>)> {
         let wasi_req = http_into_wasi_request(request)
             .map_err(|e| anyhow!("converting HTTP request to WASI: {e:?}"))?;
         let wasi_resp = wasip3::http::client::send(wasi_req)
