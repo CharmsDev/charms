@@ -47,8 +47,17 @@ cargo build --locked --release --target wasm32-unknown-unknown \
 CHARMS_BLOBS_WASM=scrolls/target/wasm32-unknown-unknown/release/charms_blobs.wasm \
 	cargo test --locked --manifest-path scrolls/src/charms_blobs/pocket-tests/Cargo.toml
 
-# Build canisters with icp-cli (from scrolls/)
+# Format and lint
+cargo fmt --manifest-path scrolls/Cargo.toml --all
+cargo clippy --manifest-path scrolls/Cargo.toml --all-targets
+```
+
+Run `icp-cli` commands from `scrolls/`:
+
+```bash
 cd scrolls
+
+# Build canisters with icp-cli
 icp build finality_bitcoin
 icp build finality_litecoin
 icp build finality_dogecoin
@@ -60,10 +69,6 @@ icp build charms_blobs
 icp canister create <canister> -e ic --subnet <subnet-id> --cycles <amount>
 icp deploy <canister> --no-create -e ic
 icp canister status <canister> -e ic
-
-# Format and lint
-cargo fmt --manifest-path scrolls/Cargo.toml --all
-cargo clippy --manifest-path scrolls/Cargo.toml --all-targets
 ```
 
 `src/scrolls-api/` is a separate Cloudflare Workers workspace outside `scrolls/Cargo.toml`. Build and deploy it with `wrangler`, or compile its Wasm with `RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --locked --release --target wasm32-unknown-unknown`.
