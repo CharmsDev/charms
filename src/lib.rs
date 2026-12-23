@@ -7,8 +7,12 @@
 
 #![warn(missing_docs)]
 
+/// `charms_blobs` off-chain spell data-availability client.
+pub mod blobs;
 /// Raw Ethereum transactions and the inverse of a Charms `transact` call.
 pub mod ethereum_raw;
+/// Internet Computer canister transport, cycles-wallet forwarding, and endpoint configuration.
+pub mod ic;
 /// v16 Scrolls Taproot scripts.
 pub mod script;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
