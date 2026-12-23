@@ -209,6 +209,7 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
             &canister,
             &source,
             config.max_reorg_walkback,
+            now,
             &|| chain_http.remaining(),
         )
         .await
@@ -217,6 +218,51 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
             Err(err) => error_outcome(chain_cfg, err.to_string()),
         };
         slots[idx] = Some(outcome);
+    }
+
+    // Pass 2: if any chain is still recovering from a fork or hit its pass-1 cap and other chains
+    // left unused global subrequests behind, let the stalled chain borrow the surplus without
+    // having starved any later chain's pass-1 progress guarantee.
+    for &(idx, chain_cfg) in &enabled_in_order {
+        let needs_extra = matches!(
+            slots[idx].as_ref().map(|o| o.status),
+            Some("reorg_in_progress" | "budget_exhausted")
+        );
+        if !needs_extra || budgeted.remaining() < min_chain_progress_budget(chain_cfg) {
+            continue;
+        }
+        let canister_id = chain_cfg
+            .canister_id
+            .expect("enabled chain has canister_id");
+        let extra_http = BudgetedHttpClient::new(&budgeted, budgeted.remaining());
+        let canister = IcCanisterClient::new(&extra_http, &config.ic_host, canister_id);
+        let source = HttpChainSource::new(&extra_http, chain_cfg);
+        if let Ok(extra) = sync_chain(
+            chain_cfg,
+            &canister,
+            &source,
+            config.max_reorg_walkback,
+            now.saturating_add(CRON_ROTATION_SECS),
+            &|| extra_http.remaining(),
+        )
+        .await
+        {
+            if let Some(prev) = slots[idx].as_mut() {
+                prev.accepted = prev.accepted.saturating_add(extra.accepted);
+                prev.batches_submitted += extra.batches_submitted;
+                prev.status = extra.status;
+                if extra.canister_tip_height.is_some() {
+                    prev.canister_tip_height = extra.canister_tip_height;
+                    prev.canister_tip_hash = extra.canister_tip_hash;
+                }
+                if extra.remaining_lag.is_some() {
+                    prev.remaining_lag = extra.remaining_lag;
+                }
+                if extra.reorg_ancestor_height.is_some() {
+                    prev.reorg_ancestor_height = extra.reorg_ancestor_height;
+                }
+            }
+        }
     }
 
     TickReport {
@@ -374,6 +420,7 @@ pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
     canister: &K,
     source: &S,
     max_reorg_walkback: usize,
+    now_secs: u64,
     remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<ChainSyncOutcome> {
     let tip = canister.tip().await?;
@@ -409,6 +456,7 @@ pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
             src_h,
             src_tip.hash,
             max_reorg_walkback,
+            now_secs,
             remaining_subrequests,
         )
         .await;
@@ -471,6 +519,7 @@ pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
         can_hash,
         src_h,
         max_reorg_walkback,
+        now_secs,
         remaining_subrequests,
     )
     .await
@@ -488,6 +537,7 @@ async fn sync_canister_higher_than_source<K: FinalityCanister, S: ChainSource>(
     src_h: u64,
     src_hash: [u8; 32],
     max_reorg_walkback: usize,
+    now_secs: u64,
     remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<ChainSyncOutcome> {
     if src_h <= chain_cfg.checkpoint_height {
@@ -527,11 +577,12 @@ async fn sync_canister_higher_than_source<K: FinalityCanister, S: ChainSource>(
             let remaining_walkback = max_reorg_walkback.saturating_sub(height_diff as usize);
             let anchor = if remaining_walkback > 0 {
                 match find_lca_via_upstream(
+                    chain_cfg,
                     source,
                     src_h,
                     cur_hash,
-                    chain_cfg.checkpoint_height,
                     remaining_walkback,
+                    remaining_subrequests,
                 )
                 .await?
                 {
@@ -542,28 +593,44 @@ async fn sync_canister_higher_than_source<K: FinalityCanister, S: ChainSource>(
                         probe_batches: 0,
                         last_probe_result: None,
                     },
-                    None => {
-                        find_anchor_via_canister_probes(
-                            chain_cfg,
-                            canister,
-                            source,
-                            src_h,
-                            max_reorg_walkback,
-                            remaining_subrequests,
-                        )
-                        .await?
-                    }
+                    None => match find_anchor_via_canister_probes(
+                        chain_cfg,
+                        canister,
+                        source,
+                        src_h,
+                        max_reorg_walkback,
+                        now_secs,
+                        remaining_subrequests,
+                    )
+                    .await?
+                    {
+                        Some(a) => a,
+                        None => {
+                            return Ok(budget_exhausted_reorg_outcome(
+                                chain_cfg, can_h, can_hash, src_h,
+                            ));
+                        }
+                    },
                 }
             } else {
-                find_anchor_via_canister_probes(
+                match find_anchor_via_canister_probes(
                     chain_cfg,
                     canister,
                     source,
                     src_h,
                     max_reorg_walkback,
+                    now_secs,
                     remaining_subrequests,
                 )
                 .await?
+                {
+                    Some(a) => a,
+                    None => {
+                        return Ok(budget_exhausted_reorg_outcome(
+                            chain_cfg, can_h, can_hash, src_h,
+                        ));
+                    }
+                }
             };
             return finish_reorg_from_anchor(
                 chain_cfg,
@@ -585,19 +652,9 @@ async fn sync_canister_higher_than_source<K: FinalityCanister, S: ChainSource>(
     // - `Ok(accepted > 0)` attaches a 1-block shorter fork immediately.
     // - `Err(unknown parent)` proves a deeper shorter fork and triggers Tier-2 walkback from `src_h - 1`.
     if remaining_subrequests() < single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE {
-        return Ok(ChainSyncOutcome {
-            chain: chain_cfg.chain.as_str(),
-            enabled: true,
-            status: "budget_exhausted",
-            accepted: 0,
-            batches_submitted: 0,
-            canister_tip_height: Some(can_h),
-            canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
-            source_tip_height: Some(src_h),
-            remaining_lag: Some(0),
-            reorg_ancestor_height: None,
-            error: None,
-        });
+        return Ok(budget_exhausted_reorg_outcome(
+            chain_cfg, can_h, can_hash, src_h,
+        ));
     }
 
     let tip_headers = source.headers_in_range(src_h, src_h).await?;
@@ -631,15 +688,21 @@ async fn sync_canister_higher_than_source<K: FinalityCanister, S: ChainSource>(
         }
         Err(msg) if is_unknown_parent_error(&msg) => {
             let walk_start = src_h.saturating_sub(1);
-            let mut anchor = find_anchor_via_canister_probes(
+            let Some(mut anchor) = find_anchor_via_canister_probes(
                 chain_cfg,
                 canister,
                 source,
                 walk_start,
                 max_reorg_walkback,
+                now_secs,
                 remaining_subrequests,
             )
-            .await?;
+            .await?
+            else {
+                return Ok(budget_exhausted_reorg_outcome(
+                    chain_cfg, can_h, can_hash, src_h,
+                ));
+            };
             anchor.probe_batches += 1;
             finish_reorg_from_anchor(
                 chain_cfg,
@@ -679,16 +742,27 @@ async fn sync_reorg<K: FinalityCanister, S: ChainSource>(
     can_hash: [u8; 32],
     src_h: u64,
     max_reorg_walkback: usize,
+    now_secs: u64,
     remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<ChainSyncOutcome> {
-    let lca_opt = find_lca_via_upstream(
-        source,
-        can_h,
-        can_hash,
-        chain_cfg.checkpoint_height,
-        max_reorg_walkback,
-    )
-    .await?;
+    let tick_index = now_secs / CRON_ROTATION_SECS;
+    // On even ticks try budget-bounded Tier 1 (upstream LCA walk, resolving shallow forks up to 8
+    // blocks in 1 tick on Esplora/JSON-RPC). On odd ticks skip straight to Tier 2 so deeper forks
+    // (9..=max_reorg_walkback) spend their full share on O(log D) canister probes instead of
+    // repeatedly exhausting budget on a truncated linear walk.
+    let lca_opt = if tick_index.is_multiple_of(2) {
+        find_lca_via_upstream(
+            chain_cfg,
+            source,
+            can_h,
+            can_hash,
+            max_reorg_walkback,
+            remaining_subrequests,
+        )
+        .await?
+    } else {
+        None
+    };
 
     let anchor = match lca_opt {
         Some((lca_h, lca_hash)) => ReorgAnchor {
@@ -698,17 +772,24 @@ async fn sync_reorg<K: FinalityCanister, S: ChainSource>(
             probe_batches: 0,
             last_probe_result: None,
         },
-        None => {
-            find_anchor_via_canister_probes(
-                chain_cfg,
-                canister,
-                source,
-                can_h,
-                max_reorg_walkback,
-                remaining_subrequests,
-            )
-            .await?
-        }
+        None => match find_anchor_via_canister_probes(
+            chain_cfg,
+            canister,
+            source,
+            can_h,
+            max_reorg_walkback,
+            now_secs,
+            remaining_subrequests,
+        )
+        .await?
+        {
+            Some(a) => a,
+            None => {
+                return Ok(budget_exhausted_reorg_outcome(
+                    chain_cfg, can_h, can_hash, src_h,
+                ));
+            }
+        },
     };
 
     finish_reorg_from_anchor(
@@ -808,16 +889,24 @@ async fn finish_reorg_from_anchor<K: FinalityCanister, S: ChainSource>(
 }
 
 /// Tier 1 reorg resolution: walks `prev_blockhash` from the canister's orphaned tip via the
-/// upstream node using exponentially growing lookback windows (1, 2, 4, 8, 10...) bounded at
-/// `checkpoint_height` so shallow reorgs spend one subrequest while deeper forks stay batched.
+/// upstream node bounded at `checkpoint_height`. Uses 10-block windows on Esplora/JSON-RPC (where
+/// 10 hashes cost 1 subrequest) and 1-block lookups on Blockbook, stopping cleanly before spending
+/// the `min_batch_cost` reserve so the caller always retains budget to submit from the LCA or fall
+/// back to Tier 2.
 async fn find_lca_via_upstream<S: ChainSource>(
+    chain_cfg: &ChainConfig,
     source: &S,
     walk_start_h: u64,
     walk_start_hash: [u8; 32],
-    checkpoint_height: u64,
     max_reorg_walkback: usize,
+    remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<Option<(u64, [u8; 32])>> {
+    let checkpoint_height = chain_cfg.checkpoint_height;
     if walk_start_h <= checkpoint_height {
+        return Ok(None);
+    }
+    let min_batch_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
+    if remaining_subrequests() < 1 + min_batch_cost {
         return Ok(None);
     }
     let Some(first_link) = source.header_link(walk_start_hash).await? else {
@@ -826,10 +915,13 @@ async fn find_lca_via_upstream<S: ChainSource>(
     let min_h = walk_start_h
         .saturating_sub(max_reorg_walkback as u64)
         .max(checkpoint_height);
+    let window_size: u64 = match chain_cfg.source_kind {
+        SourceKind::Esplora | SourceKind::JsonRpc => MAX_LCA_WINDOW,
+        SourceKind::Blockbook => 1,
+    };
 
     let mut cur_h = walk_start_h;
     let mut cur_prev = first_link.prev_blockhash;
-    let mut window_size = 1u64;
     let mut cached_lo = cur_h;
     let mut cached_hashes: Vec<[u8; 32]> = Vec::new();
 
@@ -838,6 +930,13 @@ async fn find_lca_via_upstream<S: ChainSource>(
         if parent_h < cached_lo {
             let fetch_hi = parent_h;
             let fetch_lo = parent_h.saturating_sub(window_size - 1).max(min_h);
+            let window_cost = match chain_cfg.source_kind {
+                SourceKind::Esplora | SourceKind::JsonRpc => 1,
+                SourceKind::Blockbook => (fetch_hi - fetch_lo + 1) as usize,
+            };
+            if remaining_subrequests() < window_cost + min_batch_cost {
+                return Ok(None);
+            }
             cached_hashes = source.canonical_hashes(fetch_lo, fetch_hi).await?;
             ensure!(
                 cached_hashes.len() == (fetch_hi - fetch_lo + 1) as usize,
@@ -846,12 +945,14 @@ async fn find_lca_via_upstream<S: ChainSource>(
                 fetch_hi - fetch_lo + 1
             );
             cached_lo = fetch_lo;
-            window_size = window_size.saturating_mul(2).min(MAX_LCA_WINDOW);
         }
 
         let canon_at_parent = cached_hashes[(parent_h - cached_lo) as usize];
         if canon_at_parent == cur_prev {
             return Ok(Some((parent_h, cur_prev)));
+        }
+        if remaining_subrequests() < 1 + min_batch_cost {
+            return Ok(None);
         }
         let Some(link) = source.header_link(cur_prev).await? else {
             return Ok(None);
@@ -899,28 +1000,40 @@ pub fn reorg_probe_heights(
 }
 
 /// Tier 2 reorg resolution: used when the upstream node has pruned/never seen the canister's
-/// orphaned tip. Exponentially probes single canonical headers backwards (bounded at
-/// `checkpoint_height + 1`) until one connects to a header already in the canister's HeaderTree.
+/// orphaned tip or when Tier 1 cannot fit in the remaining subrequest budget. Exponentially probes
+/// single canonical headers backwards (bounded at `checkpoint_height + 1`), rotating the starting
+/// probe offset across 5-minute ticks so even under tight per-tick budgets a deep fork attaches
+/// within `ceil(log2(max_reorg_walkback))` ticks instead of repeating the same shallow probes.
 async fn find_anchor_via_canister_probes<K: FinalityCanister, S: ChainSource>(
     chain_cfg: &ChainConfig,
     canister: &K,
     source: &S,
     walk_start_h: u64,
     max_reorg_walkback: usize,
+    now_secs: u64,
     remaining_subrequests: &dyn Fn() -> usize,
-) -> anyhow::Result<ReorgAnchor> {
-    let probe_heights = reorg_probe_heights(
+) -> anyhow::Result<Option<ReorgAnchor>> {
+    let mut probe_heights = reorg_probe_heights(
         walk_start_h,
         chain_cfg.checkpoint_height,
         max_reorg_walkback,
     );
+    if probe_heights.is_empty() {
+        bail!(
+            "could not locate common ancestor within max_reorg_walkback ({max_reorg_walkback} blocks below height {walk_start_h})"
+        );
+    }
+    let rotation = ((now_secs / CRON_ROTATION_SECS / 2) as usize) % probe_heights.len();
+    probe_heights.rotate_left(rotation);
+
     let min_probe_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
+    let mut budget_limited = false;
 
     for (idx, probe_h) in probe_heights.into_iter().enumerate() {
-        ensure!(
-            remaining_subrequests() >= min_probe_cost,
-            "subrequest budget too low to probe reorg ancestor at height {probe_h}"
-        );
+        if remaining_subrequests() < min_probe_cost {
+            budget_limited = true;
+            break;
+        }
         let headers = source.headers_in_range(probe_h, probe_h).await?;
         let header = headers
             .into_iter()
@@ -931,17 +1044,21 @@ async fn find_anchor_via_canister_probes<K: FinalityCanister, S: ChainSource>(
         let probe_batches = idx + 1;
         match canister.submit_headers(&[header]).await? {
             Ok(res) => {
-                return Ok(ReorgAnchor {
+                return Ok(Some(ReorgAnchor {
                     anchor_height: probe_h,
                     anchor_hash: header_hash,
                     probe_accepted: res.accepted,
                     probe_batches,
                     last_probe_result: Some(res),
-                });
+                }));
             }
             Err(msg) if is_unknown_parent_error(&msg) => continue,
             Err(msg) => bail!("canister rejected reorg probe at height {probe_h}: {msg}"),
         }
+    }
+
+    if budget_limited {
+        return Ok(None);
     }
 
     bail!(
@@ -1127,6 +1244,27 @@ fn canister_ahead_outcome(
         canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
         source_tip_height: Some(src_h),
         remaining_lag: Some(0),
+        reorg_ancestor_height: None,
+        error: None,
+    }
+}
+
+fn budget_exhausted_reorg_outcome(
+    chain_cfg: &ChainConfig,
+    can_h: u64,
+    can_hash: [u8; 32],
+    src_h: u64,
+) -> ChainSyncOutcome {
+    ChainSyncOutcome {
+        chain: chain_cfg.chain.as_str(),
+        enabled: true,
+        status: "budget_exhausted",
+        accepted: 0,
+        batches_submitted: 0,
+        canister_tip_height: Some(can_h),
+        canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
+        source_tip_height: Some(src_h),
+        remaining_lag: Some(src_h.saturating_sub(can_h)),
         reorg_ancestor_height: None,
         error: None,
     }
@@ -1540,7 +1678,7 @@ mod tests {
         let mut cfg = test_chain_config(40);
         cfg.source_kind = SourceKind::Blockbook;
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| {
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| {
             source.remaining()
         }))
         .unwrap();
@@ -1550,7 +1688,7 @@ mod tests {
         assert!(source.remaining() >= SUBMIT_AND_POLL_RESERVE);
 
         let source2 = MockSource::new(&full, &[]).with_budget(39, 1);
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source2, 64, &|| {
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source2, 64, 0, &|| {
             source2.remaining()
         }))
         .unwrap();
@@ -1578,7 +1716,7 @@ mod tests {
         let source = MockSource::new(&canonical, &[]);
         let cfg = test_chain_config(16);
 
-        let res = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let res = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(res.status, "reorg_synced");
         assert_eq!(res.canister_tip_height, Some(106));
         assert_eq!(
@@ -1607,6 +1745,7 @@ mod tests {
             &canister1,
             &source_with_orphans,
             64,
+            0,
             &|| 1_000,
         ))
         .unwrap();
@@ -1624,6 +1763,7 @@ mod tests {
             &canister2,
             &source_no_orphans,
             64,
+            0,
             &|| 1_000,
         ))
         .unwrap();
@@ -1637,7 +1777,15 @@ mod tests {
         let same_chain = build_chain(100, [0x00; 32], 6, 4, 1_700_000_000);
         let canister3 = MockCanister::new(&same_chain);
         let lagging_source = MockSource::new(&same_chain[..4], &[]);
-        let res3 = block_on(sync_chain(&cfg, &canister3, &lagging_source, 64, &|| 1_000)).unwrap();
+        let res3 = block_on(sync_chain(
+            &cfg,
+            &canister3,
+            &lagging_source,
+            64,
+            0,
+            &|| 1_000,
+        ))
+        .unwrap();
         assert_eq!(res3.status, "canister_ahead");
         assert_eq!(res3.accepted, 0);
     }
@@ -1658,12 +1806,12 @@ mod tests {
         let source = MockSource::new(&canonical, &old_heavy);
         let cfg = test_chain_config(4);
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick1.status, "reorg_in_progress");
         assert_eq!(tick1.accepted, 4);
         assert_eq!(tick1.canister_tip_height, Some(103));
 
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick2.status, "reorg_synced");
         assert_eq!(tick2.accepted, 4);
         assert_eq!(tick2.canister_tip_height, Some(108));
@@ -1694,7 +1842,7 @@ mod tests {
         let source = MockSource::new(&canonical, &old_fork);
         let cfg = test_chain_config(1);
 
-        let tick = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick.status, "reorg_in_progress");
         assert_eq!(tick.accepted, 1);
     }
@@ -1706,23 +1854,23 @@ mod tests {
         let source = MockSource::new(&full, &[]);
         let cfg = test_chain_config(4);
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick1.status, "synced");
         assert_eq!(tick1.accepted, 4);
         assert_eq!(tick1.canister_tip_height, Some(104));
         assert_eq!(tick1.remaining_lag, Some(7));
 
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick2.accepted, 4);
         assert_eq!(tick2.canister_tip_height, Some(108));
         assert_eq!(tick2.remaining_lag, Some(3));
 
-        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick3.accepted, 3);
         assert_eq!(tick3.canister_tip_height, Some(111));
         assert_eq!(tick3.remaining_lag, Some(0));
 
-        let tick4 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick4 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick4.status, "up_to_date");
         assert_eq!(tick4.accepted, 0);
     }
@@ -1743,7 +1891,7 @@ mod tests {
         let source = MockSource::new(&canonical, &orphan_fork);
         let cfg = test_chain_config(16);
 
-        let res = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let res = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(res.status, "reorg_synced");
         assert_eq!(res.reorg_ancestor_height, Some(104));
         assert_eq!(res.accepted, 5);
@@ -1771,7 +1919,7 @@ mod tests {
         let source = MockSource::new(&canonical, &[]);
         let cfg = test_chain_config(16);
 
-        let res = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let res = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(res.status, "reorg_synced");
         assert_eq!(res.canister_tip_height, Some(109));
         assert_eq!(res.accepted, 5);
@@ -1797,15 +1945,15 @@ mod tests {
         let source = MockSource::new(&canonical, &orphan_fork);
         let cfg = test_chain_config(4);
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick1.status, "reorg_in_progress");
         assert_eq!(tick1.accepted, 4);
 
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick2.status, "reorg_in_progress");
         assert_eq!(tick2.accepted, 4);
 
-        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| 1_000)).unwrap();
         assert_eq!(tick3.status, "reorg_synced");
         assert_eq!(tick3.accepted, 3);
         assert_eq!(tick3.canister_tip_height, Some(122));
@@ -1986,7 +2134,10 @@ mod tests {
         };
         let cfg = test_chain_config(40);
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| budget1.get())).unwrap();
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| {
+            budget1.get()
+        }))
+        .unwrap();
         assert_eq!(tick1.status, "reorg_synced");
         assert_eq!(tick1.accepted, 20);
         assert_eq!(tick1.canister_tip_height, Some(120));
@@ -1994,7 +2145,10 @@ mod tests {
 
         // Reset budget for tick 2 and confirm the remaining 10 headers catch up completely.
         budget1.set(13);
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| budget1.get())).unwrap();
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| {
+            budget1.get()
+        }))
+        .unwrap();
         assert_eq!(tick2.status, "synced");
         assert_eq!(tick2.accepted, 10);
         assert_eq!(tick2.canister_tip_height, Some(130));
@@ -2086,7 +2240,10 @@ mod tests {
         };
         let cfg = test_chain_config(40);
 
-        let tick = block_on(sync_chain(&cfg, &canister, &source, 64, &|| budget.get())).unwrap();
+        let tick = block_on(sync_chain(&cfg, &canister, &source, 64, 0, &|| {
+            budget.get()
+        }))
+        .unwrap();
         assert_eq!(tick.status, "reorg_synced");
         assert!(
             tick.accepted >= 10,
@@ -2229,7 +2386,7 @@ mod tests {
             chain_budget: Rc::clone(&btc_rem),
             global_budget: Rc::clone(&global_budget),
         };
-        let btc_res = block_on(sync_chain(&btc_cfg, &btc_can, &btc_src, 64, &|| {
+        let btc_res = block_on(sync_chain(&btc_cfg, &btc_can, &btc_src, 64, 0, &|| {
             btc_rem.get()
         }))
         .unwrap();
@@ -2256,7 +2413,7 @@ mod tests {
             chain_budget: Rc::clone(&ltc_rem),
             global_budget: Rc::clone(&global_budget),
         };
-        let ltc_res = block_on(sync_chain(&ltc_cfg, &ltc_can, &ltc_src, 64, &|| {
+        let ltc_res = block_on(sync_chain(&ltc_cfg, &ltc_can, &ltc_src, 64, 0, &|| {
             ltc_rem.get()
         }))
         .unwrap();
@@ -2282,7 +2439,7 @@ mod tests {
             chain_budget: Rc::clone(&doge_rem),
             global_budget: Rc::clone(&global_budget),
         };
-        let doge_res = block_on(sync_chain(&doge_cfg, &doge_can, &doge_src, 64, &|| {
+        let doge_res = block_on(sync_chain(&doge_cfg, &doge_can, &doge_src, 64, 0, &|| {
             doge_rem.get()
         }))
         .unwrap();
@@ -2295,5 +2452,230 @@ mod tests {
         assert_eq!(rotated_chain_indices(300, 3), vec![1, 2, 0]);
         assert_eq!(rotated_chain_indices(600, 3), vec![2, 0, 1]);
         assert_eq!(rotated_chain_indices(900, 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn eight_block_reorg_on_esplora_succeeds_within_19_subrequest_3chain_share() {
+        // Reproduces Greptile P1 #5027700728: 3 enabled chains with default 40-request budget
+        // (BTC on Esplora, LTC catching up on Blockbook, DOGE catching up on JSON-RPC).
+        // BTC gets 19 requests when first; an 8-block fork must resolve and switch tip on tick 1
+        // while preserving LTC's 10-request and DOGE's 11-request progress guarantees.
+        let mut btc_cfg = test_chain_config(40);
+        btc_cfg.chain = Chain::Bitcoin;
+        btc_cfg.source_kind = SourceKind::Esplora;
+
+        let mut ltc_cfg = test_chain_config(40);
+        ltc_cfg.chain = Chain::Litecoin;
+        ltc_cfg.source_kind = SourceKind::Blockbook;
+
+        let mut doge_cfg = test_chain_config(16);
+        doge_cfg.chain = Chain::Dogecoin;
+        doge_cfg.source_kind = SourceKind::JsonRpc;
+        doge_cfg.rpc_block_batch_size = 4;
+
+        let global_budget = Rc::new(Cell::new(40usize));
+        let btc_share =
+            allocate_chain_budget(global_budget.get(), &btc_cfg, &[&ltc_cfg, &doge_cfg]);
+        assert_eq!(btc_share, 19);
+
+        let shared = build_chain(100, [0x00; 32], 1, 1, 1_700_000_000); // 100
+        let lca = &shared[0];
+        let orphan_fork = build_chain(101, lca.hash, 8, 2, lca.time + 600); // 101..=108
+        let canon_fork = build_chain(101, lca.hash, 12, 3, lca.time + 600); // 101..=112
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(orphan_fork.clone());
+        let mut canonical = shared;
+        canonical.extend(canon_fork);
+
+        let btc_rem = Rc::new(Cell::new(btc_share));
+        let btc_inner_can = MockCanister::new(&canister_seed);
+        let btc_inner_src = MockSource::new(&canonical, &orphan_fork);
+
+        struct EsploraMeteredCan<'a> {
+            inner: &'a MockCanister,
+            rem: Rc<Cell<usize>>,
+            global: Rc<Cell<usize>>,
+        }
+        impl FinalityCanister for EsploraMeteredCan<'_> {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<TipInfo>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.global.set(self.global.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn submit_headers<'a>(
+                &'a self,
+                headers: &'a [Vec<u8>],
+            ) -> BoxFuture<'a, anyhow::Result<Result<SubmitHeadersResult, String>>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.global.set(self.global.get().checked_sub(1).unwrap());
+                self.inner.submit_headers(headers)
+            }
+        }
+        struct EsploraMeteredSrc<'a> {
+            inner: &'a MockSource,
+            rem: Rc<Cell<usize>>,
+            global: Rc<Cell<usize>>,
+        }
+        impl ChainSource for EsploraMeteredSrc<'_> {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<SourceTip>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.global.set(self.global.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn canonical_hashes(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                self.rem.set(self.rem.get().checked_sub(pages).unwrap());
+                self.global
+                    .set(self.global.get().checked_sub(pages).unwrap());
+                self.inner.canonical_hashes(start_height, end_height)
+            }
+            fn headers_in_range(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                self.rem.set(self.rem.get().checked_sub(pages).unwrap());
+                self.global
+                    .set(self.global.get().checked_sub(pages).unwrap());
+                self.inner.headers_in_range(start_height, end_height)
+            }
+            fn header_link(
+                &self,
+                block_hash: [u8; 32],
+            ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.global.set(self.global.get().checked_sub(1).unwrap());
+                self.inner.header_link(block_hash)
+            }
+        }
+
+        let btc_can = EsploraMeteredCan {
+            inner: &btc_inner_can,
+            rem: Rc::clone(&btc_rem),
+            global: Rc::clone(&global_budget),
+        };
+        let btc_src = EsploraMeteredSrc {
+            inner: &btc_inner_src,
+            rem: Rc::clone(&btc_rem),
+            global: Rc::clone(&global_budget),
+        };
+
+        let btc_res = block_on(sync_chain(&btc_cfg, &btc_can, &btc_src, 64, 0, &|| {
+            btc_rem.get()
+        }))
+        .unwrap();
+        assert_eq!(btc_res.status, "reorg_synced");
+        assert_eq!(btc_res.reorg_ancestor_height, Some(100));
+        assert_eq!(btc_res.accepted, 10);
+        assert_eq!(btc_res.canister_tip_height, Some(110));
+        // Reserve for LTC (10) + DOGE (11) = 21 remains untouched (plus 5 unused poll headroom).
+        assert!(global_budget.get() >= 21);
+    }
+
+    #[test]
+    fn deep_16_block_reorg_under_tight_19_subrequest_budget_advances_across_ticks() {
+        // Fork depth (16) exceeds what Tier 1 can walk within 19 subrequests. Even ticks stop
+        // Tier 1 before exhausting the reserve and odd ticks run rotated Tier 2 probes directly,
+        // so the fork still attaches and converges cleanly across ticks without stalling.
+        let shared = build_chain(100, [0x00; 32], 1, 1, 1_700_000_000); // 100
+        let lca = &shared[0];
+        let orphan_fork = build_chain(101, lca.hash, 16, 2, lca.time + 600); // 101..=116
+        let canon_fork = build_chain(101, lca.hash, 20, 3, lca.time + 600); // 101..=120
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(orphan_fork.clone());
+        let mut canonical = shared;
+        canonical.extend(canon_fork);
+
+        let budget = Rc::new(Cell::new(19usize));
+        let inner_can = MockCanister::new(&canister_seed);
+        let inner_src = MockSource::new(&canonical, &orphan_fork);
+
+        struct TickCan<'a> {
+            inner: &'a MockCanister,
+            rem: Rc<Cell<usize>>,
+        }
+        impl FinalityCanister for TickCan<'_> {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<TipInfo>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn submit_headers<'a>(
+                &'a self,
+                headers: &'a [Vec<u8>],
+            ) -> BoxFuture<'a, anyhow::Result<Result<SubmitHeadersResult, String>>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.inner.submit_headers(headers)
+            }
+        }
+        struct TickSrc<'a> {
+            inner: &'a MockSource,
+            rem: Rc<Cell<usize>>,
+        }
+        impl ChainSource for TickSrc<'_> {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<SourceTip>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn canonical_hashes(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                self.rem.set(self.rem.get().checked_sub(pages).unwrap());
+                self.inner.canonical_hashes(start_height, end_height)
+            }
+            fn headers_in_range(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                self.rem.set(self.rem.get().checked_sub(pages).unwrap());
+                self.inner.headers_in_range(start_height, end_height)
+            }
+            fn header_link(
+                &self,
+                block_hash: [u8; 32],
+            ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
+                self.rem.set(self.rem.get().checked_sub(1).unwrap());
+                self.inner.header_link(block_hash)
+            }
+        }
+
+        let can = TickCan {
+            inner: &inner_can,
+            rem: Rc::clone(&budget),
+        };
+        let src = TickSrc {
+            inner: &inner_src,
+            rem: Rc::clone(&budget),
+        };
+        let cfg = test_chain_config(40);
+
+        let mut synced = false;
+        for tick in 0..8u64 {
+            budget.set(19);
+            let now = tick * CRON_ROTATION_SECS;
+            let res = block_on(sync_chain(&cfg, &can, &src, 64, now, &|| budget.get())).unwrap();
+            if res.canister_tip_height == Some(120)
+                && res.canister_tip_hash
+                    == Some(internal_to_rpc_hex(&canonical.last().unwrap().hash))
+            {
+                synced = true;
+                break;
+            }
+        }
+        assert!(
+            synced,
+            "16-block reorg must converge within 8 ticks under 19-subrequest cap"
+        );
     }
 }
