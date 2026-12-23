@@ -175,6 +175,32 @@ impl<C: UtxoChain> UtxoTx<C> {
         }
     }
 
+    /// 32-byte BLAKE3 spell commitment digest from the single spell `OP_RETURN`, if present.
+    pub fn spell_commitment(&self) -> Option<[u8; 32]> {
+        spell_commitment_hash(self.inner())
+    }
+
+    /// Attach off-chain spell CBOR bytes, preserving any existing finality certificate.
+    pub fn with_spell(self, spell: Vec<u8>) -> Self {
+        match self {
+            Self::Simple(tx) => Self::extended(tx, Some(spell), None),
+            Self::Extended { tx, finality, .. } => Self::extended(tx, Some(spell), finality),
+        }
+    }
+
+    /// Attach a Falcon-1024 finality certificate, preserving any existing off-chain spell bytes.
+    pub fn with_finality(self, finality: FinalityCert) -> Self {
+        match self {
+            Self::Simple(tx) => Self::extended(tx, None, Some(finality)),
+            Self::Extended { tx, spell, .. } => Self::extended(tx, spell, Some(finality)),
+        }
+    }
+
+    /// Consensus-encoded raw transaction bytes.
+    pub fn consensus_bytes(&self) -> Vec<u8> {
+        bitcoin::consensus::encode::serialize(self.inner())
+    }
+
     /// Consensus hex encoding of the hosting transaction.
     pub fn hex(&self) -> String {
         serialize_hex(self.inner())
@@ -200,22 +226,12 @@ impl<C: UtxoChain> UtxoTx<C> {
     /// unexpected attachment so callers such as `virtual_spell_with_pins` fail closed rather than
     /// stripping charms.
     fn validate_spell_attachment(&self) -> anyhow::Result<Option<&[u8]>> {
-        let op_returns: Vec<&TxOut> = self
-            .inner()
-            .output
-            .iter()
-            .filter(is_spell_op_return)
-            .collect();
-        if op_returns.len() == 1
-            && let Ok((marker, payload)) = op_return_marker_and_payload(op_returns[0])
-            && marker == SPELL_MARKER
-            && payload.len() == SPELL_COMMITMENT_LEN
-        {
+        if let Some(expected_hash) = self.spell_commitment() {
             let spell_bytes = self.spell_bytes().ok_or_else(|| {
                 anyhow!("missing off-chain spell bytes for 32-byte BLAKE3 commitment")
             })?;
             ensure!(
-                blake3::hash(spell_bytes).as_bytes() == payload,
+                blake3::hash(spell_bytes).as_bytes() == &expected_hash,
                 "off-chain spell BLAKE3 digest does not match OP_RETURN commitment"
             );
             return Ok(Some(spell_bytes));
@@ -474,6 +490,20 @@ pub fn spell_commitment_op_return(spell_cbor: &[u8]) -> ScriptBuf {
         .push_slice(<&PushBytes>::try_from(SPELL_MARKER).expect("4-byte marker"))
         .push_slice(digest.as_bytes())
         .into_script()
+}
+
+/// Extract the 32-byte BLAKE3 spell commitment digest from `tx` when it contains a single
+/// spell `OP_RETURN` carrying [`SPELL_MARKER`] and a canonical 32-byte push payload.
+pub fn spell_commitment_hash(tx: &Transaction) -> Option<[u8; 32]> {
+    let op_returns: Vec<&TxOut> = tx.output.iter().filter(is_spell_op_return).collect();
+    if op_returns.len() != 1 {
+        return None;
+    }
+    let (marker, payload) = op_return_marker_and_payload(op_returns[0]).ok()?;
+    if marker != SPELL_MARKER || payload.len() != SPELL_COMMITMENT_LEN {
+        return None;
+    }
+    payload.try_into().ok()
 }
 
 /// Check if a transaction output is a spell `OP_RETURN`: `OP_RETURN` followed by a minimal push of
@@ -1607,5 +1637,66 @@ mod tests {
                 .virtual_spell_with_pins(&SPELL_VK, &next, &pins)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn spell_commitment_hash_and_attachment_helpers_preserve_fields_across_all_utxo_chains() {
+        let carried = token_spell(88);
+        let (tx, spell_cbor, _) =
+            proven_v16_commitment_tx(vec![spending([0xc9; 32], 0)], 1, &SPELL_VK, &carried);
+        let expected_hash = *blake3::hash(&spell_cbor).as_bytes();
+        assert_eq!(spell_commitment_hash(&tx), Some(expected_hash));
+
+        // Inline and plain txs have no 32-byte commitment hash.
+        let (inline_tx, _) = proven_v16_tx(vec![spending([0xc8; 32], 0)], 1, &SPELL_VK, &carried);
+        assert_eq!(spell_commitment_hash(&inline_tx), None);
+        assert_eq!(spell_commitment_hash(&plain_tx(7)), None);
+
+        let cert = FinalityCert {
+            block_height: 980_000,
+            signature: vec![0xab; 1280],
+        };
+
+        for bare in [
+            Tx::Bitcoin(BitcoinTx::Simple(tx.clone())),
+            Tx::Litecoin(LitecoinTx::Simple(tx.clone())),
+            Tx::Dogecoin(DogecoinTx::Simple(tx.clone())),
+        ] {
+            assert_eq!(bare.utxo_spell_commitment(), Some(expected_hash));
+            assert_eq!(bare.utxo_spell_bytes(), None);
+            assert_eq!(
+                bare.utxo_consensus_bytes().unwrap(),
+                bitcoin::consensus::encode::serialize(&tx)
+            );
+
+            let with_spell = bare.clone().with_utxo_spell(spell_cbor.clone()).unwrap();
+            assert_eq!(with_spell.utxo_spell_bytes(), Some(spell_cbor.as_slice()));
+
+            let with_both = with_spell.with_utxo_finality(cert.clone()).unwrap();
+            assert_eq!(with_both.utxo_spell_bytes(), Some(spell_cbor.as_slice()));
+            match &with_both {
+                Tx::Bitcoin(u) => assert_eq!(u.finality(), Some(&cert)),
+                Tx::Litecoin(u) => assert_eq!(u.finality(), Some(&cert)),
+                Tx::Dogecoin(u) => assert_eq!(u.finality(), Some(&cert)),
+                _ => unreachable!(),
+            }
+
+            // Attaching finality first, then spell, also preserves finality.
+            let finality_first = bare
+                .with_utxo_finality(cert.clone())
+                .unwrap()
+                .with_utxo_spell(spell_cbor.clone())
+                .unwrap();
+            assert_eq!(finality_first, with_both);
+        }
+
+        // Non-UTXO chains reject UTXO attachment helpers.
+        let cardano: Tx = serde_json::from_str(include_str!("../../charms-verifier/test/cardano-tx.json"))
+            .unwrap();
+        assert_eq!(cardano.utxo_spell_commitment(), None);
+        assert_eq!(cardano.utxo_spell_bytes(), None);
+        assert!(cardano.utxo_consensus_bytes().is_err());
+        assert!(cardano.clone().with_utxo_spell(spell_cbor).is_err());
+        assert!(cardano.with_utxo_finality(cert).is_err());
     }
 }

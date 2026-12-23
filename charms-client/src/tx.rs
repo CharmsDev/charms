@@ -234,6 +234,74 @@ impl Tx {
             Tx::Litecoin(tx) => tx.hex(),
         }
     }
+
+    /// 32-byte BLAKE3 spell commitment digest for a UTXO transaction carrying a commitment
+    /// `OP_RETURN`, or `None` for non-UTXO transactions and inline/plain transactions.
+    pub fn utxo_spell_commitment(&self) -> Option<[u8; 32]> {
+        match self {
+            Tx::Bitcoin(tx) => tx.spell_commitment(),
+            Tx::Litecoin(tx) => tx.spell_commitment(),
+            Tx::Dogecoin(tx) => tx.spell_commitment(),
+            Tx::Cardano(_) | Tx::Ethereum(_) => None,
+        }
+    }
+
+    /// Attached off-chain spell CBOR bytes for a UTXO transaction, if present.
+    pub fn utxo_spell_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Tx::Bitcoin(tx) => tx.spell_bytes(),
+            Tx::Litecoin(tx) => tx.spell_bytes(),
+            Tx::Dogecoin(tx) => tx.spell_bytes(),
+            Tx::Cardano(_) | Tx::Ethereum(_) => None,
+        }
+    }
+
+    /// Consensus-encoded raw bytes of a UTXO transaction.
+    pub fn utxo_consensus_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Tx::Bitcoin(tx) => Ok(tx.consensus_bytes()),
+            Tx::Litecoin(tx) => Ok(tx.consensus_bytes()),
+            Tx::Dogecoin(tx) => Ok(tx.consensus_bytes()),
+            Tx::Cardano(_) | Tx::Ethereum(_) => {
+                bail!("transaction is on {}, not a UTXO chain", Chain::from(self).as_ref())
+            }
+        }
+    }
+
+    /// Attach off-chain spell CBOR bytes to a UTXO transaction, preserving any existing
+    /// finality certificate.
+    pub fn with_utxo_spell(self, spell: Vec<u8>) -> anyhow::Result<Self> {
+        match self {
+            Tx::Bitcoin(tx) => Ok(Tx::Bitcoin(tx.with_spell(spell))),
+            Tx::Litecoin(tx) => Ok(Tx::Litecoin(tx.with_spell(spell))),
+            Tx::Dogecoin(tx) => Ok(Tx::Dogecoin(tx.with_spell(spell))),
+            other @ (Tx::Cardano(_) | Tx::Ethereum(_)) => {
+                bail!(
+                    "off-chain spell attachment is only supported on UTXO chains, not {}",
+                    Chain::from(&other).as_ref()
+                )
+            }
+        }
+    }
+
+    /// Attach a Falcon-1024 finality certificate to a UTXO transaction, preserving any existing
+    /// off-chain spell bytes.
+    pub fn with_utxo_finality(
+        self,
+        finality: crate::finality::FinalityCert,
+    ) -> anyhow::Result<Self> {
+        match self {
+            Tx::Bitcoin(tx) => Ok(Tx::Bitcoin(tx.with_finality(finality))),
+            Tx::Litecoin(tx) => Ok(Tx::Litecoin(tx.with_finality(finality))),
+            Tx::Dogecoin(tx) => Ok(Tx::Dogecoin(tx.with_finality(finality))),
+            other @ (Tx::Cardano(_) | Tx::Ethereum(_)) => {
+                bail!(
+                    "PoW finality attachment is only supported on UTXO chains, not {}",
+                    Chain::from(&other).as_ref()
+                )
+            }
+        }
+    }
 }
 
 /// Extract a [`NormalizedSpell`] from a transaction and verify it.
