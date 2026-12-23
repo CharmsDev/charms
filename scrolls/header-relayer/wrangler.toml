@@ -1,0 +1,60 @@
+name = "scrolls-header-relayer"
+main = "build/index.js"
+compatibility_date = "2026-12-22"
+
+[build]
+command = "cargo install -q --locked --version '=0.7.5' worker-build && worker-build --release"
+
+[triggers]
+# Run every 5 minutes (24 ticks per 2-hour finality freshness window).
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[vars]
+# Internet Computer HTTP API host (https://icp-api.io or https://ic0.app).
+IC_HOST = "https://icp-api.io"
+
+# Maximum blocks to walk back when resolving a fork/reorg.
+MAX_REORG_WALKBACK = "64"
+
+# Outbound subrequest guard per invocation (keeps headroom under Workers Free 50-subrequest cap;
+# raise on Workers Paid if desired).
+MAX_SUBREQUESTS_PER_TICK = "40"
+
+# Edge cache TTL (seconds) shared by `GET /health` and `GET /status` to prevent anonymous callers
+# from amplifying upstream API traffic (clamped to <= 300s; 0 disables caching).
+STATUS_CACHE_TTL_SECS = "30"
+
+# Leave a chain's *_CANISTER_ID empty to disable relaying for that chain.
+# Pass RPC credentials exclusively via `wrangler secret put` on `BTC_AUTH_HEADER`,
+# `LTC_AUTH_HEADER`, or `DOGE_AUTH_HEADER` — do not embed API keys in endpoint URLs.
+
+# Bitcoin (`finality_bitcoin`): Esplora, Blockbook, or JSON-RPC.
+BTC_CANISTER_ID = ""
+BTC_SOURCE_KIND = "esplora"
+BTC_ENDPOINT = "https://mempool.space/api"
+BTC_MAX_HEADERS_PER_TICK = "40"
+
+# Litecoin (`finality_litecoin`): Esplora, Blockbook, or JSON-RPC.
+LTC_CANISTER_ID = ""
+LTC_SOURCE_KIND = "esplora"
+LTC_ENDPOINT = "https://litecoinspace.org/api"
+LTC_MAX_HEADERS_PER_TICK = "40"
+
+# Dogecoin (`finality_dogecoin`): requires JSON-RPC supporting `getblockchaininfo`,
+# `getblockhash`, and `getblock <hash> false` for full AuxPoW wire headers.
+DOGE_CANISTER_ID = ""
+DOGE_SOURCE_KIND = "jsonrpc"
+DOGE_ENDPOINT = ""
+DOGE_MAX_HEADERS_PER_TICK = "16"
+DOGE_RPC_BLOCK_BATCH_SIZE = "4"
