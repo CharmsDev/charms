@@ -5,8 +5,8 @@
 //! BLAKE3 digest before being returned or attached to [`charms_client::bitcoin_tx::UtxoTx`].
 
 use crate::ic::{
-    BlobHttpTransport, CanisterTransport, IcClientConfig, non_empty_env, normalize_http_url,
-    parse_optional_principal, parse_optional_u128, update_with_cycles,
+    BlobHttpTransport, CanisterTransport, IcClientConfig, MAX_BLOB_RESPONSE_BYTES, non_empty_env,
+    normalize_http_url, parse_optional_principal, parse_optional_u128, update_with_cycles,
 };
 use anyhow::{Context, anyhow, bail, ensure};
 use candid::{CandidType, Principal};
@@ -468,6 +468,11 @@ pub fn parse_blob_hash(hex_str: &str) -> anyhow::Result<[u8; 32]> {
 }
 
 fn verify_blob_digest(blob: Vec<u8>, expected: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        blob.len() <= MAX_BLOB_RESPONSE_BYTES,
+        "fetched blob is {} bytes, exceeding maximum allowed size of {MAX_BLOB_RESPONSE_BYTES} bytes",
+        blob.len()
+    );
     let actual = *blake3::hash(&blob).as_bytes();
     ensure!(
         &actual == expected,
@@ -844,6 +849,25 @@ mod tests {
         *transport.corrupt_next_get.lock().unwrap() = true;
         let err = client.get(&hash).await.unwrap_err();
         assert!(err.to_string().contains("BLAKE3 digest mismatch"), "{err}");
+
+        // Oversized blob exceeding MAX_BLOB_RESPONSE_BYTES is rejected before hashing.
+        let oversized = vec![0x5a; MAX_BLOB_RESPONSE_BYTES + 1];
+        let oversized_hash = transport.insert(oversized);
+        let err = client.get(&oversized_hash).await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding maximum allowed size"),
+            "{err}"
+        );
+
+        let candid_client = BlobsClient::new(
+            &transport,
+            BlobsConfig::default().with_canister_id(Some(canister)),
+        );
+        let err = candid_client.get(&oversized_hash).await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding maximum allowed size"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

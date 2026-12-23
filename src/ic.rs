@@ -15,6 +15,11 @@ pub const IC_CYCLES_WALLET_ENV: &str = "CHARMS_IC_CYCLES_WALLET";
 pub const IC_ROOT_KEY_ENV: &str = "CHARMS_IC_ROOT_KEY";
 /// Expected byte length of a DER-encoded IC BLS12-381 root public key.
 pub const IC_ROOT_KEY_LEN: usize = 133;
+/// Maximum HTTP body accepted for content-addressed `charms_blobs` reads (`3 MiB - 1 KiB`,
+/// matching the canister's `MAX_BLOB_BYTES_LIMIT`).
+pub const MAX_BLOB_RESPONSE_BYTES: usize = 3 * 1024 * 1024 - 1024;
+/// Maximum HTTP body accepted for IC HTTP API v2/v3 CBOR responses (4 MiB).
+pub const MAX_IC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default IC HTTP API boundary endpoint.
 pub const DEFAULT_IC_URL: &str = IC_URL;
@@ -274,10 +279,50 @@ pub async fn update_with_cycles<T: CanisterTransport>(
     }
 }
 
+/// Rejects an HTTP `Content-Length` header value that exceeds `max_bytes` before reading frames.
+#[cfg(any(test, all(feature = "teevm", target_os = "wasi", target_env = "p3")))]
+pub(crate) fn check_content_length_header(
+    value: Option<&str>,
+    max_bytes: usize,
+) -> anyhow::Result<()> {
+    if let Some(raw) = value
+        && let Ok(declared) = raw.trim().parse::<u64>()
+    {
+        ensure!(
+            declared <= max_bytes as u64,
+            "HTTP response Content-Length {declared} exceeds limit of {max_bytes} bytes"
+        );
+    }
+    Ok(())
+}
+
+/// Appends `chunk` into `out` if the combined size stays within `max_bytes`, failing before
+/// allocating for an oversized frame.
+#[cfg(any(test, all(feature = "teevm", target_os = "wasi", target_env = "p3")))]
+pub(crate) fn append_bounded_chunk(
+    out: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> anyhow::Result<()> {
+    let next_len = out
+        .len()
+        .checked_add(chunk.len())
+        .ok_or_else(|| anyhow!("HTTP response size overflow"))?;
+    ensure!(
+        next_len <= max_bytes,
+        "HTTP response body exceeds limit of {max_bytes} bytes"
+    );
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
 /// WASI 0.3 IC HTTP v3/v2 and HTTP gateway transport.
 #[cfg(all(feature = "teevm", target_os = "wasi", target_env = "p3"))]
 pub mod wasi {
-    use super::{BlobHttpTransport, CanisterTransport, IcClientConfig};
+    use super::{
+        BlobHttpTransport, CanisterTransport, IcClientConfig, MAX_BLOB_RESPONSE_BYTES,
+        MAX_IC_RESPONSE_BYTES, append_bounded_chunk, check_content_length_header,
+    };
     use anyhow::{Context, anyhow, bail, ensure};
     use candid::Principal;
     use http_body_util::{BodyExt, Full};
@@ -537,7 +582,7 @@ pub mod wasi {
                 .header("accept", "application/octet-stream")
                 .body(Full::new(bytes::Bytes::new()))
                 .context("building HTTP GET request")?;
-            send_http(request).await
+            send_http(request, MAX_BLOB_RESPONSE_BYTES).await
         }
     }
 
@@ -566,11 +611,12 @@ pub mod wasi {
             .header("content-type", "application/cbor")
             .body(Full::new(bytes::Bytes::from(body)))
             .context("building IC HTTP POST request")?;
-        send_http(request).await
+        send_http(request, MAX_IC_RESPONSE_BYTES).await
     }
 
     async fn send_http(
         request: http::Request<Full<bytes::Bytes>>,
+        max_bytes: usize,
     ) -> anyhow::Result<(u16, Vec<u8>)> {
         let wasi_req = http_into_wasi_request(request)
             .map_err(|e| anyhow!("converting HTTP request to WASI: {e:?}"))?;
@@ -580,13 +626,20 @@ pub mod wasi {
         let resp = http_from_wasi_response(wasi_resp)
             .map_err(|e| anyhow!("converting WASI HTTP response: {e:?}"))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| anyhow!("reading HTTP response body failed: {e}"))?
-            .to_bytes()
-            .to_vec();
+        let content_length = resp
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok());
+        check_content_length_header(content_length, max_bytes)?;
+
+        let mut incoming = resp.into_body();
+        let mut body = Vec::new();
+        while let Some(frame) = incoming.frame().await {
+            let frame = frame.map_err(|e| anyhow!("reading HTTP response body failed: {e}"))?;
+            if let Some(data) = frame.data_ref() {
+                append_bounded_chunk(&mut body, data, max_bytes)?;
+            }
+        }
         Ok((status, body))
     }
 
@@ -757,5 +810,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("out of cycles"), "{err}");
+    }
+
+    #[test]
+    fn bounded_http_response_helpers_reject_oversized_content_length_and_frames() {
+        check_content_length_header(None, 16).unwrap();
+        check_content_length_header(Some("16"), 16).unwrap();
+        check_content_length_header(Some("not-a-number"), 16).unwrap();
+        let err = check_content_length_header(Some("17"), 16).unwrap_err();
+        assert!(err.to_string().contains("exceeds limit of 16 bytes"), "{err}");
+
+        let mut buf = Vec::new();
+        append_bounded_chunk(&mut buf, &[1; 10], 16).unwrap();
+        append_bounded_chunk(&mut buf, &[2; 6], 16).unwrap();
+        assert_eq!(buf.len(), 16);
+
+        let err = append_bounded_chunk(&mut buf, &[3], 16).unwrap_err();
+        assert!(err.to_string().contains("exceeds limit of 16 bytes"), "{err}");
+        assert_eq!(buf.len(), 16, "overflowing frame must not be buffered");
     }
 }

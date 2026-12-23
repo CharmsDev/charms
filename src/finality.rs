@@ -348,7 +348,15 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
             candid::decode_one(&reply).context("decoding finality::vkey reply")?;
         let vkey_hex =
             result.map_err(|e| anyhow!("{} finality canister vkey failed: {e}", chain.as_ref()))?;
-        let bytes = hex::decode(vkey_hex.trim()).with_context(|| {
+        let trimmed = vkey_hex.trim();
+        ensure!(
+            trimmed.len() == FALCON_1024_PUBKEY_LEN * 2,
+            "{} finality vkey hex must be {} chars, got {}",
+            chain.as_ref(),
+            FALCON_1024_PUBKEY_LEN * 2,
+            trimmed.len()
+        );
+        let bytes = hex::decode(trimmed).with_context(|| {
             format!("{} finality canister returned non-hex vkey", chain.as_ref())
         })?;
         ensure!(

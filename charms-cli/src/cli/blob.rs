@@ -7,7 +7,11 @@ use charms::{
     ic::{BlobHttpTransport, CanisterTransport},
 };
 use charms_client::tx::Chain;
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 
 /// Reads raw blob bytes from `--file`, `--hex`, or `--tx` (extracting `Extended.spell`).
 pub fn load_put_payload(params: &BlobPutParams) -> Result<Vec<u8>> {
@@ -105,14 +109,38 @@ pub fn write_fetched_blob(bytes: &[u8], out: Option<&Path>, raw: bool) -> Result
 }
 
 fn read_file_or_stdin(path: &Path) -> Result<Vec<u8>> {
+    let max_bytes = charms::ic::MAX_BLOB_RESPONSE_BYTES;
     if path == Path::new("-") || path == Path::new("/dev/stdin") {
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+        std::io::Read::take(std::io::stdin(), (max_bytes + 1) as u64)
+            .read_to_end(&mut bytes)
             .context("reading blob from stdin")?;
+        ensure!(
+            bytes.len() <= max_bytes,
+            "blob input exceeds maximum allowed size of {max_bytes} bytes"
+        );
         return Ok(bytes);
     }
-    fs::read(charms::utils::open_path(path))
-        .with_context(|| format!("reading blob file {}", path.display()))
+    let file = fs::File::open(charms::utils::open_path(path))
+        .with_context(|| format!("opening blob file {}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        ensure!(
+            meta.len() <= max_bytes as u64,
+            "blob file {} is {} bytes, exceeding maximum allowed size of {max_bytes} bytes",
+            path.display(),
+            meta.len()
+        );
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::take(file, (max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading blob file {}", path.display()))?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "blob file {} exceeds maximum allowed size of {max_bytes} bytes",
+        path.display()
+    );
+    Ok(bytes)
 }
 
 #[cfg(test)]
