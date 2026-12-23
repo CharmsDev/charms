@@ -22,6 +22,9 @@ const MAX_LCA_WINDOW: u64 = 10;
 /// Subrequests reserved for one `submit_headers` v3 call plus worst-case `read_state` polling.
 pub const SUBMIT_AND_POLL_RESERVE: usize = 1 + MAX_READ_STATE_POLLS;
 
+/// Minimum subrequest headroom reserved per remaining enabled chain in `run_cron_tick`.
+const MIN_CHAIN_RESERVE: usize = 8;
+
 /// Summary of one cron tick across all three configured chains.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct TickReport {
@@ -131,10 +134,19 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
             outcomes.push(disabled_outcome(chain_cfg));
             continue;
         };
-        let chain_share = budgeted
-            .remaining()
-            .checked_div(remaining_enabled)
-            .unwrap_or(0);
+        let chain_share = if remaining_enabled <= 1 {
+            budgeted.remaining()
+        } else {
+            let reserve_for_others = (remaining_enabled - 1).saturating_mul(MIN_CHAIN_RESERVE);
+            if budgeted.remaining() > reserve_for_others.saturating_add(MIN_CHAIN_RESERVE) {
+                budgeted.remaining() - reserve_for_others
+            } else {
+                budgeted
+                    .remaining()
+                    .checked_div(remaining_enabled)
+                    .unwrap_or(0)
+            }
+        };
         remaining_enabled = remaining_enabled.saturating_sub(1);
         if let Err(err) = chain_cfg.validate_enabled() {
             outcomes.push(error_outcome(chain_cfg, err.to_string()));
@@ -890,7 +902,8 @@ async fn find_anchor_via_canister_probes<K: FinalityCanister, S: ChainSource>(
 
 /// Binary-searches `(anchor.anchor_height, search_hi]` to skip side-branch headers already
 /// inserted on prior ticks during a multi-tick reorg. Stops immediately once a newly accepted
-/// header is found (exact frontier) or `remaining_allowance` / subrequest headroom runs out.
+/// header is found (exact frontier), `remaining_allowance` is spent, or remaining subrequests
+/// would drop below what is needed to still submit a fallback batch from `anchor`.
 async fn advance_anchor_via_frontier_search<K: FinalityCanister, S: ChainSource>(
     chain_cfg: &ChainConfig,
     canister: &K,
@@ -902,10 +915,12 @@ async fn advance_anchor_via_frontier_search<K: FinalityCanister, S: ChainSource>
 ) -> anyhow::Result<()> {
     let mut lo = anchor.anchor_height.saturating_add(1);
     let mut hi = search_hi;
-    let probe_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
+    let probe_worst_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
+    let min_batch_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
+    let min_budget_to_probe = probe_worst_cost.saturating_add(min_batch_cost);
 
     while lo <= hi && *remaining_allowance > 0 {
-        if remaining_subrequests() < probe_cost {
+        if remaining_subrequests() < min_budget_to_probe {
             break;
         }
         let mid = lo + (hi - lo) / 2;
@@ -1133,6 +1148,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::future::Future;
+    use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
     use candid::Principal;
@@ -1816,5 +1832,218 @@ mod tests {
             1_700_000_600 + FRESHNESS_WINDOW_SECS + 1,
         ));
         assert_eq!(stale.fresh, Some(false));
+    }
+
+    #[test]
+    fn reorg_under_tight_13_subrequest_budget_submits_from_lca_instead_of_stalling() {
+        // Reproduces Greptile P1 #5027596254: 13-subrequest chain budget, 1-block reorg
+        // (LCA=100, canister tip=101) with upstream 30 blocks beyond LCA (tip=130).
+        // Counting EVERY subrequest (IC tip, source tip, branch compare, orphan link, LCA hash,
+        // Esplora 10-block pages, and IC submit_headers): after 5 subrequests to find LCA=100,
+        // 8 remain. Frontier search must NOT spend them on a failing midpoint probe; instead it
+        // submits 20 headers directly from LCA+1 on tick 1 (switching tip to 120), then finishes
+        // to 130 on tick 2.
+
+        struct SharedBudgetCanister {
+            inner: MockCanister,
+            budget: Rc<Cell<usize>>,
+        }
+        impl FinalityCanister for SharedBudgetCanister {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<TipInfo>> {
+                let left = self.budget.get();
+                assert!(left >= 1, "subrequest budget exhausted in canister.tip");
+                self.budget.set(left - 1);
+                self.inner.tip()
+            }
+            fn submit_headers<'a>(
+                &'a self,
+                headers: &'a [Vec<u8>],
+            ) -> BoxFuture<'a, anyhow::Result<Result<SubmitHeadersResult, String>>> {
+                let left = self.budget.get();
+                assert!(left >= 1, "subrequest budget exhausted in submit_headers");
+                self.budget.set(left - 1);
+                self.inner.submit_headers(headers)
+            }
+        }
+
+        struct SharedBudgetEsplora {
+            inner: MockSource,
+            budget: Rc<Cell<usize>>,
+        }
+        impl ChainSource for SharedBudgetEsplora {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<SourceTip>> {
+                let left = self.budget.get();
+                assert!(left >= 1, "subrequest budget exhausted in source.tip");
+                self.budget.set(left - 1);
+                self.inner.tip()
+            }
+            fn canonical_hashes(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                let left = self.budget.get();
+                assert!(
+                    left >= pages,
+                    "subrequest budget exhausted in canonical_hashes"
+                );
+                self.budget.set(left - pages);
+                self.inner.canonical_hashes(start_height, end_height)
+            }
+            fn headers_in_range(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                let left = self.budget.get();
+                assert!(
+                    left >= pages,
+                    "subrequest budget exhausted in headers_in_range"
+                );
+                self.budget.set(left - pages);
+                self.inner.headers_in_range(start_height, end_height)
+            }
+            fn header_link(
+                &self,
+                block_hash: [u8; 32],
+            ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
+                let left = self.budget.get();
+                assert!(left >= 1, "subrequest budget exhausted in header_link");
+                self.budget.set(left - 1);
+                self.inner.header_link(block_hash)
+            }
+        }
+
+        let shared = build_chain(100, [0x00; 32], 1, 1, 1_700_000_000); // 100
+        let lca = &shared[0];
+        let orphan = build_chain(101, lca.hash, 1, 2, lca.time + 600); // 101
+        let canon = build_chain(101, lca.hash, 30, 3, lca.time + 600); // 101..=130
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(orphan.clone());
+        let mut canonical = shared;
+        canonical.extend(canon);
+
+        let budget1 = Rc::new(Cell::new(13));
+        let canister = SharedBudgetCanister {
+            inner: MockCanister::new(&canister_seed),
+            budget: Rc::clone(&budget1),
+        };
+        let source = SharedBudgetEsplora {
+            inner: MockSource::new(&canonical, &orphan),
+            budget: Rc::clone(&budget1),
+        };
+        let cfg = test_chain_config(40);
+
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| budget1.get())).unwrap();
+        assert_eq!(tick1.status, "reorg_synced");
+        assert_eq!(tick1.accepted, 20);
+        assert_eq!(tick1.canister_tip_height, Some(120));
+        assert_eq!(tick1.remaining_lag, Some(10));
+
+        // Reset budget for tick 2 and confirm the remaining 10 headers catch up completely.
+        budget1.set(13);
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| budget1.get())).unwrap();
+        assert_eq!(tick2.status, "synced");
+        assert_eq!(tick2.accepted, 10);
+        assert_eq!(tick2.canister_tip_height, Some(130));
+        assert_eq!(tick2.remaining_lag, Some(0));
+    }
+
+    #[test]
+    fn failed_frontier_probe_always_leaves_budget_for_fallback_batch_from_lca() {
+        // With 19 total subrequests (5 used to find LCA=100, leaving 14 == probe_worst_cost +
+        // min_batch_cost), frontier search runs 1 midpoint probe (fails with unknown parent),
+        // stops while reserving room, and the fallback batch still submits headers from LCA+1.
+
+        let shared = build_chain(100, [0x00; 32], 1, 1, 1_700_000_000);
+        let lca = &shared[0];
+        let orphan = build_chain(101, lca.hash, 1, 2, lca.time + 600);
+        let canon = build_chain(101, lca.hash, 50, 3, lca.time + 600); // 101..=150
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(orphan.clone());
+        let mut canonical = shared;
+        canonical.extend(canon);
+
+        let budget = Rc::new(Cell::new(19));
+        let canister_inner = MockCanister::new(&canister_seed);
+        let source_inner = MockSource::new(&canonical, &orphan);
+
+        struct MeteredCanister<'a> {
+            inner: &'a MockCanister,
+            budget: Rc<Cell<usize>>,
+        }
+        impl FinalityCanister for MeteredCanister<'_> {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<TipInfo>> {
+                self.budget.set(self.budget.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn submit_headers<'a>(
+                &'a self,
+                headers: &'a [Vec<u8>],
+            ) -> BoxFuture<'a, anyhow::Result<Result<SubmitHeadersResult, String>>> {
+                self.budget.set(self.budget.get().checked_sub(1).unwrap());
+                self.inner.submit_headers(headers)
+            }
+        }
+        struct MeteredSource<'a> {
+            inner: &'a MockSource,
+            budget: Rc<Cell<usize>>,
+        }
+        impl ChainSource for MeteredSource<'_> {
+            fn tip(&self) -> BoxFuture<'_, anyhow::Result<SourceTip>> {
+                self.budget.set(self.budget.get().checked_sub(1).unwrap());
+                self.inner.tip()
+            }
+            fn canonical_hashes(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                self.budget
+                    .set(self.budget.get().checked_sub(pages).unwrap());
+                self.inner.canonical_hashes(start_height, end_height)
+            }
+            fn headers_in_range(
+                &self,
+                start_height: u64,
+                end_height: u64,
+            ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
+                let pages = ((end_height - start_height + 1) as usize).div_ceil(10);
+                self.budget
+                    .set(self.budget.get().checked_sub(pages).unwrap());
+                self.inner.headers_in_range(start_height, end_height)
+            }
+            fn header_link(
+                &self,
+                block_hash: [u8; 32],
+            ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
+                self.budget.set(self.budget.get().checked_sub(1).unwrap());
+                self.inner.header_link(block_hash)
+            }
+        }
+
+        let canister = MeteredCanister {
+            inner: &canister_inner,
+            budget: Rc::clone(&budget),
+        };
+        let source = MeteredSource {
+            inner: &source_inner,
+            budget: Rc::clone(&budget),
+        };
+        let cfg = test_chain_config(40);
+
+        let tick = block_on(sync_chain(&cfg, &canister, &source, 64, &|| budget.get())).unwrap();
+        assert_eq!(tick.status, "reorg_synced");
+        assert!(
+            tick.accepted >= 10,
+            "expected >=10 accepted headers, got {}",
+            tick.accepted
+        );
+        assert!(tick.canister_tip_height.unwrap() >= 110);
     }
 }
