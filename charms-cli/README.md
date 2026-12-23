@@ -24,10 +24,10 @@ Every setting has a matching CLI flag that overrides the environment variable:
 
 | Variable | CLI flag | Purpose |
 | --- | --- | --- |
-| `CHARMS_IC_URL` | `--ic-url` | IC HTTP API boundary URL (defaults to `https://icp-api.io`). |
+| `CHARMS_IC_URL` | `--ic-url` | IC HTTP API boundary URL (defaults to `https://icp-api.io`; `https://` required outside test builds). |
 | `CHARMS_IC_CYCLES_WALLET` | `--cycles-wallet` | Optional ICP cycles wallet canister for paying cycles via `wallet_call128`. |
 | `CHARMS_BLOBS_CANISTER` | `--blobs-canister` | `charms_blobs` canister principal for Candid `put`/`get`/`has`. |
-| `CHARMS_BLOBS_HTTP_URL` | `--blobs-http-url` | Optional `charms_blobs` HTTP gateway base URL for `GET /<hash>?format=raw`. |
+| `CHARMS_BLOBS_HTTP_URL` | `--blobs-http-url` | Optional `charms_blobs` HTTP gateway base URL for `GET /<hash>?format=raw` (`https://` required outside test builds). |
 | `CHARMS_BLOBS_MAX_CYCLES` | `--blobs-max-cycles` | Optional cycle cap on a single `charms_blobs::put` call. |
 | `CHARMS_FINALITY_BITCOIN_CANISTER` | `--finality-bitcoin-canister` | Bitcoin PoW finality canister principal. |
 | `CHARMS_FINALITY_LITECOIN_CANISTER` | `--finality-litecoin-canister` | Litecoin PoW finality canister principal. |

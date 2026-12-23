@@ -112,17 +112,34 @@ pub fn parse_principal(text: &str, label: &str) -> anyhow::Result<Principal> {
         .map_err(|e| anyhow!("{label} '{trimmed}' is not a valid canister principal: {e}"))
 }
 
-/// Validates and trims trailing slashes from an `http://` or `https://` URL.
+/// Validates and trims trailing slashes from an endpoint URL.
+///
+/// Production builds require `https://`. Test and `test-overrides` builds also allow plain
+/// `http://` for local replicas and PocketIC gateways.
 pub(crate) fn normalize_http_url(url: &str, label: &str) -> anyhow::Result<String> {
+    normalize_http_url_with_policy(url, label, cfg!(any(test, feature = "test-overrides")))
+}
+
+fn normalize_http_url_with_policy(
+    url: &str,
+    label: &str,
+    allow_http: bool,
+) -> anyhow::Result<String> {
     let trimmed = url.trim().trim_end_matches('/');
-    ensure!(
-        trimmed.starts_with("https://") || trimmed.starts_with("http://"),
-        "{label} must start with http:// or https://"
-    );
-    ensure!(
-        trimmed.len() > "http://".len(),
-        "{label} must include a host"
-    );
+    let scheme_len = if trimmed.starts_with("https://") {
+        "https://".len()
+    } else if trimmed.starts_with("http://") {
+        ensure!(
+            allow_http,
+            "{label} must use https:// (plain http:// is only allowed in test builds)"
+        );
+        "http://".len()
+    } else if allow_http {
+        bail!("{label} must start with https:// or http://");
+    } else {
+        bail!("{label} must start with https://");
+    };
+    ensure!(trimmed.len() > scheme_len, "{label} must include a host");
     Ok(trimmed.to_string())
 }
 
@@ -346,7 +363,7 @@ pub mod wasi {
     use super::{
         BlobHttpTransport, CanisterTransport, IcClientConfig, MAX_BLOB_RESPONSE_BYTES,
         MAX_IC_RESPONSE_BYTES, UpdateHttpAction, append_bounded_chunk, check_content_length_header,
-        classify_update_http_response,
+        classify_update_http_response, normalize_http_url,
     };
     use anyhow::{Context, anyhow, bail, ensure};
     use candid::Principal;
@@ -393,9 +410,9 @@ pub mod wasi {
                 }
                 None => RootKey::mainnet(),
             };
-            ensure!(!config.ic_url.is_empty(), "IC URL must not be empty");
+            let url = normalize_http_url(&config.ic_url, "ic_url")?;
             Ok(Self {
-                url: config.ic_url.trim_end_matches('/').to_string(),
+                url,
                 identity,
                 root_key,
             })
@@ -885,5 +902,26 @@ mod tests {
                 format!("IC call certify_final returned HTTP {status}")
             );
         }
+    }
+
+    #[test]
+    fn url_scheme_policy_requires_https_outside_test_builds() {
+        assert_eq!(
+            normalize_http_url_with_policy("https://icp-api.io/", IC_URL_ENV, false).unwrap(),
+            "https://icp-api.io"
+        );
+        let err =
+            normalize_http_url_with_policy("http://127.0.0.1:4943", IC_URL_ENV, false).unwrap_err();
+        assert!(err.to_string().contains("must use https://"), "{err}");
+        assert!(normalize_http_url_with_policy("https://", IC_URL_ENV, false).is_err());
+        assert!(normalize_http_url_with_policy("ftp://example.com", IC_URL_ENV, false).is_err());
+
+        assert_eq!(
+            normalize_http_url_with_policy("http://127.0.0.1:4943/", IC_URL_ENV, true).unwrap(),
+            "http://127.0.0.1:4943"
+        );
+        assert!(normalize_http_url_with_policy("http://", IC_URL_ENV, true).is_err());
+        assert!(normalize_http_url_with_policy("https://", IC_URL_ENV, true).is_err());
+        assert!(normalize_http_url_with_policy("ftp://example.com", IC_URL_ENV, true).is_err());
     }
 }

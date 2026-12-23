@@ -439,8 +439,8 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
     /// Calls `certify_final` on `chain`'s finality canister and returns the Falcon-1024
     /// [`FinalityCert`].
     ///
-    /// When `pins` is provided and pins the chain's Falcon-1024 finality key, verifies the
-    /// returned signature offline before accepting it.
+    /// When `pins` is provided, fails closed if `chain`'s Falcon-1024 finality key is unset or if
+    /// the returned signature does not verify under the pinned key.
     pub async fn certify_final(
         &self,
         chain: Chain,
@@ -448,6 +448,9 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
         pins: Option<&VerificationPins>,
     ) -> anyhow::Result<FinalityCert> {
         let canister = self.config.canister_for(chain)?;
+        let pinned_vkey = pins
+            .map(|pins| require_finality_vkey(chain, pins))
+            .transpose()?;
         validate_proof(proof)?;
         let tx: Transaction =
             deserialize(&proof.tx).context("finality proof tx is not a valid UTXO transaction")?;
@@ -497,9 +500,7 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
             block_height: raw.block_height,
             signature: raw.signature.into_vec(),
         };
-        if let Some(pins) = pins
-            && let Some(vkey) = finality_vkey_for(chain, pins)
-        {
+        if let Some(vkey) = pinned_vkey {
             let msg = finality_message_for(chain, &txid, cert.block_height)?;
             ensure!(
                 verify_falcon_finality(Some(vkey), &msg, &cert.signature),
@@ -512,6 +513,9 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
 
     /// Submits any headers in `bundle`, fetches a Falcon-1024 finality certificate for `tx`, and
     /// attaches it as `UtxoTx::Extended.finality` (preserving any attached off-chain spell bytes).
+    ///
+    /// When `pins` is provided, fails closed before issuing network calls if the chain's
+    /// Falcon-1024 finality key is unset.
     pub async fn certify_tx(
         &self,
         tx: Tx,
@@ -520,6 +524,9 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
     ) -> anyhow::Result<Tx> {
         let chain = Chain::from(&tx);
         let raw_tx = tx.utxo_consensus_bytes()?;
+        if let Some(pins) = pins {
+            let _ = require_finality_vkey(chain, pins)?;
+        }
         if !bundle.headers.is_empty() {
             self.submit_headers(chain, &bundle.headers).await?;
         }
@@ -531,9 +538,7 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
         };
         let cert = self.certify_final(chain, &proof, pins).await?;
         let attached = tx.with_utxo_finality(cert)?;
-        if let Some(pins) = pins
-            && finality_vkey_for(chain, pins).is_some()
-        {
+        if let Some(pins) = pins {
             ensure!(
                 attached.proven_final_with_pins(pins),
                 "attached {} finality certificate failed proven_final_with_pins check",
@@ -545,7 +550,7 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
 
     /// Fetches and attaches PoW finality certificates for every UTXO transaction in `prev_txs`
     /// named in `proofs`. Fails fast before issuing network calls if any entry in `proofs` does
-    /// not match a UTXO transaction in `prev_txs`.
+    /// not match a UTXO transaction in `prev_txs` or if `pins` lacks a finality key for that chain.
     pub async fn attach_prev_tx_finality(
         &self,
         prev_txs: Vec<Tx>,
@@ -564,6 +569,9 @@ impl<T: CanisterTransport> PowFinalityClient<T> {
                 bail!("finality proof entry {txid} does not match any transaction in prev_txs");
             };
             let _ = self.config.canister_for(chain)?;
+            if let Some(pins) = pins {
+                let _ = require_finality_vkey(chain, pins)?;
+            }
         }
 
         let mut updated = Vec::with_capacity(prev_txs.len());
@@ -681,6 +689,30 @@ fn finality_vkey_for(chain: Chain, pins: &VerificationPins) -> Option<&[u8]> {
         Chain::Dogecoin => pins.finality_vkeys.dogecoin.as_deref(),
         Chain::Cardano | Chain::Ethereum => None,
     }
+}
+
+fn require_finality_vkey<'a>(
+    chain: Chain,
+    pins: &'a VerificationPins,
+) -> anyhow::Result<&'a [u8]> {
+    let env_var = match chain {
+        Chain::Bitcoin => "CHARMS_V16_BITCOIN_FINALITY_VKEY",
+        Chain::Litecoin => "CHARMS_V16_LITECOIN_FINALITY_VKEY",
+        Chain::Dogecoin => "CHARMS_V16_DOGECOIN_FINALITY_VKEY",
+        Chain::Cardano | Chain::Ethereum => {
+            bail!(
+                "chain {} does not use a PoW finality canister",
+                chain.as_ref()
+            )
+        }
+    };
+    finality_vkey_for(chain, pins).ok_or_else(|| {
+        anyhow!(
+            "{} finality verifying key is not pinned (set {env_var} or CHARMS_V16_PINS_FILE); \
+             refusing to accept unverified finality certificate",
+            chain.as_ref()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1101,6 +1133,64 @@ mod tests {
             err.to_string().contains("does not match any transaction"),
             "{err}"
         );
+        assert!(transport.certified_txids.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn certify_and_attach_fail_closed_when_chain_finality_vkey_is_unpinned() {
+        let btc = Principal::from_slice(&[0x41; 10]);
+        let ltc = Principal::from_slice(&[0x42; 10]);
+        let doge = Principal::from_slice(&[0x43; 10]);
+        let transport = FakeFinalityTransport::new(btc, ltc, doge);
+        let cfg = PowFinalityConfig::default()
+            .with_canister_for(Chain::Bitcoin, Some(btc))
+            .unwrap()
+            .with_canister_for(Chain::Litecoin, Some(ltc))
+            .unwrap()
+            .with_canister_for(Chain::Dogecoin, Some(doge))
+            .unwrap();
+        let client = PowFinalityClient::new(&transport, cfg);
+        let unpinned = VerificationPins::default();
+
+        for (chain, tx) in [
+            (Chain::Bitcoin, Tx::Bitcoin(BitcoinTx::Simple(sample_tx(11)))),
+            (Chain::Litecoin, Tx::Litecoin(LitecoinTx::Simple(sample_tx(12)))),
+            (Chain::Dogecoin, Tx::Dogecoin(DogecoinTx::Simple(sample_tx(13)))),
+        ] {
+            let bundle = PowFinalityBundle {
+                block_hash: [0x55; 32],
+                merkle_branch: vec![[0x66; 32]],
+                tx_index: 0,
+                headers: vec![vec![0u8; 80]],
+            };
+            let proof = PowFinalityProof {
+                tx: tx.utxo_consensus_bytes().unwrap(),
+                block_hash: bundle.block_hash,
+                merkle_branch: bundle.merkle_branch.clone(),
+                tx_index: bundle.tx_index,
+            };
+
+            let err = client
+                .certify_final(chain, &proof, Some(&unpinned))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("is not pinned"), "{chain:?}: {err}");
+
+            let err = client
+                .certify_tx(tx.clone(), &bundle, Some(&unpinned))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("is not pinned"), "{chain:?}: {err}");
+
+            let proofs = BTreeMap::from([(tx.tx_id(), bundle)]);
+            let err = client
+                .attach_prev_tx_finality(vec![tx], &proofs, Some(&unpinned))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("is not pinned"), "{chain:?}: {err}");
+        }
+
+        assert!(transport.submitted_batches.lock().unwrap().is_empty());
         assert!(transport.certified_txids.lock().unwrap().is_empty());
     }
 }

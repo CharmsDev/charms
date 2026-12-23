@@ -356,6 +356,7 @@ impl<T: BlobHttpTransport> BlobsClient<T> {
                 "charms_blobs HTTP URL is not configured; set {BLOBS_HTTP_URL_ENV} or pass --blobs-http-url"
             )
         })?;
+        let base = normalize_http_url(base, BLOBS_HTTP_URL_ENV)?;
         let url = format!("{base}/{}?format=raw", hex::encode(hash));
         let (status, body) =
             self.transport.get(&url).await.with_context(|| {
