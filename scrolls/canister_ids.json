@@ -16,5 +16,20 @@
   },
   "scrolls_ethereum": {
     "ic": "j2w4j-gqaaa-aaaay-aagia-cai"
+  },
+  "finality_bitcoin": {
+    "ic": "jtvxv-qyaaa-aaaay-aagjq-cai"
+  },
+  "finality_litecoin": {
+    "ic": "jgsgy-rqaaa-aaaay-aagka-cai"
+  },
+  "finality_dogecoin": {
+    "ic": "jbtam-4iaaa-aaaay-aagkq-cai"
+  },
+  "finality_cardano": {
+    "ic": "jiqlq-kaaaa-aaaay-aagla-cai"
+  },
+  "charms_blobs": {
+    "ic": "jknlo-iqaaa-aaaak-qzqgq-cai"
   }
 }

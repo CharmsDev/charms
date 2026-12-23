@@ -4,5 +4,10 @@
   "scrolls_litecoin": "ya3wx-vqaaa-aaaak-qzmja-cai",
   "scrolls_cardano": "tty7k-waaaa-aaaak-qvngq-cai",
   "scrolls_ethereum": "j2w4j-gqaaa-aaaay-aagia-cai",
-  "charms_metadata": "z4e4c-oqaaa-aaaak-qzlqq-cai"
+  "charms_metadata": "z4e4c-oqaaa-aaaak-qzlqq-cai",
+  "finality_bitcoin": "jtvxv-qyaaa-aaaay-aagjq-cai",
+  "finality_litecoin": "jgsgy-rqaaa-aaaay-aagka-cai",
+  "finality_dogecoin": "jbtam-4iaaa-aaaay-aagkq-cai",
+  "finality_cardano": "jiqlq-kaaaa-aaaay-aagla-cai",
+  "charms_blobs": "jknlo-iqaaa-aaaak-qzqgq-cai"
 }
