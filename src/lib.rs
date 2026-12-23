@@ -11,6 +11,8 @@
 pub mod blobs;
 /// Raw Ethereum transactions and the inverse of a Charms `transact` call.
 pub mod ethereum_raw;
+/// Proof-of-work finality canister client for UTXO chains.
+pub mod finality;
 /// Internet Computer canister transport, cycles-wallet forwarding, and endpoint configuration.
 pub mod ic;
 /// v16 Scrolls Taproot scripts.

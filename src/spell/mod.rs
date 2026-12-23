@@ -10,7 +10,7 @@ mod validate;
 pub use charms_client::request;
 
 pub use prove::{TeeVmSpellProver, TeeVmTransport, deployment_pins};
-pub use prove_spell_tx::{ProveSpellTxImpl, is_teevm_failure};
+pub use prove_spell_tx::{ProveSpellTxImpl, UtxoServices, hydrate_prev_txs, is_teevm_failure};
 pub use request::ProveRequest;
 pub use validate::{
     adjust_coin_contents, ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
