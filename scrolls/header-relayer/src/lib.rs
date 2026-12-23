@@ -2,14 +2,20 @@
 
 #![warn(missing_docs)]
 
+/// Dogecoin AuxPoW wire header extraction and framing.
+pub mod auxpow;
 /// Candid wire types matching the PoW finality canisters.
 pub mod candid_types;
 /// Environment configuration and per-chain limits.
 pub mod config;
+/// Pure 80-byte PoW block header framing and linkage checks.
+pub mod header;
 /// Platform-independent HTTP transport and subrequest budget guard.
 pub mod http;
 /// Pure-Rust Internet Computer HTTP API v2/v3 client.
 pub mod ic;
+/// Upstream chain sources (Esplora, Blockbook, JSON-RPC).
+pub mod source;
 
 use std::time::Duration;
 
