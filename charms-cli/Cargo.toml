@@ -24,6 +24,7 @@ test-overrides = ["component", "charms/test-overrides", "teevm-wasi-p3/test-over
 [dependencies]
 anyhow = { workspace = true }
 bitcoin = { workspace = true }
+blake3 = { workspace = true }
 candid = { version = "0.10" }
 charms = { path = "..", version = "16.0.0", default-features = false, features = ["pre-v16-groth16"] }
 cml-core = { workspace = true }

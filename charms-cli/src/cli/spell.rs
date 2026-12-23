@@ -1,29 +1,39 @@
 //! `charms spell check`, `spell prove`, and `spell vk`.
 
-#[cfg(feature = "component")]
-use charms::spell::ProveSpellTxImpl;
 use crate::{
     cli,
-    cli::{Output, SpellCheckParams, SpellProveParams, TeeVmParams},
+    cli::{
+        BlobsParams, FinalityCanisterParams, IcEndpointParams, Output, SpellCheckParams,
+        SpellProveParams, TeeVmParams, tx::needs_offchain_spell,
+    },
 };
-use charms::ethereum_raw::Eip1559Fee;
-use charms::spell::{
-    NormalizedSpell, ProveRequest, adjust_coin_contents, deployment_pins,
-    ensure_all_prev_txs_are_present, ensure_exact_app_binaries, ensure_no_orphan_versioned_apps,
-    ensure_versioned_apps_have_signatures, from_strings, host_prev_spells, read_private_inputs,
-};
-#[cfg(feature = "component")]
-use charms::session::SessionTransport;
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(feature = "component")]
 use candid::Principal;
+use charms::{
+    blobs::BlobsClient,
+    ethereum_raw::Eip1559Fee,
+    finality::{PowFinalityBundle, PowFinalityClient, read_finality_proofs},
+    ic::{BlobHttpTransport, CanisterTransport},
+    spell::{
+        NormalizedSpell, ProveRequest, adjust_coin_contents, deployment_pins,
+        ensure_all_prev_txs_are_present, ensure_exact_app_binaries,
+        ensure_no_orphan_versioned_apps, ensure_versioned_apps_have_signatures, from_strings,
+        host_prev_spells, hydrate_prev_txs, read_private_inputs,
+    },
+};
+#[cfg(feature = "component")]
+use charms::{
+    session::SessionTransport,
+    spell::{ProveSpellTxImpl, UtxoServices},
+};
 use charms_app_runner::AppRunner;
 use charms_client::{
     CURRENT_VERSION, VerificationPins, collect_version_changed_apps_with_plain_cardano,
     pins::V16DeploymentPins,
     tx::{Chain, Tx, by_txid},
 };
-use charms_data::{AppSignature, B32, UtxoId, util};
+use charms_data::{AppSignature, B32, TxId, UtxoId, util};
 use charms_verifier::SPELL_VK;
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, str::FromStr};
@@ -56,6 +66,16 @@ pub struct PendingProof {
     pub fee: Option<Eip1559Fee>,
     /// Identity and canister used for the teeVM call.
     pub teevm: TeeVmParams,
+    /// `charms_blobs` canister and gateway overrides.
+    pub blobs: BlobsParams,
+    /// PoW finality canister overrides.
+    pub finality: FinalityCanisterParams,
+    /// Shared IC endpoint and cycles-wallet overrides.
+    pub ic: IcEndpointParams,
+    /// Per-`TxId` PoW finality proofs (and optional headers) to fetch before proving.
+    pub finality_proofs: BTreeMap<TxId, PowFinalityBundle>,
+    /// Whether to upload newly built UTXO off-chain spell blobs to `charms_blobs`.
+    pub publish_blobs: bool,
 }
 
 /// `--spell` defaults to `/dev/stdin`. The component's stdin is a WASI stream, not that path.
@@ -176,8 +196,29 @@ impl SpellCli {
             chain,
             collateral_utxo,
             teevm,
+            blobs,
+            finality,
+            ic,
+            finality_proofs,
+            publish_blobs,
             ..
         } = params;
+        if publish_blobs {
+            ensure!(
+                matches!(chain, Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin),
+                "--publish-blobs is only supported on UTXO chains"
+            );
+            let blobs_cfg = blobs.to_config(&ic)?;
+            ensure!(
+                blobs_cfg.is_write_configured(),
+                "--publish-blobs requires CHARMS_BLOBS_CANISTER or --blobs-canister"
+            );
+        }
+        let finality_proofs = finality_proofs
+            .as_deref()
+            .map(read_finality_proofs)
+            .transpose()?
+            .unwrap_or_default();
         let change_address = if chain == Chain::Ethereum {
             String::new()
         } else {
@@ -242,6 +283,11 @@ impl SpellCli {
             request,
             fee,
             teevm,
+            blobs,
+            finality,
+            ic,
+            finality_proofs,
+            publish_blobs,
         }))
     }
 }
@@ -253,12 +299,41 @@ impl Prove for SpellCli {
             request,
             fee,
             teevm,
+            blobs,
+            finality,
+            ic,
+            finality_proofs,
+            publish_blobs,
         }) = self.prove_offline(params)?
         else {
             return Ok(());
         };
         let chain = request.chain;
-        let transactions = teevm.prover()?.prove_spell_tx(request).await?;
+        let prover = teevm.prover()?;
+        let blobs_cfg = blobs.to_config(&ic)?;
+        let default_pow_chain =
+            matches!(chain, Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin).then_some(chain);
+        let finality_cfg = finality.to_config(&ic, default_pow_chain)?;
+        let needs_blob_read =
+            blobs_cfg.is_read_configured() && request.prev_txs.iter().any(needs_offchain_spell);
+        let needs_services = needs_blob_read || publish_blobs || !finality_proofs.is_empty();
+        let transactions = if needs_services {
+            let identity = crate::teevm_session::identity_from_pem_file(teevm.identity_path()?)?;
+            let transport = crate::teevm_session::wasi_ic_transport(&blobs_cfg.ic, identity)?;
+            let blobs_client = BlobsClient::new(&transport, blobs_cfg);
+            let finality_client = PowFinalityClient::new(&transport, finality_cfg);
+            let services = UtxoServices {
+                blobs: Some(&blobs_client),
+                finality: Some(&finality_client),
+                finality_proofs,
+                publish_blobs,
+            };
+            prover
+                .prove_spell_tx_with_services(request, &services)
+                .await?
+        } else {
+            prover.prove_spell_tx(request).await?
+        };
         println!(
             "{}",
             format_transactions(chain, &transactions, fee.as_ref())?
@@ -342,10 +417,62 @@ impl Check for SpellCli {
 }
 
 impl SpellCli {
+    /// Returns true when `spell check` needs IC canister calls to hydrate missing off-chain
+    /// UTXO spell blobs or fetch PoW finality certificates.
+    pub(crate) fn check_needs_ic(params: &SpellCheckParams) -> Result<bool> {
+        if params.finality_proofs.is_some() {
+            return Ok(true);
+        }
+        let blobs_cfg = params.blobs.to_config(&params.ic)?;
+        if !blobs_cfg.is_read_configured() {
+            return Ok(false);
+        }
+        let prev_txs = from_strings(params.prev_txs.as_deref().unwrap_or(&[]))?;
+        Ok(prev_txs.iter().any(needs_offchain_spell))
+    }
+
+    /// `spell check` with optional off-chain blob hydration and PoW finality certificate fetching.
+    pub async fn check_with_services<B, F>(
+        &self,
+        params: SpellCheckParams,
+        deployment: &V16DeploymentPins,
+        blobs: Option<&BlobsClient<B>>,
+        finality: Option<&PowFinalityClient<F>>,
+    ) -> Result<()>
+    where
+        B: CanisterTransport + BlobHttpTransport,
+        F: CanisterTransport,
+    {
+        let pins = VerificationPins::from_deployment_pins(deployment);
+        let finality_proofs = params
+            .finality_proofs
+            .as_deref()
+            .map(read_finality_proofs)
+            .transpose()?
+            .unwrap_or_default();
+        let raw_prev_txs = from_strings(params.prev_txs.as_deref().unwrap_or(&[]))?;
+        let hydrated_prev_txs =
+            hydrate_prev_txs(raw_prev_txs, blobs, finality, &finality_proofs, Some(&pins)).await?;
+        self.check_prepared(params, deployment, hydrated_prev_txs)
+    }
+
     /// `spell check` under `deployment`. Offline, with no teeVM attestation, v16 previous
     /// proofs verify under its pinned `V16_FALCON_PUBKEY`.
     #[tracing::instrument(level = "debug", skip_all)]
     fn check_with_pins(
+        &self,
+        params: SpellCheckParams,
+        deployment: &V16DeploymentPins,
+    ) -> Result<()> {
+        ensure!(
+            params.finality_proofs.is_none(),
+            "--finality-proofs requires the wasip3 charms CLI component"
+        );
+        let prev_txs = from_strings(params.prev_txs.as_deref().unwrap_or(&[]))?;
+        self.check_prepared(params, deployment, prev_txs)
+    }
+
+    fn check_prepared(
         &self,
         SpellCheckParams {
             spell,
@@ -353,10 +480,11 @@ impl SpellCli {
             beamed_from,
             app_bins,
             app_signatures,
-            prev_txs,
             chain,
+            ..
         }: SpellCheckParams,
         deployment: &V16DeploymentPins,
+        prev_txs: Vec<Tx>,
     ) -> Result<()> {
         let spell_vk = deployment.spell_vk.unwrap_or_default();
         let pins = VerificationPins::from_deployment_pins(deployment);
@@ -372,9 +500,6 @@ impl SpellCli {
             .transpose()?
             .unwrap_or_default();
 
-        let prev_txs = prev_txs.unwrap_or_else(|| vec![]);
-
-        let prev_txs = from_strings(&prev_txs)?;
         adjust_coin_contents(&mut norm_spell, chain)?;
         let prev_txs =
             charms_client::bind_prev_txs(&norm_spell, &tx_ins_beamed_source_utxos, &prev_txs)?;
@@ -592,6 +717,14 @@ fn ethereum_placeholder_from(params: &SpellProveParams, spell_bytes: &[u8]) -> R
         params.collateral_utxo.is_none(),
         "--collateral-utxo is not used on Ethereum"
     );
+    ensure!(
+        !params.publish_blobs,
+        "--publish-blobs is only supported on UTXO chains"
+    );
+    ensure!(
+        params.finality_proofs.is_none(),
+        "--finality-proofs is not used for an Ethereum placeholder"
+    );
     let fee = ethereum_unsigned_fees(params)?;
 
     let caller = parse_fixed(
@@ -644,20 +777,22 @@ fn parse_fixed<const N: usize>(text: &str) -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use charms::spell::{
-        prove::test_transport::{falcon_keypair, pins},
-        test_support::{ethereum_hosted, prove_spell_tx, request},
-    };
-    use charms::tx::bitcoin_tx::{spell_op_return, tx_input};
     use bitcoin::{
         Amount, ScriptBuf, TxOut, WPubkeyHash,
         hashes::Hash,
         secp256k1::rand::{SeedableRng, rngs::StdRng},
     };
+    use charms::blobs::BlobsConfig;
+    use charms::finality::PowFinalityConfig;
+    use charms::spell::{
+        prove::test_transport::{falcon_keypair, pins},
+        test_support::{ethereum_hosted, prove_spell_tx, request},
+    };
+    use charms::tx::bitcoin_tx::{spell_op_return, tx_input};
     use charms_client::{
         NormalizedCharms,
         attestation::test_support::sign_falcon_1024,
-        bitcoin_tx::BitcoinTx,
+        bitcoin_tx::{BitcoinTx, spell_commitment_op_return},
         tx::{EnchantedTx, extract_spell_for_display, to_serialized_pv},
     };
     use charms_data::{App, Data, NativeOutput, TOKEN, TxId};
@@ -739,6 +874,11 @@ mod tests {
                     .collect(),
             ),
             chain,
+            finality_proofs: None,
+            blobs: Default::default(),
+            finality: Default::default(),
+            ic: Default::default(),
+            identity: Default::default(),
         };
         cli::spell_cli().check_with_pins(params, deployment)
     }
@@ -795,5 +935,111 @@ mod tests {
             ..pins()
         };
         assert!(check("v16-ethereum", &next, &prev, Chain::Ethereum, &unpinned).is_err());
+    }
+
+    #[tokio::test]
+    async fn spell_check_with_services_hydrates_offchain_blob_for_v16_commitment_prev_tx() {
+        struct OneBlob {
+            hash: [u8; 32],
+            blob: Vec<u8>,
+        }
+
+        impl CanisterTransport for OneBlob {
+            async fn query(
+                &self,
+                _: candid::Principal,
+                method: &str,
+                args: &[u8],
+            ) -> Result<Vec<u8>> {
+                ensure!(method == "get");
+                let h: serde_bytes::ByteArray<32> = candid::decode_one(args)?;
+                let found = (h.into_array() == self.hash)
+                    .then(|| serde_bytes::ByteBuf::from(self.blob.clone()));
+                Ok(candid::encode_one(found)?)
+            }
+
+            async fn update(&self, _: candid::Principal, _: &str, _: &[u8]) -> Result<Vec<u8>> {
+                bail!("unexpected update")
+            }
+        }
+
+        impl BlobHttpTransport for OneBlob {
+            async fn get(&self, _: &str) -> Result<(u16, Vec<u8>)> {
+                bail!("unexpected http get")
+            }
+        }
+
+        // Build a proven v16 Bitcoin commitment tx and strip off its off-chain spell bytes.
+        let mut carried = NormalizedSpell::default();
+        carried.app_public_inputs.insert(token(), Data::empty());
+        carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&1000u64))])];
+        let dummy = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: tx_input(&[UtxoId(TxId([0x62; 32]), 0)]),
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(10_000),
+                    script_pubkey: p2wpkh(1),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: spell_op_return(
+                        &util::write(&(&carried, Vec::<u8>::new())).unwrap(),
+                    )
+                    .unwrap(),
+                },
+            ],
+        };
+        let committed =
+            extract_spell_for_display(&Tx::Bitcoin(BitcoinTx::Simple(dummy.clone()))).unwrap();
+        let pv = to_serialized_pv(CURRENT_VERSION, &pins().spell_vk.unwrap(), &committed);
+        let proof =
+            sign_falcon_1024(&falcon_keypair().0, &pv, &mut StdRng::seed_from_u64(8)).unwrap();
+        let spell_cbor = util::write(&(&carried, proof)).unwrap();
+        let mut commitment_tx = dummy;
+        commitment_tx.output[1].script_pubkey = spell_commitment_op_return(&spell_cbor);
+        let bare_prev = Tx::Bitcoin(BitcoinTx::Simple(commitment_tx));
+
+        let mut transfer = NormalizedSpell::default();
+        transfer.app_public_inputs.insert(token(), Data::empty());
+        transfer.tx.ins = Some(vec![UtxoId(bare_prev.tx_id(), 0)]);
+        transfer.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&1000u64))])];
+        transfer.tx.coins = Some(vec![NativeOutput {
+            amount: 9_000,
+            dest: p2wpkh(2).to_bytes(),
+            content: None,
+        }]);
+
+        let transport = OneBlob {
+            hash: *blake3::hash(&spell_cbor).as_bytes(),
+            blob: spell_cbor,
+        };
+        let canister = candid::Principal::from_slice(&[0x77; 10]);
+        let blobs = BlobsClient::new(
+            &transport,
+            BlobsConfig::default().with_canister_id(Some(canister)),
+        );
+        let finality = PowFinalityClient::new(&transport, PowFinalityConfig::default());
+
+        let params = SpellCheckParams {
+            spell: write_spell("v16-hydrated-check", &transfer),
+            private_inputs: None,
+            beamed_from: None,
+            app_bins: vec![],
+            app_signatures: None,
+            prev_txs: Some(vec![serde_json::to_string(&bare_prev).unwrap()]),
+            chain: Chain::Bitcoin,
+            finality_proofs: None,
+            blobs: Default::default(),
+            finality: Default::default(),
+            ic: Default::default(),
+            identity: Default::default(),
+        };
+
+        cli::spell_cli()
+            .check_with_services(params, &pins(), Some(&blobs), Some(&finality))
+            .await
+            .unwrap();
     }
 }

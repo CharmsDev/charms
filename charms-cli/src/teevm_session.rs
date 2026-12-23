@@ -14,6 +14,8 @@ use anyhow::bail;
 ))]
 use candid::Principal;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use charms::ic::{IcClientConfig, wasi::WasiIcTransport};
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use charms::session::SessionTransport;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use charms::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
@@ -149,6 +151,25 @@ pub fn identity_from_pem_file(path: &std::path::Path) -> anyhow::Result<Identity
     PemIdentity::from_pem(&pem)
         .map_err(|e| anyhow!("{}: {e}", path.display()))?
         .identity()
+}
+
+/// Reads `path` when provided, or returns [`Identity::anonymous`] for free queries and
+/// permissionless updates.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn optional_identity_from_pem_file(path: Option<&std::path::Path>) -> anyhow::Result<Identity> {
+    match path {
+        Some(path) => identity_from_pem_file(path),
+        None => Ok(Identity::anonymous()),
+    }
+}
+
+/// Builds a WASI P3 IC HTTP transport from `config` and `identity`.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn wasi_ic_transport(
+    config: &IcClientConfig,
+    identity: Identity,
+) -> anyhow::Result<WasiIcTransport> {
+    WasiIcTransport::from_config(config, identity)
 }
 
 #[cfg(test)]

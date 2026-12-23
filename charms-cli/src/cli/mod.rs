@@ -2,6 +2,10 @@
 
 /// `charms app` commands.
 pub mod app;
+/// `charms blob` commands (`charms_blobs` off-chain spell DA).
+pub mod blob;
+/// `charms finality` commands (PoW finality canisters).
+pub mod finality;
 /// `charms spell` commands.
 pub mod spell;
 /// `charms teevm` commands.
@@ -15,6 +19,11 @@ pub mod util;
 use crate::cli::spell::Prove;
 use crate::cli::spell::{Check, SpellCli};
 use anyhow::bail;
+use charms::{
+    blobs::BlobsConfig,
+    finality::PowFinalityConfig,
+    ic::{IcClientConfig, parse_principal},
+};
 use charms_app_runner::AppRunner;
 use charms_client::tx::Chain;
 use charms_data::App;
@@ -23,8 +32,8 @@ use clap_complete::{Shell, generate};
 use serde::Serialize;
 use std::{io, path::PathBuf};
 
-/// Why a host build cannot finish `spell prove`.
-const NEEDS_ICP: &str = "spell prove calls teeVM from the wasip3 charms CLI component; \
+/// Why a host build cannot call ICP canisters.
+const NEEDS_ICP: &str = "ICP canister calls run from the wasip3 charms CLI component; \
                          run that component under Wasmtime 51 or jco";
 
 #[derive(Parser)]
@@ -57,6 +66,138 @@ pub struct TeeVmParams {
     teevm_canister: Option<String>,
 }
 
+/// Shared IC HTTP boundary URL and optional cycles wallet configuration.
+#[derive(Args, Clone, Debug, Default)]
+pub struct IcEndpointParams {
+    /// IC HTTP API boundary URL (defaults to `https://icp-api.io`).
+    #[arg(long, env = "CHARMS_IC_URL")]
+    pub ic_url: Option<String>,
+
+    /// Optional ICP cycles wallet canister ID used to attach cycles via `wallet_call128`.
+    #[arg(long, env = "CHARMS_IC_CYCLES_WALLET")]
+    pub cycles_wallet: Option<String>,
+}
+
+impl IcEndpointParams {
+    /// Builds [`IcClientConfig`] from process environment with CLI flags taking precedence.
+    pub fn to_ic_config(&self) -> anyhow::Result<IcClientConfig> {
+        let mut cfg = IcClientConfig::from_env()?;
+        if let Some(url) = &self.ic_url {
+            cfg = cfg.with_ic_url(url)?;
+        }
+        if let Some(wallet) = &self.cycles_wallet {
+            cfg = cfg.with_cycles_wallet(Some(parse_principal(wallet, "--cycles-wallet")?));
+        }
+        Ok(cfg)
+    }
+}
+
+/// Optional ICP identity PEM file (defaults to anonymous when omitted).
+#[derive(Args, Clone, Debug, Default)]
+pub struct OptionalIdentityParams {
+    /// ICP identity PEM file (secp256k1 or Ed25519). Defaults to anonymous when omitted.
+    #[arg(long, env = "CHARMS_ICP_IDENTITY")]
+    pub identity: Option<PathBuf>,
+}
+
+/// How to reach `charms_blobs` for off-chain spell data availability.
+#[derive(Args, Clone, Debug, Default)]
+pub struct BlobsParams {
+    /// `charms_blobs` canister ID.
+    #[arg(long, env = "CHARMS_BLOBS_CANISTER")]
+    pub blobs_canister: Option<String>,
+
+    /// `charms_blobs` HTTP gateway base URL for `GET /<hash>?format=raw` reads.
+    #[arg(long, env = "CHARMS_BLOBS_HTTP_URL")]
+    pub blobs_http_url: Option<String>,
+
+    /// Maximum cycles allowed on a single `charms_blobs::put` call when using a cycles wallet.
+    #[arg(long, env = "CHARMS_BLOBS_MAX_CYCLES")]
+    pub blobs_max_cycles: Option<u128>,
+}
+
+impl BlobsParams {
+    /// Builds [`BlobsConfig`] from process environment with CLI flags taking precedence.
+    pub fn to_config(&self, ic: &IcEndpointParams) -> anyhow::Result<BlobsConfig> {
+        let mut cfg = BlobsConfig::from_env()?;
+        cfg.ic = ic.to_ic_config()?;
+        if let Some(canister) = &self.blobs_canister {
+            cfg = cfg.with_canister_id(Some(parse_principal(canister, "--blobs-canister")?));
+        }
+        if let Some(url) = &self.blobs_http_url {
+            cfg = cfg.with_http_url(Some(url.clone()))?;
+        }
+        if let Some(cap) = self.blobs_max_cycles {
+            cfg = cfg.with_max_cycles(Some(cap));
+        }
+        Ok(cfg)
+    }
+}
+
+/// PoW finality canister overrides and cycle settings.
+#[derive(Args, Clone, Debug, Default)]
+pub struct FinalityCanisterParams {
+    /// Override the PoW finality canister ID for the selected UTXO chain.
+    #[arg(long)]
+    pub finality_canister: Option<String>,
+
+    /// `finality_bitcoin` canister ID.
+    #[arg(long, env = "CHARMS_FINALITY_BITCOIN_CANISTER")]
+    pub finality_bitcoin_canister: Option<String>,
+
+    /// `finality_litecoin` canister ID.
+    #[arg(long, env = "CHARMS_FINALITY_LITECOIN_CANISTER")]
+    pub finality_litecoin_canister: Option<String>,
+
+    /// Third UTXO chain PoW finality canister ID.
+    #[arg(long, env = "CHARMS_FINALITY_DOGECOIN_CANISTER")]
+    pub finality_dogecoin_canister: Option<String>,
+
+    /// Cycles attached to `certify_final` when `--cycles-wallet` is set.
+    #[arg(long, env = "CHARMS_FINALITY_CERTIFY_CYCLES")]
+    pub finality_certify_cycles: Option<u128>,
+}
+
+impl FinalityCanisterParams {
+    /// Builds [`PowFinalityConfig`] from process environment with CLI flags taking precedence.
+    pub fn to_config(
+        &self,
+        ic: &IcEndpointParams,
+        default_chain: Option<Chain>,
+    ) -> anyhow::Result<PowFinalityConfig> {
+        let mut cfg = PowFinalityConfig::from_env()?;
+        cfg.ic = ic.to_ic_config()?;
+        if let Some(id) = &self.finality_bitcoin_canister {
+            cfg = cfg.with_canister_for(
+                Chain::Bitcoin,
+                Some(parse_principal(id, "--finality-bitcoin-canister")?),
+            )?;
+        }
+        if let Some(id) = &self.finality_litecoin_canister {
+            cfg = cfg.with_canister_for(
+                Chain::Litecoin,
+                Some(parse_principal(id, "--finality-litecoin-canister")?),
+            )?;
+        }
+        if let Some(id) = &self.finality_dogecoin_canister {
+            cfg = cfg.with_canister_for(
+                Chain::Dogecoin,
+                Some(parse_principal(id, "--finality-dogecoin-canister")?),
+            )?;
+        }
+        if let Some(id) = &self.finality_canister {
+            let chain = default_chain
+                .ok_or_else(|| anyhow::anyhow!("--finality-canister requires a PoW UTXO chain"))?;
+            cfg =
+                cfg.with_canister_for(chain, Some(parse_principal(id, "--finality-canister")?))?;
+        }
+        if let Some(cycles) = self.finality_certify_cycles {
+            cfg = cfg.with_certify_cycles(cycles);
+        }
+        Ok(cfg)
+    }
+}
+
 /// Top-level `charms` subcommands.
 #[derive(Subcommand)]
 pub enum Commands {
@@ -72,6 +213,20 @@ pub enum Commands {
         /// `tx` subcommand.
         #[command(subcommand)]
         command: TxCommands,
+    },
+
+    /// Store and fetch off-chain spell blobs against `charms_blobs`.
+    Blob {
+        /// `blob` subcommand.
+        #[command(subcommand)]
+        command: BlobCommands,
+    },
+
+    /// Query PoW finality canisters, submit headers, and fetch Falcon-1024 finality certificates.
+    Finality {
+        /// `finality` subcommand.
+        #[command(subcommand)]
+        command: FinalityCommands,
     },
 
     /// Create, build, and inspect Charms apps (WebAssembly programs).
@@ -266,9 +421,30 @@ pub struct SpellProveParams {
     #[arg(long, alias = "collateral")]
     collateral_utxo: Option<String>,
 
+    /// YAML/JSON file mapping UTXO `txid` to `{block_hash, merkle_branch, tx_index, headers?}`
+    /// for fetching Falcon-1024 finality certificates onto `prev_txs` before proving.
+    #[arg(long, conflicts_with = "payload")]
+    finality_proofs: Option<PathBuf>,
+
+    /// Upload newly proven UTXO transactions' off-chain spell CBOR to `charms_blobs`.
+    #[arg(long, default_value_t = false, conflicts_with = "payload")]
+    publish_blobs: bool,
+
     /// teeVM identity and canister.
     #[command(flatten)]
     teevm: TeeVmParams,
+
+    /// `charms_blobs` canister and HTTP gateway overrides.
+    #[command(flatten)]
+    blobs: BlobsParams,
+
+    /// PoW finality canister overrides.
+    #[command(flatten)]
+    finality: FinalityCanisterParams,
+
+    /// Shared IC endpoint and cycles-wallet overrides.
+    #[command(flatten)]
+    ic: IcEndpointParams,
 }
 
 /// Flags of `charms spell check`.
@@ -305,6 +481,27 @@ pub struct SpellCheckParams {
     /// Target chain.
     #[arg(long, default_value = "bitcoin")]
     chain: Chain,
+
+    /// YAML/JSON file mapping UTXO `txid` to `{block_hash, merkle_branch, tx_index, headers?}`
+    /// for fetching Falcon-1024 finality certificates onto `prev_txs` before checking.
+    #[arg(long)]
+    finality_proofs: Option<PathBuf>,
+
+    /// `charms_blobs` canister and HTTP gateway overrides.
+    #[command(flatten)]
+    blobs: BlobsParams,
+
+    /// PoW finality canister overrides.
+    #[command(flatten)]
+    finality: FinalityCanisterParams,
+
+    /// Shared IC endpoint and cycles-wallet overrides.
+    #[command(flatten)]
+    ic: IcEndpointParams,
+
+    /// Optional ICP identity PEM file (used when calling a cycles wallet).
+    #[command(flatten)]
+    identity: OptionalIdentityParams,
 }
 
 const SPELL_DATA_HELP: &str = "\
@@ -397,6 +594,226 @@ pub struct ShowSpellParams {
     /// Output in JSON format (default is YAML).
     #[arg(long)]
     json: bool,
+
+    /// `charms_blobs` canister and HTTP gateway overrides (for commitment-backed UTXO txs).
+    #[command(flatten)]
+    blobs: BlobsParams,
+
+    /// Shared IC endpoint overrides.
+    #[command(flatten)]
+    ic: IcEndpointParams,
+}
+
+/// Flags of `charms blob put`.
+#[derive(Args)]
+pub struct BlobPutParams {
+    /// Path to a raw binary file to upload (use `-` for stdin).
+    #[arg(long, conflicts_with_all = ["hex", "tx"])]
+    pub file: Option<PathBuf>,
+
+    /// Hex-encoded blob bytes to upload.
+    #[arg(long, conflicts_with_all = ["file", "tx"])]
+    pub hex: Option<String>,
+
+    /// Commitment-backed `UtxoTx::Extended` (JSON or YAML) whose `spell` bytes will be uploaded.
+    #[arg(long, conflicts_with_all = ["file", "hex"])]
+    pub tx: Option<String>,
+
+    /// Chain used when parsing `--tx`.
+    #[arg(long, default_value = "bitcoin")]
+    pub chain: Chain,
+
+    /// Always invoke `put` instead of checking `has` first.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+
+    /// `charms_blobs` canister and cycle overrides.
+    #[command(flatten)]
+    pub blobs: BlobsParams,
+
+    /// Shared IC endpoint and cycles-wallet overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+
+    /// Optional ICP identity PEM file (used when calling a cycles wallet).
+    #[command(flatten)]
+    pub identity: OptionalIdentityParams,
+}
+
+/// Flags of `charms blob get`.
+#[derive(Args)]
+pub struct BlobGetParams {
+    /// 32-byte BLAKE3 blob digest as 64 hex characters (optional `0x` prefix).
+    #[arg(long)]
+    pub hash: String,
+
+    /// Write raw blob bytes to a file instead of stdout.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Write raw binary bytes to stdout instead of lowercase hex.
+    #[arg(long, default_value_t = false, conflicts_with = "out")]
+    pub raw: bool,
+
+    /// `charms_blobs` canister and HTTP gateway overrides.
+    #[command(flatten)]
+    pub blobs: BlobsParams,
+
+    /// Shared IC endpoint overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+}
+
+/// Flags of `charms blob has`.
+#[derive(Args)]
+pub struct BlobHasParams {
+    /// 32-byte BLAKE3 blob digest as 64 hex characters (optional `0x` prefix).
+    #[arg(long)]
+    pub hash: String,
+
+    /// `charms_blobs` canister overrides.
+    #[command(flatten)]
+    pub blobs: BlobsParams,
+
+    /// Shared IC endpoint overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+}
+
+/// `charms blob` subcommands.
+#[derive(Subcommand)]
+pub enum BlobCommands {
+    /// Upload an off-chain spell blob to `charms_blobs` and print its 32-byte BLAKE3 digest.
+    Put(#[command(flatten)] BlobPutParams),
+    /// Fetch a blob by its 32-byte BLAKE3 digest and verify its hash.
+    Get(#[command(flatten)] BlobGetParams),
+    /// Check whether a 32-byte BLAKE3 digest is stored in `charms_blobs`.
+    Has(#[command(flatten)] BlobHasParams),
+}
+
+/// Flags of `charms finality tip`.
+#[derive(Args)]
+pub struct FinalityTipParams {
+    /// Target PoW UTXO chain.
+    #[arg(long, default_value = "bitcoin")]
+    pub chain: Chain,
+
+    /// PoW finality canister overrides.
+    #[command(flatten)]
+    pub finality: FinalityCanisterParams,
+
+    /// Shared IC endpoint overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+}
+
+/// Flags of `charms finality vkey`.
+#[derive(Args)]
+pub struct FinalityVkeyParams {
+    /// Target PoW UTXO chain.
+    #[arg(long, default_value = "bitcoin")]
+    pub chain: Chain,
+
+    /// PoW finality canister overrides.
+    #[command(flatten)]
+    pub finality: FinalityCanisterParams,
+
+    /// Shared IC endpoint overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+}
+
+/// Flags of `charms finality submit-headers`.
+#[derive(Args)]
+pub struct FinalitySubmitHeadersParams {
+    /// Target PoW UTXO chain.
+    #[arg(long, default_value = "bitcoin")]
+    pub chain: Chain,
+
+    /// File containing hex-encoded wire headers (YAML/JSON list or one hex string per line).
+    #[arg(long)]
+    pub headers_file: Option<PathBuf>,
+
+    /// Inline hex-encoded wire header(s), repeatable.
+    #[arg(long)]
+    pub header: Vec<String>,
+
+    /// PoW finality canister overrides.
+    #[command(flatten)]
+    pub finality: FinalityCanisterParams,
+
+    /// Shared IC endpoint overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+
+    /// Optional ICP identity PEM file.
+    #[command(flatten)]
+    pub identity: OptionalIdentityParams,
+}
+
+/// Flags of `charms finality certify`.
+#[derive(Args)]
+pub struct FinalityCertifyParams {
+    /// Target PoW UTXO chain.
+    #[arg(long, default_value = "bitcoin")]
+    pub chain: Chain,
+
+    /// UTXO transaction (consensus hex, JSON, or YAML; Simple or Extended).
+    #[arg(long)]
+    pub tx: String,
+
+    /// Path to a YAML/JSON proof bundle (`{block_hash, merkle_branch, tx_index, headers?}`).
+    #[arg(long)]
+    pub proof: Option<PathBuf>,
+
+    /// Canonical block hash containing the transaction (32 bytes hex, internal byte order).
+    #[arg(long)]
+    pub block_hash: Option<String>,
+
+    /// Sibling 32-byte Merkle branch hashes from leaf to root (internal byte order, repeatable).
+    #[arg(long)]
+    pub merkle_branch: Vec<String>,
+
+    /// Zero-based transaction index within the block.
+    #[arg(long)]
+    pub tx_index: Option<u32>,
+
+    /// Optional file of hex-encoded wire headers to submit before calling `certify_final`.
+    #[arg(long)]
+    pub headers_file: Option<PathBuf>,
+
+    /// Optional inline hex-encoded wire header(s) to submit before calling `certify_final`.
+    #[arg(long)]
+    pub header: Vec<String>,
+
+    /// Print only `{block_height, signature}` JSON instead of the updated `UtxoTx::Extended` JSON.
+    #[arg(long, default_value_t = false)]
+    pub cert_only: bool,
+
+    /// PoW finality canister overrides.
+    #[command(flatten)]
+    pub finality: FinalityCanisterParams,
+
+    /// Shared IC endpoint and cycles-wallet overrides.
+    #[command(flatten)]
+    pub ic: IcEndpointParams,
+
+    /// Optional ICP identity PEM file (used when calling a cycles wallet).
+    #[command(flatten)]
+    pub identity: OptionalIdentityParams,
+}
+
+/// `charms finality` subcommands.
+#[derive(Subcommand)]
+pub enum FinalityCommands {
+    /// Query the canonical header-tree tip of a PoW finality canister.
+    Tip(#[command(flatten)] FinalityTipParams),
+    /// Query the Falcon-1024 verifying key of a PoW finality canister.
+    Vkey(#[command(flatten)] FinalityVkeyParams),
+    /// Permissionlessly submit wire block headers to a PoW finality canister.
+    SubmitHeaders(#[command(flatten)] FinalitySubmitHeadersParams),
+    /// Fetch a Falcon-1024 finality certificate and attach it to a UTXO transaction.
+    Certify(#[command(flatten)] FinalityCertifyParams),
 }
 
 /// Flags of `charms tx build`.
@@ -616,7 +1033,6 @@ pub enum UtilCommands {
     /// (Cardano only).
     /// Prints the hex-encoded destination bytes to stdout.
     Dest(#[command(flatten)] DestParams),
-
 }
 
 fn parse() -> Cli {
@@ -624,17 +1040,17 @@ fn parse() -> Cli {
     Cli::parse()
 }
 
-/// Parses argv and runs the selected command. `spell prove` calls teeVM.
+/// Parses argv and runs the selected command.
 pub async fn run() -> anyhow::Result<()> {
     match parse().command {
         Commands::Spell {
             command: SpellCommands::Prove(params),
         } => {
-            #[cfg(feature = "component")]
+            #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
             {
                 spell_cli().prove(params).await
             }
-            #[cfg(not(feature = "component"))]
+            #[cfg(not(all(feature = "component", target_os = "wasi", target_env = "p3")))]
             {
                 match spell_cli().prove_offline(params)? {
                     Some(_) => bail!(NEEDS_ICP),
@@ -642,7 +1058,188 @@ pub async fn run() -> anyhow::Result<()> {
                 }
             }
         }
+        Commands::Spell {
+            command: SpellCommands::Check(params),
+        } => {
+            #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+            {
+                run_spell_check_component(params).await
+            }
+            #[cfg(not(all(feature = "component", target_os = "wasi", target_env = "p3")))]
+            {
+                if SpellCli::check_needs_ic(&params)? {
+                    bail!(NEEDS_ICP);
+                }
+                spell_cli().check(params)
+            }
+        }
+        Commands::Tx {
+            command: TxCommands::ShowSpell(params),
+        } => {
+            #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+            {
+                run_tx_show_spell_component(params).await
+            }
+            #[cfg(not(all(feature = "component", target_os = "wasi", target_env = "p3")))]
+            {
+                tx::tx_show_spell(params)
+            }
+        }
+        Commands::Blob { command } => {
+            #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+            {
+                run_blob_component(command).await
+            }
+            #[cfg(not(all(feature = "component", target_os = "wasi", target_env = "p3")))]
+            {
+                let _ = command;
+                bail!(NEEDS_ICP)
+            }
+        }
+        Commands::Finality { command } => {
+            #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+            {
+                run_finality_component(command).await
+            }
+            #[cfg(not(all(feature = "component", target_os = "wasi", target_env = "p3")))]
+            {
+                let _ = command;
+                bail!(NEEDS_ICP)
+            }
+        }
         command => run_offline(command),
+    }
+}
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+async fn run_spell_check_component(params: SpellCheckParams) -> anyhow::Result<()> {
+    if !SpellCli::check_needs_ic(&params)? {
+        return spell_cli().check(params);
+    }
+    let deployment = charms::spell::deployment_pins()?;
+    let blobs_cfg = params.blobs.to_config(&params.ic)?;
+    let default_pow_chain = matches!(
+        params.chain,
+        Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin
+    )
+    .then_some(params.chain);
+    let finality_cfg = params.finality.to_config(&params.ic, default_pow_chain)?;
+    let identity =
+        crate::teevm_session::optional_identity_from_pem_file(params.identity.identity.as_deref())?;
+    let transport = crate::teevm_session::wasi_ic_transport(&blobs_cfg.ic, identity)?;
+    let blobs_client = charms::blobs::BlobsClient::new(&transport, blobs_cfg);
+    let finality_client = charms::finality::PowFinalityClient::new(&transport, finality_cfg);
+    spell_cli()
+        .check_with_services(
+            params,
+            &deployment,
+            Some(&blobs_client),
+            Some(&finality_client),
+        )
+        .await
+}
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+async fn run_tx_show_spell_component(params: ShowSpellParams) -> anyhow::Result<()> {
+    let blobs_cfg = params.blobs.to_config(&params.ic)?;
+    if !blobs_cfg.is_read_configured() {
+        return tx::tx_show_spell(params);
+    }
+    let transport = crate::teevm_session::wasi_ic_transport(
+        &blobs_cfg.ic,
+        teevm_wasi_p3::Identity::anonymous(),
+    )?;
+    let blobs_client = charms::blobs::BlobsClient::new(&transport, blobs_cfg);
+    tx::tx_show_spell_with_blobs(params, Some(&blobs_client)).await
+}
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+async fn run_blob_component(command: BlobCommands) -> anyhow::Result<()> {
+    match command {
+        BlobCommands::Put(params) => {
+            let cfg = params.blobs.to_config(&params.ic)?;
+            let identity = crate::teevm_session::optional_identity_from_pem_file(
+                params.identity.identity.as_deref(),
+            )?;
+            let transport = crate::teevm_session::wasi_ic_transport(&cfg.ic, identity)?;
+            let client = charms::blobs::BlobsClient::new(&transport, cfg);
+            let hash_hex = blob::put_with_client(&client, &params).await?;
+            println!("{hash_hex}");
+            Ok(())
+        }
+        BlobCommands::Get(params) => {
+            let cfg = params.blobs.to_config(&params.ic)?;
+            let transport = crate::teevm_session::wasi_ic_transport(
+                &cfg.ic,
+                teevm_wasi_p3::Identity::anonymous(),
+            )?;
+            let client = charms::blobs::BlobsClient::new(&transport, cfg);
+            let bytes = blob::get_with_client(&client, &params).await?;
+            blob::write_fetched_blob(&bytes, params.out.as_deref(), params.raw)
+        }
+        BlobCommands::Has(params) => {
+            let cfg = params.blobs.to_config(&params.ic)?;
+            let transport = crate::teevm_session::wasi_ic_transport(
+                &cfg.ic,
+                teevm_wasi_p3::Identity::anonymous(),
+            )?;
+            let client = charms::blobs::BlobsClient::new(&transport, cfg);
+            let exists = blob::has_with_client(&client, &params).await?;
+            println!("{exists}");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+async fn run_finality_component(command: FinalityCommands) -> anyhow::Result<()> {
+    match command {
+        FinalityCommands::Tip(params) => {
+            let cfg = params.finality.to_config(&params.ic, Some(params.chain))?;
+            let transport = crate::teevm_session::wasi_ic_transport(
+                &cfg.ic,
+                teevm_wasi_p3::Identity::anonymous(),
+            )?;
+            let client = charms::finality::PowFinalityClient::new(&transport, cfg);
+            let tip = finality::tip_with_client(&client, &params).await?;
+            println!("{}", serde_json::to_string_pretty(&tip)?);
+            Ok(())
+        }
+        FinalityCommands::Vkey(params) => {
+            let cfg = params.finality.to_config(&params.ic, Some(params.chain))?;
+            let transport = crate::teevm_session::wasi_ic_transport(
+                &cfg.ic,
+                teevm_wasi_p3::Identity::anonymous(),
+            )?;
+            let client = charms::finality::PowFinalityClient::new(&transport, cfg);
+            let vkey_hex = finality::vkey_with_client(&client, &params).await?;
+            println!("{vkey_hex}");
+            Ok(())
+        }
+        FinalityCommands::SubmitHeaders(params) => {
+            let cfg = params.finality.to_config(&params.ic, Some(params.chain))?;
+            let identity = crate::teevm_session::optional_identity_from_pem_file(
+                params.identity.identity.as_deref(),
+            )?;
+            let transport = crate::teevm_session::wasi_ic_transport(&cfg.ic, identity)?;
+            let client = charms::finality::PowFinalityClient::new(&transport, cfg);
+            let summary = finality::submit_headers_with_client(&client, &params).await?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        FinalityCommands::Certify(params) => {
+            let deployment = charms::spell::deployment_pins()?;
+            let pins = charms_client::VerificationPins::from_deployment_pins(&deployment);
+            let cfg = params.finality.to_config(&params.ic, Some(params.chain))?;
+            let identity = crate::teevm_session::optional_identity_from_pem_file(
+                params.identity.identity.as_deref(),
+            )?;
+            let transport = crate::teevm_session::wasi_ic_transport(&cfg.ic, identity)?;
+            let client = charms::finality::PowFinalityClient::new(&transport, cfg);
+            let output = finality::certify_with_client(&client, &params, Some(&pins)).await?;
+            println!("{output}");
+            Ok(())
+        }
     }
 }
 
@@ -651,7 +1248,9 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
     match command {
         Commands::Spell {
             command: SpellCommands::Prove(_),
-        } => bail!(NEEDS_ICP),
+        }
+        | Commands::Blob { .. }
+        | Commands::Finality { .. } => bail!(NEEDS_ICP),
         Commands::Spell { command } => {
             let spell_cli = spell_cli();
             match command {
@@ -815,6 +1414,8 @@ app_public_inputs: {}
             chain: Chain::Ethereum,
             tx: hexes[0].clone(),
             json: true,
+            blobs: BlobsParams::default(),
+            ic: IcEndpointParams::default(),
         })
         .unwrap();
         let _ = fs::remove_file(path);
@@ -1185,12 +1786,16 @@ app_public_inputs: {}
             chain: Chain::Ethereum,
             tx: printed,
             json: true,
+            blobs: BlobsParams::default(),
+            ic: IcEndpointParams::default(),
         })
         .unwrap();
         tx::tx_show_spell(ShowSpellParams {
             chain: Chain::Ethereum,
             tx: format!("0x{}\n", hexes[0]),
             json: false,
+            blobs: BlobsParams::default(),
+            ic: IcEndpointParams::default(),
         })
         .unwrap();
         let _ = fs::remove_file(&params.spell);
@@ -1251,6 +1856,8 @@ app_public_inputs: {}
                 chain: Chain::Ethereum,
                 tx: raw,
                 json: false,
+                blobs: BlobsParams::default(),
+                ic: IcEndpointParams::default(),
             })
             .unwrap();
         }
@@ -1258,6 +1865,8 @@ app_public_inputs: {}
             chain: Chain::Ethereum,
             tx: "0x05".into(),
             json: false,
+            blobs: BlobsParams::default(),
+            ic: IcEndpointParams::default(),
         })
         .unwrap_err();
         assert_eq!(err.to_string(), "not an ethereum transaction");
@@ -1371,5 +1980,102 @@ app_public_inputs: {}
             panic!("teevm sign-deploy");
         };
         assert!(allow_oversized);
+    }
+
+    #[test]
+    fn blob_and_finality_cli_flags_parse_and_build_configs() {
+        let cli = Cli::try_parse_from([
+            "charms",
+            "blob",
+            "put",
+            "--hex",
+            "deadbeef",
+            "--blobs-canister",
+            "aaaaa-aa",
+            "--ic-url",
+            "https://icp-api.io",
+            "--cycles-wallet",
+            "aaaaa-aa",
+            "--blobs-max-cycles",
+            "100000000",
+        ])
+        .unwrap();
+        let Commands::Blob {
+            command: BlobCommands::Put(params),
+        } = cli.command
+        else {
+            panic!("blob put");
+        };
+        let cfg = params.blobs.to_config(&params.ic).unwrap();
+        assert!(cfg.is_write_configured());
+        assert_eq!(cfg.max_cycles, Some(100_000_000));
+        assert_eq!(cfg.ic.ic_url, "https://icp-api.io");
+
+        for chain in ["bitcoin", "litecoin", "dogecoin"] {
+            let cli = Cli::try_parse_from([
+                "charms",
+                "finality",
+                "certify",
+                "--chain",
+                chain,
+                "--tx",
+                "00",
+                "--block-hash",
+                &"11".repeat(32),
+                "--tx-index",
+                "1",
+                "--merkle-branch",
+                &"22".repeat(32),
+                "--finality-canister",
+                "aaaaa-aa",
+                "--cert-only",
+            ])
+            .unwrap();
+            let Commands::Finality {
+                command: FinalityCommands::Certify(params),
+            } = cli.command
+            else {
+                panic!("finality certify");
+            };
+            let cfg = params
+                .finality
+                .to_config(&params.ic, Some(params.chain))
+                .unwrap();
+            assert!(cfg.canister_for(params.chain).is_ok());
+            assert!(params.cert_only);
+        }
+
+        // spell prove accepts --publish-blobs, --finality-proofs, and canister overrides,
+        // and rejects --publish-blobs combined with --payload.
+        assert!(
+            Cli::try_parse_from(["charms", "spell", "prove", "--payload", "--publish-blobs",])
+                .is_err()
+        );
+        let prove_cli = Cli::try_parse_from([
+            "charms",
+            "spell",
+            "prove",
+            "--chain",
+            "dogecoin",
+            "--publish-blobs",
+            "--blobs-canister",
+            "aaaaa-aa",
+            "--finality-proofs",
+            "/tmp/proofs.yaml",
+            "--finality-dogecoin-canister",
+            "aaaaa-aa",
+        ])
+        .unwrap();
+        let Commands::Spell {
+            command: SpellCommands::Prove(params),
+        } = prove_cli.command
+        else {
+            panic!("spell prove");
+        };
+        assert!(params.publish_blobs);
+        assert_eq!(
+            params.finality_proofs,
+            Some(PathBuf::from("/tmp/proofs.yaml"))
+        );
     }
 }

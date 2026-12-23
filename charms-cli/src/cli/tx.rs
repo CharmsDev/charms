@@ -5,6 +5,10 @@ use crate::{
     cli::{ShowSpellParams, TxBuildParams},
 };
 use anyhow::{Result, bail, ensure};
+use charms::{
+    blobs::BlobsClient,
+    ic::{BlobHttpTransport, CanisterTransport},
+};
 use charms_client::{
     bitcoin_tx::{Bitcoin, Dogecoin, Litecoin, UtxoChain, UtxoTx},
     cardano_tx::CardanoTx,
@@ -89,26 +93,73 @@ fn parse_utxo_tx<C: TaggedUtxoChain>(raw: &str) -> Result<UtxoTx<C>> {
     )
 }
 
-/// Extracts the spell from `params.tx` and prints it.
-pub fn tx_show_spell(params: ShowSpellParams) -> Result<()> {
-    let ShowSpellParams { chain, tx, json } = params;
+/// Parses a transaction string for `chain` (consensus hex, JSON, or YAML).
+pub(crate) fn parse_tx_for_chain(chain: Chain, raw: &str) -> Result<Tx> {
     match chain {
-        Chain::Bitcoin => show_verified_spell(&Tx::Bitcoin(parse_utxo_tx::<Bitcoin>(&tx)?), json),
-        Chain::Cardano => show_verified_spell(&Tx::Cardano(CardanoTx::from_hex(&tx)?), json),
-        Chain::Dogecoin => {
-            show_verified_spell(&Tx::Dogecoin(parse_utxo_tx::<Dogecoin>(&tx)?), json)
-        }
-        Chain::Ethereum => show_ethereum_spell(&tx, json),
-        Chain::Litecoin => {
-            show_verified_spell(&Tx::Litecoin(parse_utxo_tx::<Litecoin>(&tx)?), json)
+        Chain::Bitcoin => Ok(Tx::Bitcoin(parse_utxo_tx::<Bitcoin>(raw)?)),
+        Chain::Litecoin => Ok(Tx::Litecoin(parse_utxo_tx::<Litecoin>(raw)?)),
+        Chain::Dogecoin => Ok(Tx::Dogecoin(parse_utxo_tx::<Dogecoin>(raw)?)),
+        Chain::Cardano => Ok(Tx::Cardano(CardanoTx::from_hex(raw)?)),
+        Chain::Ethereum => {
+            let hex_str = raw.trim();
+            let hex_str = hex_str
+                .strip_prefix("0x")
+                .or_else(|| hex_str.strip_prefix("0X"))
+                .unwrap_or(hex_str);
+            let Some(eth) = charms_client::ethereum_tx::from_envelope_hex(hex_str)? else {
+                bail!("expected an Ethereum CHET record hex");
+            };
+            Ok(Tx::Ethereum(eth))
         }
     }
+}
+
+/// Returns true when `tx` is a UTXO transaction with a 32-byte BLAKE3 commitment and no
+/// attached off-chain spell bytes yet.
+pub(crate) fn needs_offchain_spell(tx: &Tx) -> bool {
+    tx.utxo_spell_bytes().is_none() && tx.utxo_spell_commitment().is_some()
+}
+
+/// Extracts the spell from `params.tx` and prints it (offline path).
+pub fn tx_show_spell(params: ShowSpellParams) -> Result<()> {
+    let ShowSpellParams {
+        chain, tx, json, ..
+    } = params;
+    match chain {
+        Chain::Ethereum => show_ethereum_spell(&tx, json),
+        other => show_verified_spell(&parse_tx_for_chain(other, &tx)?, json),
+    }
+}
+
+/// Extracts the spell from `params.tx`, hydrating missing off-chain UTXO spell bytes from
+/// `blobs` when needed, and prints it.
+pub async fn tx_show_spell_with_blobs<T: CanisterTransport + BlobHttpTransport>(
+    params: ShowSpellParams,
+    blobs: Option<&BlobsClient<T>>,
+) -> Result<()> {
+    let ShowSpellParams {
+        chain, tx, json, ..
+    } = params;
+    if chain == Chain::Ethereum {
+        return show_ethereum_spell(&tx, json);
+    }
+    let mut parsed = parse_tx_for_chain(chain, &tx)?;
+    if needs_offchain_spell(&parsed)
+        && let Some(blobs) = blobs
+        && blobs.config().is_read_configured()
+    {
+        parsed = blobs.fetch_utxo_spell(parsed).await?;
+    }
+    show_verified_spell(&parsed, json)
 }
 
 /// Prints the verified spell. A pre-v16 Groth16 proof, which this build cannot check, prints
 /// the spell unverified with a warning.
 fn show_verified_spell(tx: &Tx, json: bool) -> Result<()> {
-    match charms_verifier::extract_and_verify_spell(tx) {
+    let deployment = charms::spell::deployment_pins()?;
+    let spell_vk = deployment.spell_vk.unwrap_or_default();
+    let pins = charms_client::VerificationPins::from_deployment_pins(&deployment);
+    match charms_verifier::extract_and_verify_spell_with_pins(tx, &spell_vk, &pins) {
         Ok(spell) => cli::print_output(&spell, json)?,
         Err(e) if e.contains(PRE_V16_GROTH16_DISABLED) => {
             match charms_client::tx::extract_spell_for_display(tx) {
@@ -228,12 +279,19 @@ mod tests {
         }
     }
 
-    fn prove_fixtures() -> (Transaction, Transaction, Vec<u8>, NormalizedSpell, VerificationPins) {
+    fn prove_fixtures() -> (
+        Transaction,
+        Transaction,
+        Vec<u8>,
+        NormalizedSpell,
+        VerificationPins,
+    ) {
         let mut rng = StdRng::seed_from_u64(42);
         let (sk, pk) = keygen_falcon_1024(&mut rng);
         let carried = sample_spell();
 
-        let dummy_inline = base_tx(spell_op_return(&util::write(&(&carried, Vec::<u8>::new())).unwrap()).unwrap());
+        let dummy_inline =
+            base_tx(spell_op_return(&util::write(&(&carried, Vec::<u8>::new())).unwrap()).unwrap());
         let committed = BitcoinTx::Simple(dummy_inline).spell_for_display().unwrap();
         let pv = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
         let proof = sign_falcon_1024(&sk, &pv, &mut rng).unwrap();
@@ -274,7 +332,10 @@ mod tests {
         for encoded in [ext_json, ext_yaml] {
             let parsed = parse_utxo_tx::<C>(&encoded).unwrap();
             assert_eq!(parsed, ext);
-            assert_eq!(extract_spell_for_display(&wrap(parsed.clone())).unwrap(), *committed);
+            assert_eq!(
+                extract_spell_for_display(&wrap(parsed.clone())).unwrap(),
+                *committed
+            );
             assert_eq!(
                 wrap(parsed)
                     .extract_and_verify_spell_with_pins(&SPELL_VK, pins)
@@ -389,5 +450,65 @@ mod tests {
 
         assert!(parse_utxo_tx::<Bitcoin>("not-a-tx").is_err());
         assert!(parse_utxo_tx::<Dogecoin>(r#"{"tx":"00","unknown":1}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn show_spell_with_blobs_hydrates_commitment_backed_tx_on_all_three_utxo_chains() {
+        let (_, commitment_tx, spell_cbor, committed, pins) = prove_fixtures();
+        let hash = *blake3::hash(&spell_cbor).as_bytes();
+        let raw_hex = serialize_hex(&commitment_tx);
+
+        struct SingleBlobTransport {
+            expected: [u8; 32],
+            blob: Vec<u8>,
+        }
+
+        impl CanisterTransport for SingleBlobTransport {
+            async fn query(
+                &self,
+                _: candid::Principal,
+                method: &str,
+                args: &[u8],
+            ) -> Result<Vec<u8>> {
+                ensure!(method == "get");
+                let h: serde_bytes::ByteArray<32> = candid::decode_one(args)?;
+                let found = (h.into_array() == self.expected)
+                    .then(|| serde_bytes::ByteBuf::from(self.blob.clone()));
+                Ok(candid::encode_one(found)?)
+            }
+
+            async fn update(&self, _: candid::Principal, _: &str, _: &[u8]) -> Result<Vec<u8>> {
+                bail!("unexpected update")
+            }
+        }
+
+        impl BlobHttpTransport for SingleBlobTransport {
+            async fn get(&self, _: &str) -> Result<(u16, Vec<u8>)> {
+                bail!("unexpected http get")
+            }
+        }
+
+        let transport = SingleBlobTransport {
+            expected: hash,
+            blob: spell_cbor.clone(),
+        };
+        let canister = candid::Principal::from_slice(&[0x55; 10]);
+        let client = BlobsClient::new(
+            &transport,
+            charms::blobs::BlobsConfig::default().with_canister_id(Some(canister)),
+        );
+
+        for chain in [Chain::Bitcoin, Chain::Litecoin, Chain::Dogecoin] {
+            let bare = parse_tx_for_chain(chain, &raw_hex).unwrap();
+            assert!(needs_offchain_spell(&bare));
+            let hydrated = client.fetch_utxo_spell(bare).await.unwrap();
+            assert!(!needs_offchain_spell(&hydrated));
+            assert_eq!(
+                hydrated
+                    .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                    .unwrap(),
+                committed
+            );
+        }
     }
 }
