@@ -1,9 +1,7 @@
 .DS_Store
 /.idea
 /.run
-/elf
 /target
 /tmp
 /charms-verifier/target/
-/charms-proof-wrapper/vk/target/
 /bin/node_modules/
