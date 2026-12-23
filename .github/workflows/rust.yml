@@ -110,6 +110,7 @@ jobs:
         with:
           cache-workspaces: |
             scrolls
+            scrolls/header-relayer
             scrolls/src/charms_blobs/pocket-tests
             scrolls/src/finality_falcon/pocket-tests
           target: wasm32-unknown-unknown
@@ -157,6 +158,16 @@ jobs:
           FINALITY_CARDANO_WASM: scrolls/target/wasm32-unknown-unknown/release/finality_cardano.wasm
           SCROLLS_ETHEREUM_WASM: scrolls/target/wasm32-unknown-unknown/release/scrolls_ethereum.wasm
         run: cargo test --locked --manifest-path scrolls/src/finality_falcon/pocket-tests/Cargo.toml
+
+      - name: Check and test the header-relayer Worker
+        run: >-
+          cargo check --locked --manifest-path scrolls/header-relayer/Cargo.toml &&
+          cargo test --locked --manifest-path scrolls/header-relayer/Cargo.toml
+
+      - name: Check the header-relayer Worker for wasm32-unknown-unknown
+        run: >-
+          cargo check --locked --target wasm32-unknown-unknown
+          --manifest-path scrolls/header-relayer/Cargo.toml
 
   cardano:
     runs-on: ubuntu-latest
