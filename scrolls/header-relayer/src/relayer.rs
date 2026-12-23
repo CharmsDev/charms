@@ -1,17 +1,26 @@
-//! Core header relay engine: bounded catch-up batching, two-tier fork/reorg resolution, and
-//! read-only status reporting across Bitcoin, Litecoin, and Dogecoin finality canisters.
+//! Core header relay engine: subrequest-budget-aware catch-up batching, two-tier fork/reorg
+//! resolution (including shorter heavier forks and multi-tick deep forks), and read-only status
+//! reporting across Bitcoin, Litecoin, and Dogecoin finality canisters.
 
 use anyhow::{anyhow, bail, ensure};
 use serde::Serialize;
 
 use crate::candid_types::{SubmitHeadersResult, TipInfo};
-use crate::config::{ChainConfig, RelayerConfig, FRESHNESS_WINDOW_SECS, MAX_CANISTER_BATCH_BYTES};
+use crate::config::{
+    ChainConfig, RelayerConfig, SourceKind, FRESHNESS_WINDOW_SECS, MAX_CANISTER_BATCH_BYTES,
+};
 use crate::header::{
     internal_to_rpc_hex, verify_contiguous_chain, wire_block_hash, PURE_HEADER_LEN,
 };
 use crate::http::{BudgetedHttpClient, HttpClient};
-use crate::ic::{FinalityCanister, IcCanisterClient};
+use crate::ic::{FinalityCanister, IcCanisterClient, MAX_READ_STATE_POLLS};
 use crate::source::{ChainSource, HttpChainSource};
+
+/// Maximum block heights fetched per window while walking back along an orphaned fork.
+const MAX_LCA_WINDOW: u64 = 10;
+
+/// Subrequests reserved for one `submit_headers` v3 call plus worst-case `read_state` polling.
+pub const SUBMIT_AND_POLL_RESERVE: usize = 1 + MAX_READ_STATE_POLLS;
 
 /// Summary of one cron tick across all three configured chains.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -32,7 +41,7 @@ pub struct ChainSyncOutcome {
     /// Whether relaying was enabled for this chain.
     pub enabled: bool,
     /// Outcome state (`disabled`, `up_to_date`, `canister_ahead`, `synced`, `reorg_synced`,
-    /// `reorg_in_progress`, `error`).
+    /// `reorg_in_progress`, `budget_exhausted`, `error`).
     pub status: &'static str,
     /// Newly accepted headers across all `submit_headers` calls in this tick.
     pub accepted: u32,
@@ -110,9 +119,11 @@ pub struct ChainStatus {
     pub error: Option<String>,
 }
 
-/// Runs one scheduled relay tick across all configured chains under the subrequest budget.
+/// Runs one scheduled relay tick across all configured chains, partitioning the global subrequest
+/// budget across remaining enabled chains so no single chain starves the others.
 pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> TickReport {
     let budgeted = BudgetedHttpClient::new(http, config.max_subrequests_per_tick);
+    let mut remaining_enabled = config.chains.iter().filter(|c| c.is_enabled()).count();
     let mut outcomes = Vec::with_capacity(config.chains.len());
 
     for chain_cfg in &config.chains {
@@ -120,17 +131,30 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
             outcomes.push(disabled_outcome(chain_cfg));
             continue;
         };
+        let chain_share = budgeted
+            .remaining()
+            .checked_div(remaining_enabled)
+            .unwrap_or(0);
+        remaining_enabled = remaining_enabled.saturating_sub(1);
         if let Err(err) = chain_cfg.validate_enabled() {
             outcomes.push(error_outcome(chain_cfg, err.to_string()));
             continue;
         }
-        let canister = IcCanisterClient::new(&budgeted, &config.ic_host, canister_id);
-        let source = HttpChainSource::new(&budgeted, chain_cfg);
-        let outcome =
-            match sync_chain(chain_cfg, &canister, &source, config.max_reorg_walkback).await {
-                Ok(ok) => ok,
-                Err(err) => error_outcome(chain_cfg, err.to_string()),
-            };
+        let chain_http = BudgetedHttpClient::new(&budgeted, chain_share);
+        let canister = IcCanisterClient::new(&chain_http, &config.ic_host, canister_id);
+        let source = HttpChainSource::new(&chain_http, chain_cfg);
+        let outcome = match sync_chain(
+            chain_cfg,
+            &canister,
+            &source,
+            config.max_reorg_walkback,
+            &|| chain_http.remaining(),
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err(err) => error_outcome(chain_cfg, err.to_string()),
+        };
         outcomes.push(outcome);
     }
 
@@ -249,13 +273,47 @@ async fn collect_chain_status<K: FinalityCanister, S: ChainSource>(
     }
 }
 
-/// Synchronizes one chain by up to `chain_cfg.max_headers_per_tick` headers, handling normal
-/// catch-up and forks/reorgs.
+/// Computes how many headers can be fetched and submitted within `remaining_subrequests`,
+/// reserving [`SUBMIT_AND_POLL_RESERVE`] subrequests for `submit_headers` and `read_state` polling.
+pub fn max_headers_for_subrequest_budget(
+    chain_cfg: &ChainConfig,
+    remaining_subrequests: usize,
+) -> usize {
+    let fetch_budget = remaining_subrequests.saturating_sub(SUBMIT_AND_POLL_RESERVE);
+    if fetch_budget == 0 {
+        return 0;
+    }
+    let by_source = match chain_cfg.source_kind {
+        SourceKind::Blockbook => fetch_budget,
+        SourceKind::Esplora => fetch_budget.saturating_mul(10),
+        SourceKind::JsonRpc => {
+            if fetch_budget < 2 {
+                0
+            } else if !chain_cfg.chain.requires_auxpow() {
+                chain_cfg.max_headers_per_tick
+            } else {
+                (fetch_budget - 1).saturating_mul(chain_cfg.rpc_block_batch_size.max(1))
+            }
+        }
+    };
+    by_source.min(chain_cfg.max_headers_per_tick)
+}
+
+fn single_header_fetch_cost(chain_cfg: &ChainConfig) -> usize {
+    match chain_cfg.source_kind {
+        SourceKind::Esplora | SourceKind::Blockbook => 1,
+        SourceKind::JsonRpc => 2,
+    }
+}
+
+/// Synchronizes one chain by up to `chain_cfg.max_headers_per_tick` headers (further bounded by
+/// `remaining_subrequests`), handling normal catch-up, longer forks, and shorter heavier forks.
 pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
     chain_cfg: &ChainConfig,
     canister: &K,
     source: &S,
     max_reorg_walkback: usize,
+    remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<ChainSyncOutcome> {
     let tip = canister.tip().await?;
     let can_hash = tip_hash_array(&tip)?;
@@ -281,19 +339,18 @@ pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
     }
 
     if can_h > src_h {
-        return Ok(ChainSyncOutcome {
-            chain: chain_cfg.chain.as_str(),
-            enabled: true,
-            status: "canister_ahead",
-            accepted: 0,
-            batches_submitted: 0,
-            canister_tip_height: Some(can_h),
-            canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
-            source_tip_height: Some(src_h),
-            remaining_lag: Some(0),
-            reorg_ancestor_height: None,
-            error: None,
-        });
+        return sync_canister_higher_than_source(
+            chain_cfg,
+            canister,
+            source,
+            can_h,
+            can_hash,
+            src_h,
+            src_tip.hash,
+            max_reorg_walkback,
+            remaining_subrequests,
+        )
+        .await;
     }
 
     let on_canonical_chain = if can_h == src_h {
@@ -307,8 +364,24 @@ pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
     };
 
     if on_canonical_chain {
+        let allowed = max_headers_for_subrequest_budget(chain_cfg, remaining_subrequests());
+        if allowed == 0 {
+            return Ok(ChainSyncOutcome {
+                chain: chain_cfg.chain.as_str(),
+                enabled: true,
+                status: "budget_exhausted",
+                accepted: 0,
+                batches_submitted: 0,
+                canister_tip_height: Some(can_h),
+                canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
+                source_tip_height: Some(src_h),
+                remaining_lag: Some(src_h.saturating_sub(can_h)),
+                reorg_ancestor_height: None,
+                error: None,
+            });
+        }
         let start_h = can_h.saturating_add(1);
-        let end_h = src_h.min(can_h.saturating_add(chain_cfg.max_headers_per_tick as u64));
+        let end_h = src_h.min(can_h.saturating_add(allowed as u64));
         let headers = source.headers_in_range(start_h, end_h).await?;
         verify_contiguous_chain(can_hash, &headers)?;
         let submitted = submit_in_batches(chain_cfg, canister, &headers).await?;
@@ -337,8 +410,190 @@ pub async fn sync_chain<K: FinalityCanister, S: ChainSource>(
         can_hash,
         src_h,
         max_reorg_walkback,
+        remaining_subrequests,
     )
     .await
+}
+
+/// Handles `can_h > src_h` without blindly assuming upstream lag: `HeaderTree` selects the tip by
+/// cumulative chainwork, so a shorter heavier fork (e.g. under DigiShield) must still be relayed.
+#[allow(clippy::too_many_arguments)]
+async fn sync_canister_higher_than_source<K: FinalityCanister, S: ChainSource>(
+    chain_cfg: &ChainConfig,
+    canister: &K,
+    source: &S,
+    can_h: u64,
+    can_hash: [u8; 32],
+    src_h: u64,
+    src_hash: [u8; 32],
+    max_reorg_walkback: usize,
+    remaining_subrequests: &dyn Fn() -> usize,
+) -> anyhow::Result<ChainSyncOutcome> {
+    if src_h <= chain_cfg.checkpoint_height {
+        return Ok(canister_ahead_outcome(chain_cfg, can_h, can_hash, src_h));
+    }
+
+    // Step 1: If upstream knows the canister's tip and the height delta fits within walkback,
+    // walk down to `src_h` to compare branches without sending a canister write.
+    let height_diff = can_h - src_h;
+    if height_diff <= max_reorg_walkback as u64 {
+        let mut cur_h = can_h;
+        let mut cur_hash = can_hash;
+        let mut walked_to_src = true;
+        while cur_h > src_h {
+            if remaining_subrequests()
+                <= single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE
+            {
+                walked_to_src = false;
+                break;
+            }
+            match source.header_link(cur_hash).await? {
+                Some(link) => {
+                    cur_h -= 1;
+                    cur_hash = link.prev_blockhash;
+                }
+                None => {
+                    walked_to_src = false;
+                    break;
+                }
+            }
+        }
+        if walked_to_src {
+            if cur_hash == src_hash {
+                return Ok(canister_ahead_outcome(chain_cfg, can_h, can_hash, src_h));
+            }
+            // Proven shorter fork: walk further down from `(src_h, cur_hash)` to locate the LCA.
+            let remaining_walkback = max_reorg_walkback.saturating_sub(height_diff as usize);
+            let anchor = if remaining_walkback > 0 {
+                match find_lca_via_upstream(
+                    source,
+                    src_h,
+                    cur_hash,
+                    chain_cfg.checkpoint_height,
+                    remaining_walkback,
+                )
+                .await?
+                {
+                    Some((lca_h, lca_hash)) => ReorgAnchor {
+                        anchor_height: lca_h,
+                        anchor_hash: lca_hash,
+                        probe_accepted: 0,
+                        probe_batches: 0,
+                        last_probe_result: None,
+                    },
+                    None => {
+                        find_anchor_via_canister_probes(
+                            chain_cfg,
+                            canister,
+                            source,
+                            src_h,
+                            max_reorg_walkback,
+                            remaining_subrequests,
+                        )
+                        .await?
+                    }
+                }
+            } else {
+                find_anchor_via_canister_probes(
+                    chain_cfg,
+                    canister,
+                    source,
+                    src_h,
+                    max_reorg_walkback,
+                    remaining_subrequests,
+                )
+                .await?
+            };
+            return finish_reorg_from_anchor(
+                chain_cfg,
+                canister,
+                source,
+                can_h,
+                can_hash,
+                src_h,
+                anchor,
+                remaining_subrequests,
+            )
+            .await;
+        }
+    }
+
+    // Step 2: Upstream doesn't know `can_hash` (either upstream lags behind the canister on the
+    // same chain, or `can_hash` is an unseen orphan fork). Probe `[src_tip_header]` once:
+    // - `Ok(accepted == 0)` proves `src_hash` is already stored in HeaderTree (upstream lags).
+    // - `Ok(accepted > 0)` attaches a 1-block shorter fork immediately.
+    // - `Err(unknown parent)` proves a deeper shorter fork and triggers Tier-2 walkback from `src_h - 1`.
+    if remaining_subrequests() < single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE {
+        return Ok(ChainSyncOutcome {
+            chain: chain_cfg.chain.as_str(),
+            enabled: true,
+            status: "budget_exhausted",
+            accepted: 0,
+            batches_submitted: 0,
+            canister_tip_height: Some(can_h),
+            canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
+            source_tip_height: Some(src_h),
+            remaining_lag: Some(0),
+            reorg_ancestor_height: None,
+            error: None,
+        });
+    }
+
+    let tip_headers = source.headers_in_range(src_h, src_h).await?;
+    let tip_header = tip_headers
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("source returned no header at tip height {src_h}"))?;
+    match canister.submit_headers(&[tip_header]).await? {
+        Ok(res) if res.accepted == 0 => {
+            Ok(canister_ahead_outcome(chain_cfg, can_h, can_hash, src_h))
+        }
+        Ok(res) => {
+            let switched = res.tip_hash.as_slice() != can_hash.as_slice();
+            Ok(ChainSyncOutcome {
+                chain: chain_cfg.chain.as_str(),
+                enabled: true,
+                status: if switched {
+                    "reorg_synced"
+                } else {
+                    "reorg_in_progress"
+                },
+                accepted: res.accepted,
+                batches_submitted: 1,
+                canister_tip_height: Some(res.tip_height),
+                canister_tip_hash: Some(internal_to_rpc_hex(&res.tip_hash)),
+                source_tip_height: Some(src_h),
+                remaining_lag: Some(src_h.saturating_sub(res.tip_height)),
+                reorg_ancestor_height: Some(src_h.saturating_sub(1)),
+                error: None,
+            })
+        }
+        Err(msg) if is_unknown_parent_error(&msg) => {
+            let walk_start = src_h.saturating_sub(1);
+            let mut anchor = find_anchor_via_canister_probes(
+                chain_cfg,
+                canister,
+                source,
+                walk_start,
+                max_reorg_walkback,
+                remaining_subrequests,
+            )
+            .await?;
+            anchor.probe_batches += 1;
+            finish_reorg_from_anchor(
+                chain_cfg,
+                canister,
+                source,
+                can_h,
+                can_hash,
+                src_h,
+                anchor,
+                remaining_subrequests,
+            )
+            .await
+        }
+        Err(msg) => bail!("canister rejected shorter-fork check at height {src_h}: {msg}"),
+    }
 }
 
 struct ReorgAnchor {
@@ -354,6 +609,7 @@ struct ReorgAnchor {
     last_probe_result: Option<SubmitHeadersResult>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_reorg<K: FinalityCanister, S: ChainSource>(
     chain_cfg: &ChainConfig,
     canister: &K,
@@ -362,40 +618,98 @@ async fn sync_reorg<K: FinalityCanister, S: ChainSource>(
     can_hash: [u8; 32],
     src_h: u64,
     max_reorg_walkback: usize,
+    remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<ChainSyncOutcome> {
-    let mut anchor =
-        match find_lca_via_upstream(source, can_h, can_hash, max_reorg_walkback).await? {
-            Some((lca_h, lca_hash)) => ReorgAnchor {
-                anchor_height: lca_h,
-                anchor_hash: lca_hash,
-                probe_accepted: 0,
-                probe_batches: 0,
-                last_probe_result: None,
-            },
-            None => {
-                find_anchor_via_canister_probes(canister, source, can_h, max_reorg_walkback).await?
-            }
-        };
+    let lca_opt = find_lca_via_upstream(
+        source,
+        can_h,
+        can_hash,
+        chain_cfg.checkpoint_height,
+        max_reorg_walkback,
+    )
+    .await?;
 
+    let anchor = match lca_opt {
+        Some((lca_h, lca_hash)) => ReorgAnchor {
+            anchor_height: lca_h,
+            anchor_hash: lca_hash,
+            probe_accepted: 0,
+            probe_batches: 0,
+            last_probe_result: None,
+        },
+        None => {
+            find_anchor_via_canister_probes(
+                chain_cfg,
+                canister,
+                source,
+                can_h,
+                max_reorg_walkback,
+                remaining_subrequests,
+            )
+            .await?
+        }
+    };
+
+    finish_reorg_from_anchor(
+        chain_cfg,
+        canister,
+        source,
+        can_h,
+        can_hash,
+        src_h,
+        anchor,
+        remaining_subrequests,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_reorg_from_anchor<K: FinalityCanister, S: ChainSource>(
+    chain_cfg: &ChainConfig,
+    canister: &K,
+    source: &S,
+    can_h: u64,
+    can_hash: [u8; 32],
+    src_h: u64,
+    mut anchor: ReorgAnchor,
+    remaining_subrequests: &dyn Fn() -> usize,
+) -> anyhow::Result<ChainSyncOutcome> {
     let lca_height = anchor.anchor_height;
-
-    // If the fork is deeper than one tick's submission budget, binary-search `(anchor_height, can_h]`
-    // to locate the frontier of any side-branch headers already inserted on an earlier cron tick.
-    if can_h.saturating_sub(anchor.anchor_height) >= chain_cfg.max_headers_per_tick as u64 {
-        advance_anchor_via_frontier_search(canister, source, &mut anchor, can_h).await?;
-    }
-
-    let start_h = anchor.anchor_height.saturating_add(1);
-    let remaining_budget = chain_cfg
+    let mut remaining_allowance = chain_cfg
         .max_headers_per_tick
         .saturating_sub(anchor.probe_accepted as usize);
-    let end_h = src_h.min(anchor.anchor_height.saturating_add(remaining_budget as u64));
+
+    // Search `(anchor_height, src_h]` (including heights above the old tip) whenever the remaining
+    // fork exceeds what one tick can submit, so headers stored on earlier ticks are never repeated.
+    let current_batch_cap = remaining_allowance.min(max_headers_for_subrequest_budget(
+        chain_cfg,
+        remaining_subrequests(),
+    ));
+    if remaining_allowance > 0
+        && src_h.saturating_sub(anchor.anchor_height) > current_batch_cap as u64
+    {
+        advance_anchor_via_frontier_search(
+            chain_cfg,
+            canister,
+            source,
+            &mut anchor,
+            src_h,
+            &mut remaining_allowance,
+            remaining_subrequests,
+        )
+        .await?;
+    }
+
+    let budget_cap = max_headers_for_subrequest_budget(chain_cfg, remaining_subrequests());
+    let batch_allowance = remaining_allowance.min(budget_cap);
+    let start_h = anchor.anchor_height.saturating_add(1);
+    let end_h = src_h.min(anchor.anchor_height.saturating_add(batch_allowance as u64));
 
     let mut total_accepted = anchor.probe_accepted;
     let mut total_batches = anchor.probe_batches;
     let mut last_res = anchor.last_probe_result;
 
-    if remaining_budget > 0 && start_h <= end_h {
+    if batch_allowance > 0 && start_h <= end_h {
         let headers = source.headers_in_range(start_h, end_h).await?;
         verify_contiguous_chain(anchor.anchor_hash, &headers)?;
         let submitted = submit_in_batches(chain_cfg, canister, &headers).await?;
@@ -411,6 +725,8 @@ async fn sync_reorg<K: FinalityCanister, S: ChainSource>(
     let switched_branch = final_hash_bytes.as_slice() != can_hash.as_slice();
     let status = if switched_branch {
         "reorg_synced"
+    } else if total_accepted == 0 && batch_allowance == 0 && start_h <= src_h {
+        "budget_exhausted"
     } else {
         "reorg_in_progress"
     };
@@ -430,27 +746,27 @@ async fn sync_reorg<K: FinalityCanister, S: ChainSource>(
     })
 }
 
-/// Maximum block heights fetched per window while walking back along an orphaned fork.
-const MAX_LCA_WINDOW: u64 = 10;
-
 /// Tier 1 reorg resolution: walks `prev_blockhash` from the canister's orphaned tip via the
-/// upstream node using exponentially growing lookback windows (1, 2, 4, 8, 10...) so shallow
-/// reorgs only spend one subrequest while deeper forks stay batched.
+/// upstream node using exponentially growing lookback windows (1, 2, 4, 8, 10...) bounded at
+/// `checkpoint_height` so shallow reorgs spend one subrequest while deeper forks stay batched.
 async fn find_lca_via_upstream<S: ChainSource>(
     source: &S,
-    can_h: u64,
-    can_hash: [u8; 32],
+    walk_start_h: u64,
+    walk_start_hash: [u8; 32],
+    checkpoint_height: u64,
     max_reorg_walkback: usize,
 ) -> anyhow::Result<Option<(u64, [u8; 32])>> {
-    if can_h == 0 {
+    if walk_start_h <= checkpoint_height {
         return Ok(None);
     }
-    let Some(first_link) = source.header_link(can_hash).await? else {
+    let Some(first_link) = source.header_link(walk_start_hash).await? else {
         return Ok(None);
     };
-    let min_h = can_h.saturating_sub(max_reorg_walkback as u64);
+    let min_h = walk_start_h
+        .saturating_sub(max_reorg_walkback as u64)
+        .max(checkpoint_height);
 
-    let mut cur_h = can_h;
+    let mut cur_h = walk_start_h;
     let mut cur_prev = first_link.prev_blockhash;
     let mut window_size = 1u64;
     let mut cached_lo = cur_h;
@@ -484,26 +800,66 @@ async fn find_lca_via_upstream<S: ChainSource>(
     }
 
     bail!(
-        "reorg fork exceeds max_reorg_walkback ({max_reorg_walkback} blocks below height {can_h})"
+        "reorg fork exceeds max_reorg_walkback ({max_reorg_walkback} blocks below height {walk_start_h})"
     )
 }
 
-/// Tier 2 reorg resolution: used when the upstream node has pruned/never seen the canister's
-/// orphaned tip. Exponentially probes single canonical headers backwards until one connects to a
-/// header already in the canister's HeaderTree.
-async fn find_anchor_via_canister_probes<K: FinalityCanister, S: ChainSource>(
-    canister: &K,
-    source: &S,
-    can_h: u64,
+/// Computes the strictly decreasing sequence of canonical heights to probe during Tier-2 walkback,
+/// bounded at `checkpoint_height + 1` so exponential jumps never skip over the checkpoint.
+pub fn reorg_probe_heights(
+    start_h: u64,
+    checkpoint_height: u64,
     max_reorg_walkback: usize,
-) -> anyhow::Result<ReorgAnchor> {
-    let steps = exponential_walkback_steps(max_reorg_walkback);
+) -> Vec<u64> {
+    let min_attach_h = checkpoint_height.saturating_add(1);
+    if start_h < min_attach_h || max_reorg_walkback == 0 {
+        return Vec::new();
+    }
+    let min_probe_h = start_h
+        .saturating_sub(max_reorg_walkback as u64)
+        .saturating_add(1)
+        .max(min_attach_h);
 
-    for (idx, step) in steps.into_iter().enumerate() {
-        let probe_h = can_h
+    let mut heights = Vec::new();
+    for step in exponential_walkback_steps(max_reorg_walkback) {
+        let h = start_h
             .saturating_sub(step as u64)
             .saturating_add(1)
-            .min(can_h);
+            .max(min_probe_h)
+            .min(start_h);
+        if heights.last() != Some(&h) {
+            heights.push(h);
+        }
+        if h == min_probe_h {
+            break;
+        }
+    }
+    heights
+}
+
+/// Tier 2 reorg resolution: used when the upstream node has pruned/never seen the canister's
+/// orphaned tip. Exponentially probes single canonical headers backwards (bounded at
+/// `checkpoint_height + 1`) until one connects to a header already in the canister's HeaderTree.
+async fn find_anchor_via_canister_probes<K: FinalityCanister, S: ChainSource>(
+    chain_cfg: &ChainConfig,
+    canister: &K,
+    source: &S,
+    walk_start_h: u64,
+    max_reorg_walkback: usize,
+    remaining_subrequests: &dyn Fn() -> usize,
+) -> anyhow::Result<ReorgAnchor> {
+    let probe_heights = reorg_probe_heights(
+        walk_start_h,
+        chain_cfg.checkpoint_height,
+        max_reorg_walkback,
+    );
+    let min_probe_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
+
+    for (idx, probe_h) in probe_heights.into_iter().enumerate() {
+        ensure!(
+            remaining_subrequests() >= min_probe_cost,
+            "subrequest budget too low to probe reorg ancestor at height {probe_h}"
+        );
         let headers = source.headers_in_range(probe_h, probe_h).await?;
         let header = headers
             .into_iter()
@@ -528,22 +884,30 @@ async fn find_anchor_via_canister_probes<K: FinalityCanister, S: ChainSource>(
     }
 
     bail!(
-        "could not locate common ancestor within max_reorg_walkback ({max_reorg_walkback} blocks below height {can_h})"
+        "could not locate common ancestor within max_reorg_walkback ({max_reorg_walkback} blocks below height {walk_start_h})"
     )
 }
 
-/// Binary-searches `(anchor.anchor_height, can_h]` to skip side-branch headers already inserted on
-/// prior ticks during a deep multi-tick reorg.
+/// Binary-searches `(anchor.anchor_height, search_hi]` to skip side-branch headers already
+/// inserted on prior ticks during a multi-tick reorg. Stops immediately once a newly accepted
+/// header is found (exact frontier) or `remaining_allowance` / subrequest headroom runs out.
 async fn advance_anchor_via_frontier_search<K: FinalityCanister, S: ChainSource>(
+    chain_cfg: &ChainConfig,
     canister: &K,
     source: &S,
     anchor: &mut ReorgAnchor,
-    can_h: u64,
+    search_hi: u64,
+    remaining_allowance: &mut usize,
+    remaining_subrequests: &dyn Fn() -> usize,
 ) -> anyhow::Result<()> {
     let mut lo = anchor.anchor_height.saturating_add(1);
-    let mut hi = can_h;
+    let mut hi = search_hi;
+    let probe_cost = single_header_fetch_cost(chain_cfg) + SUBMIT_AND_POLL_RESERVE;
 
-    while lo <= hi {
+    while lo <= hi && *remaining_allowance > 0 {
+        if remaining_subrequests() < probe_cost {
+            break;
+        }
         let mid = lo + (hi - lo) / 2;
         let headers = source.headers_in_range(mid, mid).await?;
         let header = headers
@@ -556,9 +920,16 @@ async fn advance_anchor_via_frontier_search<K: FinalityCanister, S: ChainSource>
         match canister.submit_headers(&[header]).await? {
             Ok(res) => {
                 anchor.probe_accepted = anchor.probe_accepted.saturating_add(res.accepted);
+                *remaining_allowance = remaining_allowance.saturating_sub(res.accepted as usize);
                 anchor.anchor_height = mid;
                 anchor.anchor_hash = header_hash;
+                let newly_accepted = res.accepted > 0;
                 anchor.last_probe_result = Some(res);
+                if newly_accepted {
+                    // `mid` was not stored before this probe, so `mid + 1` cannot already exist
+                    // in HeaderTree. Stop here so probes never exceed `max_headers_per_tick`.
+                    break;
+                }
                 lo = mid.saturating_add(1);
             }
             Err(msg) if is_unknown_parent_error(&msg) => {
@@ -676,6 +1047,27 @@ async fn submit_in_batches<K: FinalityCanister>(
     })
 }
 
+fn canister_ahead_outcome(
+    chain_cfg: &ChainConfig,
+    can_h: u64,
+    can_hash: [u8; 32],
+    src_h: u64,
+) -> ChainSyncOutcome {
+    ChainSyncOutcome {
+        chain: chain_cfg.chain.as_str(),
+        enabled: true,
+        status: "canister_ahead",
+        accepted: 0,
+        batches_submitted: 0,
+        canister_tip_height: Some(can_h),
+        canister_tip_hash: Some(internal_to_rpc_hex(&can_hash)),
+        source_tip_height: Some(src_h),
+        remaining_lag: Some(0),
+        reorg_ancestor_height: None,
+        error: None,
+    }
+}
+
 fn tip_hash_array(tip: &TipInfo) -> anyhow::Result<[u8; 32]> {
     tip.hash
         .as_slice()
@@ -738,7 +1130,7 @@ fn error_status(chain_cfg: &ChainConfig, canister_id: String, error: String) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
@@ -766,14 +1158,16 @@ mod tests {
         prev: [u8; 32],
         raw: Vec<u8>,
         time: u32,
+        work: u64,
     }
 
-    fn build_chain(
+    fn build_chain_with_work(
         base_height: u64,
         parent_hash: [u8; 32],
         count: usize,
         branch_tag: u32,
         start_time: u32,
+        work_per_block: u64,
     ) -> Vec<SyntheticBlock> {
         let mut out = Vec::with_capacity(count);
         let mut prev = parent_hash;
@@ -788,7 +1182,7 @@ mod tests {
                 prev,
                 merkle,
                 time,
-                0x1d00_ffff,
+                work_per_block as u32,
                 branch_tag + i as u32,
             );
             let hash = wire_block_hash(&raw).unwrap();
@@ -798,31 +1192,45 @@ mod tests {
                 prev,
                 raw: raw.to_vec(),
                 time,
+                work: work_per_block,
             });
             prev = hash;
         }
         out
     }
 
-    /// In-memory HeaderTree canister double that enforces parent presence, idempotent duplicates,
-    /// and strict-greater height tip selection (proxy for heavier chainwork).
+    fn build_chain(
+        base_height: u64,
+        parent_hash: [u8; 32],
+        count: usize,
+        branch_tag: u32,
+        start_time: u32,
+    ) -> Vec<SyntheticBlock> {
+        build_chain_with_work(base_height, parent_hash, count, branch_tag, start_time, 10)
+    }
+
+    /// In-memory HeaderTree canister double enforcing parent presence, idempotent duplicates,
+    /// and strict-greater cumulative chainwork tip selection.
     struct MockCanister {
         state: RefCell<MockCanisterState>,
     }
 
     struct MockCanisterState {
-        headers: HashMap<[u8; 32], (u64, u32)>,
+        headers: HashMap<[u8; 32], (u64, u32, u64)>,
         tip_height: u64,
         tip_hash: [u8; 32],
         tip_time: u32,
+        tip_work: u64,
         submitted_batches: Vec<usize>,
     }
 
     impl MockCanister {
         fn new(seed: &[SyntheticBlock]) -> Self {
             let mut headers = HashMap::new();
+            let mut cum_work = 0u64;
             for blk in seed {
-                headers.insert(blk.hash, (blk.height, blk.time));
+                cum_work += blk.work;
+                headers.insert(blk.hash, (blk.height, blk.time, cum_work));
             }
             let tip = seed.last().unwrap();
             Self {
@@ -831,6 +1239,7 @@ mod tests {
                     tip_height: tip.height,
                     tip_hash: tip.hash,
                     tip_time: tip.time,
+                    tip_work: cum_work,
                     submitted_batches: Vec::new(),
                 }),
             }
@@ -844,7 +1253,7 @@ mod tests {
                 height: s.tip_height,
                 hash: s.tip_hash.to_vec(),
                 time: s.tip_time,
-                chainwork: vec![0u8; 32],
+                chainwork: s.tip_work.to_be_bytes().to_vec(),
             };
             Box::pin(async move { Ok(info) })
         }
@@ -856,11 +1265,11 @@ mod tests {
             let mut s = self.state.borrow_mut();
             s.submitted_batches.push(headers.len());
 
-            // Stage atomically just like HeaderTree::submit_headers.
             let mut staged = s.headers.clone();
             let mut tip_h = s.tip_height;
             let mut tip_hash = s.tip_hash;
             let mut tip_time = s.tip_time;
+            let mut tip_work = s.tip_work;
             let mut accepted = 0u32;
 
             for (idx, wire) in headers.iter().enumerate() {
@@ -869,7 +1278,7 @@ mod tests {
                     continue;
                 }
                 let prev = wire_prev_blockhash(wire).unwrap();
-                let Some(&(parent_h, _)) = staged.get(&prev) else {
+                let Some(&(parent_h, _, parent_work)) = staged.get(&prev) else {
                     return Box::pin(async move {
                         Ok(Err(format!(
                             "Input error: header[{idx}]: unknown parent header"
@@ -878,11 +1287,14 @@ mod tests {
                 };
                 let new_h = parent_h + 1;
                 let new_time = wire_timestamp(wire).unwrap();
-                staged.insert(hash, (new_h, new_time));
-                if new_h > tip_h {
+                let block_work = u64::from(u32::from_le_bytes(wire[72..76].try_into().unwrap()));
+                let new_work = parent_work + block_work;
+                staged.insert(hash, (new_h, new_time, new_work));
+                if new_work > tip_work {
                     tip_h = new_h;
                     tip_hash = hash;
                     tip_time = new_time;
+                    tip_work = new_work;
                 }
                 accepted += 1;
             }
@@ -891,6 +1303,7 @@ mod tests {
             s.tip_height = tip_h;
             s.tip_hash = tip_hash;
             s.tip_time = tip_time;
+            s.tip_work = tip_work;
 
             let res = SubmitHeadersResult {
                 accepted,
@@ -905,6 +1318,8 @@ mod tests {
         canonical: HashMap<u64, SyntheticBlock>,
         known_orphans: HashMap<[u8; 32], SyntheticBlock>,
         tip_height: u64,
+        budget_left: Option<Cell<usize>>,
+        cost_per_header: usize,
     }
 
     impl MockSource {
@@ -922,18 +1337,41 @@ mod tests {
                 canonical,
                 known_orphans,
                 tip_height,
+                budget_left: None,
+                cost_per_header: 0,
             }
+        }
+
+        fn with_budget(mut self, total_budget: usize, cost_per_header: usize) -> Self {
+            self.budget_left = Some(Cell::new(total_budget));
+            self.cost_per_header = cost_per_header;
+            self
+        }
+
+        fn consume(&self, n: usize) -> anyhow::Result<()> {
+            if let Some(cell) = &self.budget_left {
+                let left = cell.get();
+                ensure!(left >= n, "subrequest budget exhausted ({left} < {n})");
+                cell.set(left - n);
+            }
+            Ok(())
+        }
+
+        fn remaining(&self) -> usize {
+            self.budget_left.as_ref().map_or(1_000, Cell::get)
         }
     }
 
     impl ChainSource for MockSource {
         fn tip(&self) -> BoxFuture<'_, anyhow::Result<SourceTip>> {
-            let blk = &self.canonical[&self.tip_height];
-            let tip = SourceTip {
-                height: blk.height,
-                hash: blk.hash,
-            };
-            Box::pin(async move { Ok(tip) })
+            let res = self.consume(1).map(|()| {
+                let blk = &self.canonical[&self.tip_height];
+                SourceTip {
+                    height: blk.height,
+                    hash: blk.hash,
+                }
+            });
+            Box::pin(async move { res })
         }
 
         fn canonical_hashes(
@@ -941,14 +1379,17 @@ mod tests {
             start_height: u64,
             end_height: u64,
         ) -> BoxFuture<'_, anyhow::Result<Vec<[u8; 32]>>> {
-            let res: anyhow::Result<Vec<[u8; 32]>> = (start_height..=end_height)
-                .map(|h| {
-                    self.canonical
-                        .get(&h)
-                        .map(|b| b.hash)
-                        .ok_or_else(|| anyhow!("missing canonical height {h}"))
-                })
-                .collect();
+            let count = (end_height.saturating_sub(start_height) + 1) as usize;
+            let res: anyhow::Result<Vec<[u8; 32]>> = self.consume(count.min(1)).and_then(|()| {
+                (start_height..=end_height)
+                    .map(|h| {
+                        self.canonical
+                            .get(&h)
+                            .map(|b| b.hash)
+                            .ok_or_else(|| anyhow!("missing canonical height {h}"))
+                    })
+                    .collect()
+            });
             Box::pin(async move { res })
         }
 
@@ -957,14 +1398,22 @@ mod tests {
             start_height: u64,
             end_height: u64,
         ) -> BoxFuture<'_, anyhow::Result<Vec<Vec<u8>>>> {
-            let res: anyhow::Result<Vec<Vec<u8>>> = (start_height..=end_height)
-                .map(|h| {
-                    self.canonical
-                        .get(&h)
-                        .map(|b| b.raw.clone())
-                        .ok_or_else(|| anyhow!("missing canonical height {h}"))
-                })
-                .collect();
+            let count = (end_height.saturating_sub(start_height) + 1) as usize;
+            let cost = if self.cost_per_header > 0 {
+                count * self.cost_per_header
+            } else {
+                1
+            };
+            let res: anyhow::Result<Vec<Vec<u8>>> = self.consume(cost).and_then(|()| {
+                (start_height..=end_height)
+                    .map(|h| {
+                        self.canonical
+                            .get(&h)
+                            .map(|b| b.raw.clone())
+                            .ok_or_else(|| anyhow!("missing canonical height {h}"))
+                    })
+                    .collect()
+            });
             Box::pin(async move { res })
         }
 
@@ -972,15 +1421,16 @@ mod tests {
             &self,
             block_hash: [u8; 32],
         ) -> BoxFuture<'_, anyhow::Result<Option<HeaderLink>>> {
-            let found = self
-                .known_orphans
-                .get(&block_hash)
-                .or_else(|| self.canonical.values().find(|b| b.hash == block_hash))
-                .map(|b| HeaderLink {
-                    hash: b.hash,
-                    prev_blockhash: b.prev,
-                });
-            Box::pin(async move { Ok(found) })
+            let res = self.consume(1).map(|()| {
+                self.known_orphans
+                    .get(&block_hash)
+                    .or_else(|| self.canonical.values().find(|b| b.hash == block_hash))
+                    .map(|b| HeaderLink {
+                        hash: b.hash,
+                        prev_blockhash: b.prev,
+                    })
+            });
+            Box::pin(async move { res })
         }
     }
 
@@ -993,6 +1443,7 @@ mod tests {
             auth_header: None,
             max_headers_per_tick,
             rpc_block_batch_size: 4,
+            checkpoint_height: 100,
         }
     }
 
@@ -1017,39 +1468,206 @@ mod tests {
     }
 
     #[test]
-    fn bounded_catchup_advances_across_multiple_ticks() {
-        let full = build_chain(100, [0x00; 32], 12, 1, 1_700_000_000);
-        let canister = MockCanister::new(&full[..1]); // checkpoint at 100
-        let source = MockSource::new(&full, &[]); // tip at 111
+    fn blockbook_catchup_sizes_batch_to_remaining_subrequest_budget() {
+        let full = build_chain(100, [0x00; 32], 50, 1, 1_700_000_000);
+        let canister = MockCanister::new(&full[..1]);
+        let source = MockSource::new(&full, &[]).with_budget(39, 1);
+        let mut cfg = test_chain_config(40);
+        cfg.source_kind = SourceKind::Blockbook;
+
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| {
+            source.remaining()
+        }))
+        .unwrap();
+        assert_eq!(tick1.status, "synced");
+        assert_eq!(tick1.accepted, 31);
+        assert_eq!(tick1.canister_tip_height, Some(131));
+        assert!(source.remaining() >= SUBMIT_AND_POLL_RESERVE);
+
+        let source2 = MockSource::new(&full, &[]).with_budget(39, 1);
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source2, 64, &|| {
+            source2.remaining()
+        }))
+        .unwrap();
+        assert_eq!(tick2.status, "synced");
+        assert_eq!(tick2.accepted, 18);
+        assert_eq!(tick2.canister_tip_height, Some(149));
+        assert_eq!(tick2.remaining_lag, Some(0));
+    }
+
+    #[test]
+    fn tier2_probes_clamp_at_checkpoint_plus_one_and_never_skip_checkpoint() {
+        assert_eq!(reorg_probe_heights(105, 100, 64), vec![105, 104, 102, 101]);
+
+        let checkpoint = build_chain(100, [0x00; 32], 1, 1, 1_700_000_000);
+        let cp = &checkpoint[0];
+        let orphan_fork = build_chain(101, cp.hash, 5, 2, cp.time + 600);
+        let canon_fork = build_chain(101, cp.hash, 6, 3, cp.time + 600);
+
+        let mut canister_seed = checkpoint.clone();
+        canister_seed.extend(orphan_fork);
+        let canister = MockCanister::new(&canister_seed);
+
+        let mut canonical = checkpoint;
+        canonical.extend(canon_fork);
+        let source = MockSource::new(&canonical, &[]);
+        let cfg = test_chain_config(16);
+
+        let res = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        assert_eq!(res.status, "reorg_synced");
+        assert_eq!(res.canister_tip_height, Some(106));
+        assert_eq!(
+            res.canister_tip_hash,
+            Some(internal_to_rpc_hex(&canonical.last().unwrap().hash))
+        );
+    }
+
+    #[test]
+    fn shorter_heavier_fork_is_relayed_while_true_upstream_lag_stays_canister_ahead() {
+        let shared = build_chain_with_work(100, [0x00; 32], 1, 1, 1_700_000_000, 10);
+        let lca = &shared[0];
+        let long_weak = build_chain_with_work(101, lca.hash, 5, 2, lca.time + 600, 10);
+        let short_heavy = build_chain_with_work(101, lca.hash, 3, 3, lca.time + 600, 30);
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(long_weak.clone());
+        let canister1 = MockCanister::new(&canister_seed);
+        let mut canonical = shared.clone();
+        canonical.extend(short_heavy.clone());
+        let source_with_orphans = MockSource::new(&canonical, &long_weak);
+        let cfg = test_chain_config(16);
+
+        let res1 = block_on(sync_chain(
+            &cfg,
+            &canister1,
+            &source_with_orphans,
+            64,
+            &|| 1_000,
+        ))
+        .unwrap();
+        assert_eq!(res1.status, "reorg_synced");
+        assert_eq!(res1.canister_tip_height, Some(103));
+        assert_eq!(
+            res1.canister_tip_hash,
+            Some(internal_to_rpc_hex(&canonical.last().unwrap().hash))
+        );
+
+        let canister2 = MockCanister::new(&canister_seed);
+        let source_no_orphans = MockSource::new(&canonical, &[]);
+        let res2 = block_on(sync_chain(
+            &cfg,
+            &canister2,
+            &source_no_orphans,
+            64,
+            &|| 1_000,
+        ))
+        .unwrap();
+        assert_eq!(res2.status, "reorg_synced");
+        assert_eq!(res2.canister_tip_height, Some(103));
+        assert_eq!(
+            res2.canister_tip_hash,
+            Some(internal_to_rpc_hex(&canonical.last().unwrap().hash))
+        );
+
+        let same_chain = build_chain(100, [0x00; 32], 6, 4, 1_700_000_000);
+        let canister3 = MockCanister::new(&same_chain);
+        let lagging_source = MockSource::new(&same_chain[..4], &[]);
+        let res3 = block_on(sync_chain(&cfg, &canister3, &lagging_source, 64, &|| 1_000)).unwrap();
+        assert_eq!(res3.status, "canister_ahead");
+        assert_eq!(res3.accepted, 0);
+    }
+
+    #[test]
+    fn unfinished_fork_above_old_tip_advances_instead_of_repeating_stored_headers() {
+        let shared = build_chain_with_work(100, [0x00; 32], 1, 1, 1_700_000_000, 10);
+        let lca = &shared[0];
+        let old_heavy = build_chain_with_work(101, lca.hash, 3, 2, lca.time + 600, 30);
+        let new_lighter = build_chain_with_work(101, lca.hash, 8, 3, lca.time + 600, 15);
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(old_heavy.clone());
+        let canister = MockCanister::new(&canister_seed);
+
+        let mut canonical = shared;
+        canonical.extend(new_lighter);
+        let source = MockSource::new(&canonical, &old_heavy);
         let cfg = test_chain_config(4);
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        assert_eq!(tick1.status, "reorg_in_progress");
+        assert_eq!(tick1.accepted, 4);
+        assert_eq!(tick1.canister_tip_height, Some(103));
+
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        assert_eq!(tick2.status, "reorg_synced");
+        assert_eq!(tick2.accepted, 4);
+        assert_eq!(tick2.canister_tip_height, Some(108));
+        assert_eq!(
+            tick2.canister_tip_hash,
+            Some(internal_to_rpc_hex(&canonical.last().unwrap().hash))
+        );
+    }
+
+    #[test]
+    fn frontier_search_never_exceeds_max_headers_per_tick_even_with_cap_one() {
+        let shared = build_chain(100, [0x00; 32], 12, 1, 1_700_000_000);
+        let lca = shared.last().unwrap();
+        let old_fork = build_chain(112, lca.hash, 9, 2, lca.time + 600);
+        let new_fork = build_chain(112, lca.hash, 11, 3, lca.time + 600);
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(old_fork.clone());
+        let canister = MockCanister::new(&canister_seed);
+        let preseed: Vec<Vec<u8>> = new_fork[..4].iter().map(|b| b.raw.clone()).collect();
+        let pre = block_on(canister.submit_headers(&preseed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre.accepted, 4);
+
+        let mut canonical = shared;
+        canonical.extend(new_fork);
+        let source = MockSource::new(&canonical, &old_fork);
+        let cfg = test_chain_config(1);
+
+        let tick = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
+        assert_eq!(tick.status, "reorg_in_progress");
+        assert_eq!(tick.accepted, 1);
+    }
+
+    #[test]
+    fn bounded_catchup_advances_across_multiple_ticks() {
+        let full = build_chain(100, [0x00; 32], 12, 1, 1_700_000_000);
+        let canister = MockCanister::new(&full[..1]);
+        let source = MockSource::new(&full, &[]);
+        let cfg = test_chain_config(4);
+
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick1.status, "synced");
         assert_eq!(tick1.accepted, 4);
         assert_eq!(tick1.canister_tip_height, Some(104));
         assert_eq!(tick1.remaining_lag, Some(7));
 
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick2.accepted, 4);
         assert_eq!(tick2.canister_tip_height, Some(108));
         assert_eq!(tick2.remaining_lag, Some(3));
 
-        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick3.accepted, 3);
         assert_eq!(tick3.canister_tip_height, Some(111));
         assert_eq!(tick3.remaining_lag, Some(0));
 
-        let tick4 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick4 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick4.status, "up_to_date");
         assert_eq!(tick4.accepted, 0);
     }
 
     #[test]
     fn tier1_reorg_finds_exact_lca_via_upstream_and_switches_tip() {
-        let shared = build_chain(100, [0x00; 32], 5, 1, 1_700_000_000); // 100..=104
+        let shared = build_chain(100, [0x00; 32], 5, 1, 1_700_000_000);
         let lca = shared.last().unwrap();
-        let orphan_fork = build_chain(105, lca.hash, 3, 2, lca.time + 600); // 105..=107
-        let canon_fork = build_chain(105, lca.hash, 5, 3, lca.time + 600); // 105..=109
+        let orphan_fork = build_chain(105, lca.hash, 3, 2, lca.time + 600);
+        let canon_fork = build_chain(105, lca.hash, 5, 3, lca.time + 600);
 
         let mut canister_seed = shared.clone();
         canister_seed.extend(orphan_fork.clone());
@@ -1060,7 +1678,7 @@ mod tests {
         let source = MockSource::new(&canonical, &orphan_fork);
         let cfg = test_chain_config(16);
 
-        let res = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let res = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(res.status, "reorg_synced");
         assert_eq!(res.reorg_ancestor_height, Some(104));
         assert_eq!(res.accepted, 5);
@@ -1069,16 +1687,15 @@ mod tests {
             res.canister_tip_hash,
             Some(internal_to_rpc_hex(&canonical.last().unwrap().hash))
         );
-        // Tier 1 found LCA via upstream with only 1 submit_headers call!
         assert_eq!(res.batches_submitted, 1);
     }
 
     #[test]
     fn tier2_reorg_falls_back_to_canister_probes_when_upstream_lacks_orphans() {
-        let shared = build_chain(100, [0x00; 32], 5, 1, 1_700_000_000); // 100..=104
+        let shared = build_chain(100, [0x00; 32], 5, 1, 1_700_000_000);
         let lca = shared.last().unwrap();
-        let orphan_fork = build_chain(105, lca.hash, 3, 2, lca.time + 600); // 105..=107
-        let canon_fork = build_chain(105, lca.hash, 5, 3, lca.time + 600); // 105..=109
+        let orphan_fork = build_chain(105, lca.hash, 3, 2, lca.time + 600);
+        let canon_fork = build_chain(105, lca.hash, 5, 3, lca.time + 600);
 
         let mut canister_seed = shared.clone();
         canister_seed.extend(orphan_fork);
@@ -1086,11 +1703,10 @@ mod tests {
 
         let mut canonical = shared;
         canonical.extend(canon_fork);
-        // Upstream has NO knowledge of orphan_fork!
         let source = MockSource::new(&canonical, &[]);
         let cfg = test_chain_config(16);
 
-        let res = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let res = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(res.status, "reorg_synced");
         assert_eq!(res.canister_tip_height, Some(109));
         assert_eq!(res.accepted, 5);
@@ -1102,10 +1718,10 @@ mod tests {
 
     #[test]
     fn deep_reorg_deeper_than_tick_limit_converges_across_ticks() {
-        let shared = build_chain(100, [0x00; 32], 12, 1, 1_700_000_000); // 100..=111
+        let shared = build_chain(100, [0x00; 32], 12, 1, 1_700_000_000);
         let lca = shared.last().unwrap();
-        let orphan_fork = build_chain(112, lca.hash, 9, 2, lca.time + 600); // 112..=120
-        let canon_fork = build_chain(112, lca.hash, 11, 3, lca.time + 600); // 112..=122
+        let orphan_fork = build_chain(112, lca.hash, 9, 2, lca.time + 600);
+        let canon_fork = build_chain(112, lca.hash, 11, 3, lca.time + 600);
 
         let mut canister_seed = shared.clone();
         canister_seed.extend(orphan_fork.clone());
@@ -1114,18 +1730,17 @@ mod tests {
         let mut canonical = shared;
         canonical.extend(canon_fork);
         let source = MockSource::new(&canonical, &orphan_fork);
-        // Tick cap (4) is smaller than fork depth (9).
         let cfg = test_chain_config(4);
 
-        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick1 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick1.status, "reorg_in_progress");
         assert_eq!(tick1.accepted, 4);
 
-        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick2 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick2.status, "reorg_in_progress");
         assert_eq!(tick2.accepted, 4);
 
-        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64)).unwrap();
+        let tick3 = block_on(sync_chain(&cfg, &canister, &source, 64, &|| 1_000)).unwrap();
         assert_eq!(tick3.status, "reorg_synced");
         assert_eq!(tick3.accepted, 3);
         assert_eq!(tick3.canister_tip_height, Some(122));
@@ -1178,7 +1793,7 @@ mod tests {
     #[test]
     fn status_flags_stale_tip_outside_two_hour_window() {
         let chain = build_chain(100, [0x00; 32], 3, 1, 1_700_000_000);
-        let canister = MockCanister::new(&chain[..2]); // tip time = 1_700_000_600
+        let canister = MockCanister::new(&chain[..2]);
         let source = MockSource::new(&chain, &[]);
         let cfg = test_chain_config(10);
 

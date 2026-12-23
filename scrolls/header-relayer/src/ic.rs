@@ -31,7 +31,7 @@ const INGRESS_EXPIRY_OFFSET_SECS: u64 = 240;
 const MAX_CERT_TIME_SKEW_SECS: u64 = 300;
 
 /// Maximum `read_state` polls when `/api/v3/.../call` returns `202 Accepted`.
-const MAX_READ_STATE_POLLS: usize = 5;
+pub const MAX_READ_STATE_POLLS: usize = 5;
 
 /// Delay between `read_state` polls in milliseconds.
 const READ_STATE_POLL_DELAY_MS: u64 = 500;
@@ -1293,5 +1293,61 @@ mod tests {
         let err = block_on(client.submit_headers(&[vec![0u8; 80]])).unwrap_err();
         assert!(err.to_string().contains("code 5"), "{err}");
         assert!(err.to_string().contains("ingress expired"), "{err}");
+    }
+
+    #[test]
+    fn real_ic_mainnet_v3_call_and_delegation_verify_against_mainnet_root_key() {
+        // Independently captured live `POST https://icp-api.io/api/v3/canister/lmbwh-3qaaa-aaaak-qunha-cai/call`
+        // response for `config()` (read-only query invoked in replicated mode) with real subnet
+        // delegation and threshold BLS12-381 signatures chained to `IC_MAINNET_ROOT_KEY`.
+        const MAINNET_RESPONSE_HEX: &str = "d9d9f7a266737461747573677265706c6965646b6365727469666963617465590632d9d9f7a36474726565830182045820f26338f61c40ed739366165529eaddece85d29da65072e8a58f29666bfeb51c28301830183024e726571756573745f737461747573830183018301820458202d57f1282d25e65c64dda5cf0cd5f521cdfd2869e28a69793728775f5692b3228301820458200fff295b69fdce6350edf5b2b8efca13bcd81e116d7e366828ff739e51cc24a083018204582035a12335c1c00ce0cc94ffaf6931e4fac23cd952bd2695811152de19d10f13b48301830182045820e21cc54d8e7711fe38bb444039acd8ba3281791dcfea6f811fb201af492b935583018302582073603993ac5f5985f73036d27f87d8619064e1bacdba099313a0d009eaa47c5383018302457265706c79820358a54449444c036c04efe2cf3d78fbfe88b00401b8b8ccd604789d9bef940d786d026c02007101710100400000000000000002046d61696e2a626331717878786a6d30366e35307575677865777865357235773574736b71777134676b77726d30616c08746573746e6574342a74623171726b3664613567303539327378366c6d677063686166357179326c676e38616d3763756633617f030000000000000a000000000000008302467374617475738203477265706c696564820458207e7e7ef83b9bb8f7bc61309899f85e8426a50d31845e760c8df9ce6f00c2e02f82045820f5cda808bc7baef0eec5342b1a3a17f6076d28721a15c8ad5ee270ec49afe940820458203929236fdc40aa71e677f82c0b3798a98e328c289eaf8c1b70ac3d6b9e9403d08204582043e695ee0653477b6b9cff25d9f28abab276f36113b5c17525d9d01d98db560a820458206f4fa05f6be77cfead1495de3677470d8ffe0d99eda2d6cd9031e81167fac268830182045820da27041a77c3f5fff44e7b17a8ce6476e257e893bd2e8abd1686c1cc3dcfbe2983024474696d65820349d48fa8d4d6c3f1f918697369676e61747572655830a272b1a3bae2d8d383a3c49f980862f2d0b0ceb79a3c5a70869117d44c2d0f7d851d6fbe2641815df7715787b613ffef6a64656c65676174696f6ea2697375626e65745f6964581d12790e7661fccd3d4fc83138dcaffd9f188e867b45ae10c8836dd0b8026b63657274696669636174655902f7d9d9f7a26474726565830182045820bdae24c8beeff8b4b13faddb198a6b32f2703d22919d0e042b7269667490f104830182045820321df6dfb11f6ba24846ca27e832057ce2fc25f1585b7e7b303bc98b944c4a8b83018302467375626e657483018301830183018301820458206865c9ca9cba2696ee391122ed7529dbf392bd6d0aa19a73849f9ec67e7a8dfe830182045820cbd02b2392d822743f5e90e87852aaf46efa35d0d3d494f14b80aa3e30017055830183018302581d12790e7661fccd3d4fc83138dcaffd9f188e867b45ae10c8836dd0b8028301830183024f63616e69737465725f72616e67657382035832d9d9f782824a000000000150000001014a000000000150a30f0101824a000000000150a31101014a00000000015fffff010183024a7075626c69635f6b657982035885308182301d060d2b0601040182dc7c0503010201060c2b0601040182dc7c0503020103610086d88ebbd2f1663e65d3a3ff07e8ee9fa420d08b9a6822919f224b8b802d5d9be150dc493f84c23e73a0cc1d2c2ee28709ff140000128fcd5dfbd7b457ef3af344766d7ff0924fe7a7f456ded77ca6de3b1b406b710c4eaed7287ab9a35276698302447479706582034b6170706c69636174696f6e8204582065c231ab703eae936955bb127993f16d4913104ebda648be430c7235226867d982045820127728801197c7af83f24f41f5b2abcb6a35a23bfb8c898aa6b19bc6eadea4668204582092e7ead667535ec21a36882cd01bc7a658e72711a60e9c7ab81e8a76d95a0c5c82045820881316f4f1ba2a670d4b045275d00545627537cc0229590d67e9433c23efcbf382045820b67dd52edcf50c880428a5ab1c692633149d6c2f9f52e1b75f304c29bb31e69d82045820dc70779579e3ebf292a8bd95315bc95552299fcffee8c7dd86ed03e33db9590c83024474696d65820349fcb6da94b1bcf1f918697369676e61747572655830a92a2599239b8b279a7a0ecbe09c05b4acb1b6eb3dda22a13fbacf65f3e299b8f037649f9cbd1b1d3faa6b4d3e10e1ca";
+        let canister_id = Principal::from_text("lmbwh-3qaaa-aaaak-qunha-cai").unwrap();
+        let now_secs = 1_797_998_505u64;
+        let arg = encode_empty_args().unwrap();
+        let expiry = ingress_expiry_nanos(now_secs);
+        let (_, req_id) = encode_call_envelope(&canister_id, "config", &arg, expiry).unwrap();
+        assert_eq!(
+            hex::encode(req_id),
+            "73603993ac5f5985f73036d27f87d8619064e1bacdba099313a0d009eaa47c53"
+        );
+
+        let response_bytes = hex::decode(MAINNET_RESPONSE_HEX).unwrap();
+        let reply = parse_v3_call_response(
+            &response_bytes,
+            &canister_id,
+            &req_id,
+            &IC_MAINNET_ROOT_KEY,
+            now_secs,
+        )
+        .expect("real IC mainnet response + delegation must verify against IC_MAINNET_ROOT_KEY");
+        assert!(reply.starts_with(b"DIDL"));
+        assert!(
+            String::from_utf8_lossy(&reply).contains("bc1qxxxjm06n50uugxewxe5r5w5tskqwq4gkwrm0al")
+        );
+
+        // Wrong canister outside the delegated subnet's canister_ranges must be rejected.
+        let wrong_canister = Principal::from_text("ryjl3-tyaaa-aaaaa-aaaba-cai").unwrap();
+        let err = parse_v3_call_response(
+            &response_bytes,
+            &wrong_canister,
+            &req_id,
+            &IC_MAINNET_ROOT_KEY,
+            now_secs,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("canister_ranges"), "{err}");
+
+        // Tampering with a single byte of the real mainnet certificate must break BLS verification.
+        let mut tampered = response_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(parse_v3_call_response(
+            &tampered,
+            &canister_id,
+            &req_id,
+            &IC_MAINNET_ROOT_KEY,
+            now_secs,
+        )
+        .is_err());
     }
 }

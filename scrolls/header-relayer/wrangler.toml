@@ -3,7 +3,7 @@ main = "build/index.js"
 compatibility_date = "2026-12-22"
 
 [build]
-command = "cargo install -q worker-build && worker-build --release"
+command = "cargo install -q --locked --version '=0.7.5' worker-build && worker-build --release"
 
 [triggers]
 # Run every 5 minutes (24 ticks per 2-hour finality freshness window).

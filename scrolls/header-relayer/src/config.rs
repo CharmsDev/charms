@@ -129,6 +129,15 @@ impl Chain {
             Chain::Dogecoin => "",
         }
     }
+
+    /// Verified mainnet root checkpoint height for the corresponding finality canister.
+    pub const fn default_checkpoint_height(self) -> u64 {
+        match self {
+            Chain::Bitcoin => 979_776,
+            Chain::Litecoin => 3_231_648,
+            Chain::Dogecoin => 6_507_432,
+        }
+    }
 }
 
 /// Upstream chain data source protocol.
@@ -173,6 +182,8 @@ pub struct ChainConfig {
     pub max_headers_per_tick: usize,
     /// Maximum blocks fetched per JSON-RPC batch call for AuxPoW raw blocks.
     pub rpc_block_batch_size: usize,
+    /// Root checkpoint height of the canister's header tree (probes never walk below `checkpoint + 1`).
+    pub checkpoint_height: u64,
 }
 
 impl ChainConfig {
@@ -324,6 +335,10 @@ where
         "{rpc_batch_key} must be at least 1"
     );
 
+    let checkpoint_key = format!("{prefix}_CHECKPOINT_HEIGHT");
+    let checkpoint_height =
+        parse_u64_var(lookup, &checkpoint_key, chain.default_checkpoint_height())?;
+
     Ok(ChainConfig {
         chain,
         canister_id,
@@ -332,6 +347,7 @@ where
         auth_header,
         max_headers_per_tick,
         rpc_block_batch_size,
+        checkpoint_height,
     })
 }
 

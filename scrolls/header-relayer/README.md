@@ -14,11 +14,11 @@ It is its own Cargo workspace isolated from `scrolls/Cargo.toml` so `wasm32-unkn
   - Both endpoints share a short-TTL Cloudflare edge cache (`STATUS_CACHE_TTL_SECS`, default `30`s) keyed by origin only (query strings stripped) so anonymous callers cannot amplify requests against upstream APIs. Consider adding a Cloudflare WAF rate-limit rule on public deployments.
 - **Per-chain enablement**: Any chain whose `*_CANISTER_ID` var is empty or unset is skipped so chains can be turned on one by one.
 - **Reorg handling**:
-  - When the canister tip disagrees with the upstream canonical chain at the same height, Tier 1 walks `prev_blockhash` via the upstream node using exponentially growing lookback windows (`1, 2, 4, 8, 10`) to locate the exact lowest common ancestor (LCA) without probing the canister.
-  - If the upstream node no longer knows the orphaned tip, Tier 2 exponentially probes single canonical headers (`1, 2, 4, ..., MAX_REORG_WALKBACK`) against `submit_headers` until one attaches to a header in the canister tree.
-  - If a fork exceeds `*_MAX_HEADERS_PER_TICK`, binary search locates the frontier of side-branch headers accepted on earlier ticks so multi-tick reorgs always make forward progress.
+  - When the canister tip disagrees with the upstream canonical chain at the same height — or when `can_h > src_h` and branch comparison shows a shorter heavier fork rather than upstream lag — Tier 1 walks `prev_blockhash` via the upstream node using exponentially growing lookback windows (`1, 2, 4, 8, 10`) bounded at `*_CHECKPOINT_HEIGHT` to locate the exact lowest common ancestor (LCA) without probing the canister.
+  - If the upstream node no longer knows the orphaned tip, Tier 2 exponentially probes single canonical headers (`1, 2, 4, ..., MAX_REORG_WALKBACK`, clamped at `checkpoint_height + 1`) against `submit_headers` until one attaches to a header in the canister tree.
+  - Whenever an unfinished fork spans more headers than one tick allows (including heights above the old tip), binary search over `(anchor, src_tip]` locates the frontier of side-branch headers already accepted on earlier ticks and stops as soon as the exact frontier or tick cap is reached.
 - **Batch and Worker bounds**:
-  - Submissions are capped per tick by `*_MAX_HEADERS_PER_TICK` (clamped to canister batch caps: 256 for Bitcoin, 128 for Litecoin, 64 for Dogecoin), split whenever cumulative wire bytes would exceed `1_500_000` bytes, and guarded globally by `MAX_SUBREQUESTS_PER_TICK` (default 40, leaving headroom under the Workers Free 50-subrequest limit).
+  - Each cron tick partitions `MAX_SUBREQUESTS_PER_TICK` (default 40) across enabled chains and sizes every batch from the chain's remaining subrequest budget (reserving room for `submit_headers` and `read_state` polling) while also enforcing `*_MAX_HEADERS_PER_TICK` (clamped to canister caps: 256 for Bitcoin, 128 for Litecoin, 64 for Dogecoin) and the `1_500_000`-byte canister batch limit.
 
 ## Configuration
 
@@ -43,6 +43,7 @@ Non-secret defaults live in `wrangler.toml`:
 | `DOGE_ENDPOINT` | Dogecoin Core-compatible JSON-RPC URL | `""` |
 | `DOGE_MAX_HEADERS_PER_TICK` | Max Dogecoin AuxPoW headers per tick (clamped `<= 64`) | `16` |
 | `DOGE_RPC_BLOCK_BATCH_SIZE` | Blocks per `getblock <hash> false` JSON-RPC batch | `4` |
+| `*_CHECKPOINT_HEIGHT` | Optional override for canister root checkpoint height (defaults to mainnet checkpoints: `979776` / `3231648` / `6507432`) | mainnet |
 
 Pass upstream credentials exclusively via Wrangler `*_AUTH_HEADER` secrets rather than embedding API keys in endpoint URLs (as defense-in-depth, error messages and logs redact all URLs to `scheme://host` and omit raw HTTP error bodies):
 

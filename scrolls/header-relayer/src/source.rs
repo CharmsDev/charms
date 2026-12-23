@@ -905,6 +905,7 @@ mod tests {
             auth_header: Some("Bearer test-token".to_string()),
             max_headers_per_tick: 16,
             rpc_block_batch_size: 2,
+            checkpoint_height: chain.default_checkpoint_height(),
         }
     }
 
