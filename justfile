@@ -54,7 +54,7 @@ test-guests: \
     (_rust "--locked" "--manifest-path" "guests/charms-eth-verifier-guest/Cargo.toml") \
     (_rust "--locked" "--manifest-path" "guests/charms-metadata-guest/Cargo.toml")
 
-# charms_metadata, scrolls_ethereum, and the finality canisters.
+# charms_metadata, charms_blobs, scrolls_ethereum, and the finality crates.
 [group: 'test']
 test-scrolls: (
     _rust
@@ -64,9 +64,13 @@ test-scrolls: (
     "-p"
     "charms_metadata"
     "-p"
+    "charms_blobs"
+    "-p"
     "scrolls_ethereum"
     "-p"
     "finality_pow"
+    "-p"
+    "finality_falcon"
     "-p"
     "finality_bitcoin"
     "-p"
@@ -209,7 +213,7 @@ build-all:
     sh -eu -c 'target_dir=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)[\"target_directory\"])"); mkdir -p "$target_dir/release"; install -m 755 bin/charms "$target_dir/release/charms"; install -m 755 bin/charms-app-new "$target_dir/release/charms-app-new"; install -m 755 bin/charms-app-build "$target_dir/release/charms-app-build"; install -m 755 bin/charms-package-name "$target_dir/release/charms-package-name"; rm -rf "$target_dir/release/charms-app-template"; cp -R app-template "$target_dir/release/charms-app-template"; install -m 644 "$target_dir/wasm32-wasip3/release/charms_cli.wasm" "$target_dir/release/charms.wasm"'
     cargo build --locked --release --target wasm32-wasip3 -p charms-verifier --features component
     guests/build-guests.sh
-    env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID -u NEXT_SCROLLS_LITECOIN_CANISTER_ID cargo build --locked --release --target wasm32-unknown-unknown --manifest-path scrolls/Cargo.toml -p scrolls_bitcoin -p scrolls_litecoin -p scrolls_cardano -p scrolls_ethereum -p charms_metadata -p finality_bitcoin -p finality_litecoin -p finality_dogecoin -p finality_cardano
+    env -u NEXT_SCROLLS_BITCOIN_CANISTER_ID -u NEXT_SCROLLS_LITECOIN_CANISTER_ID cargo build --locked --release --target wasm32-unknown-unknown --manifest-path scrolls/Cargo.toml -p scrolls_bitcoin -p scrolls_litecoin -p scrolls_cardano -p scrolls_ethereum -p charms_metadata -p charms_blobs -p finality_bitcoin -p finality_litecoin -p finality_dogecoin -p finality_cardano
     cargo build --locked --release --manifest-path teevm-pocket-tests/Cargo.toml
     cargo build --locked --release --manifest-path ethereum/vectors/Cargo.toml
     cd scrolls/src/scrolls-api && RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --locked --release --target wasm32-unknown-unknown
