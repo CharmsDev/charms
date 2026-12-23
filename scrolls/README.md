@@ -1,6 +1,6 @@
 # scrolls
 
-Internet Computer canisters for Charms. Version 16 uses the finality canisters, `scrolls_ethereum`, and `charms_metadata`. The pre-v16 signing canisters stay deployed for old outputs. Do not delete or upgrade them.
+Internet Computer canisters for Charms. Version 16 uses the five finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`), `charms_blobs`, and `charms_metadata`. The pre-v16 signing canisters stay deployed for old outputs. Do not delete or upgrade them.
 
 ## Crates
 
@@ -35,4 +35,4 @@ SCROLLS_ETHEREUM_WASM=scrolls/target/wasm32-unknown-unknown/release/scrolls_ethe
 	cargo test --locked --manifest-path scrolls/src/finality_falcon/pocket-tests/Cargo.toml
 ```
 
-The deploy runbook is `BITCOIN-V16.md`.
+Build and workspace reference lives in `BUILD.md`. The deploy runbook is `BITCOIN-V16.md`.

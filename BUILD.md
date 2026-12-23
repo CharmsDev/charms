@@ -58,8 +58,8 @@ guests/build-guests.sh
 # Test one guest crate (each guest crate is its own Cargo workspace)
 cargo test --locked --manifest-path guests/charms-cardano-guest/Cargo.toml
 
-# Test charms_metadata, scrolls_ethereum, and the finality canisters
-cargo test --locked --manifest-path scrolls/Cargo.toml -p charms_metadata -p scrolls_ethereum -p finality_bitcoin -p finality_litecoin -p finality_cardano
+# Test charms_metadata, charms_blobs, scrolls_ethereum, and the finality canisters
+cargo test --locked --manifest-path scrolls/Cargo.toml -p charms_metadata -p charms_blobs -p finality_pow -p finality_falcon -p scrolls_ethereum -p finality_bitcoin -p finality_litecoin -p finality_dogecoin -p finality_cardano
 
 # Run the PocketIC guest tests. Needs the teeVM and ledger wasm files.
 TEEVM_WASM=<teevm>/target/wasm32-unknown-unknown/release/teevm.wasm \
@@ -128,12 +128,14 @@ Other directories:
 
 - **cardano/**: Aiken (Plutus V3) project. `v16_charms` is `V16_CARDANO_SCRIPT`: one validator parameterized by `app_vk`, whose `mint` and `spend` handlers only require `CARDANO_VKEY_HASH` in `extra_signatories`. `pre_v16_burn` is an always-fail script with hash `PRE_V16_BURN_SCRIPT_HASH` (`0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313`). `aiken.toml` sets a zero `cardano_vkey_hash` for local checks.
 - **ethereum/**: Foundry project. `CharmsApply` verifies v16 spells with BIP-340 against `ETH_VERIFIER_PUBKEY`. `Charms.setMetadata` verifies v16 metadata with BIP-340 against `metadataSignerV16` and keeps the legacy ECDSA `metadataSigner` path.
-- **scrolls/**: A separate workspace of ICP canisters.
-  - `finality_bitcoin` and `finality_litecoin` verify Merkle inclusion and accumulated header work (SHA256d on Bitcoin, scrypt on Litecoin). They sign `SHA-256("charms/<chain>/finality/v1" || txid || u64_be(block_height))` with Ed25519.
-  - `finality_cardano` verifies a Mithril certificate chain back to the pinned `MITHRIL_GENESIS_VK` and `MITHRIL_NETWORK = "mainnet"`, Merkle inclusion of the transaction, and a depth of at least 180 blocks. It signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)`.
-  - `finality_pow` is a library. It holds the Merkle inclusion and header-chain work checks that `finality_bitcoin` and `finality_litecoin` share.
+- **scrolls/**: A separate workspace of ICP canisters managed with `icp-cli` (`scrolls/icp.yaml`). See `scrolls/BUILD.md` for canister build, test, and deployment commands.
+  - `finality_falcon` is the shared hedged Falcon-1024 (`fn-dsa` 0.4.0) signing library built on `teevm-hedge`. Each finality canister combines a chain-scoped ICP vetKD key with a write-once 32-byte operator hedge secret `S` on an AMD SEV-SNP confidential subnet and signs locally with `raw_rand`.
+  - `finality_pow` is the shared PoW finality library. It implements a checkpointed, retarget-validated canonical `HeaderTree` persisted in `ic-stable-structures`, permissionless `submit_headers`, Dogecoin AuxPoW and DigiShield retargeting, hybrid depth-and-chainwork finality, and Merkle inclusion with the 64-byte leaf guard.
+  - `finality_bitcoin`, `finality_litecoin`, and `finality_dogecoin` run `HeaderTree` (SHA-256d on Bitcoin, Scrypt on Litecoin, Scrypt AuxPoW on Dogecoin) and sign `SHA-256("charms/<chain>/finality/v1" || txid || u64_be(block_height))` with hedged Falcon-1024.
+  - `finality_cardano` verifies a Mithril certificate chain back to the pinned `MITHRIL_GENESIS_VK` and `MITHRIL_NETWORK = "mainnet"`, Merkle inclusion of the transaction, and a depth of at least 180 blocks. It signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)` with hedged Falcon-1024.
+  - `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`) certifies Ethereum beam finality with a beacon light client and signs `SHA-256("charms/ethereum/finality/v1" || chain_id || charms_address || eth_tx_id)` with hedged Falcon-1024.
+  - `charms_blobs` stores immutable BLAKE3 hash-indexed blobs in stable memory (`ic-stable-structures`) for off-chain spell payloads, charging cycles on `put` and serving blobs over Candid (`get`, `has`, `stats`) and the ICP HTTP gateway (`/<64-hex-blake3>`).
   - `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) signs legacy token metadata with threshold ECDSA, key `key_1`, derivation path `["scrolls", "metadata"]`. `sign_metadata` signs `CharmsMetadata(appKey, version, metadataHash)`, and `version` is the Bitcoin block time.
-  - `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`) certifies Ethereum beam finality with a beacon light client.
   - The pre-v16 canisters `scrolls_bitcoin_v15` (`rpgc6-oqaaa-aaaak-qy3uq-cai`, crate `scrolls_bitcoin`), `scrolls_bitcoin_v14` (`lmbwh-3qaaa-aaaak-qunha-cai`), `scrolls_litecoin` (`ya3wx-vqaaa-aaaak-qzmja-cai`), and `scrolls_cardano` (`tty7k-waaaa-aaaak-qvngq-cai`) hold keys for pre-v16 outputs. Do not delete or upgrade them.
 - **test-vectors/**: Deterministic CBOR and public-values vectors shared by Rust, Wasm, the guests, and Solidity.
 - **teevm-pocket-tests/**: Standalone crate that runs the v16 guests and the Cardano stub on teeVM in PocketIC. The tests need `TEEVM_WASM` and `TEEVM_LEDGER_WASM`.
@@ -170,11 +172,11 @@ Other directories:
 
 **Transaction protocol**:
 
-- **Bitcoin and Litecoin**: A single transaction. A 39-byte `OP_RETURN` BLAKE3 commitment (`OP_RETURN PUSH4(0xf09f928e) PUSH32(blake3(cbor))`) commits to the off-chain CBOR `(NormalizedSpell, Proof)` pair next to the coin outputs and change; inline `OP_RETURN` payloads (including legacy `b"spell"` markers) remain accepted for compatibility. A bad v16 signature makes the spell an empty virtual spell. See `src/tx/bitcoin_tx.rs` and `charms-client/src/utxo_tx.rs`.
+- **Bitcoin, Litecoin, and Dogecoin**: A single transaction. A 39-byte `OP_RETURN` BLAKE3 commitment (`OP_RETURN PUSH4(0xf09f928e) PUSH32(blake3(cbor))`) commits to the off-chain CBOR `(NormalizedSpell, Proof)` pair (which can be stored in `charms_blobs`) next to the coin outputs and change; inline `OP_RETURN` payloads (including legacy `b"spell"` markers) remain accepted for compatibility. A bad v16 signature makes the spell an empty virtual spell. See `src/tx/bitcoin_tx.rs` and `charms-client/src/utxo_tx.rs`.
 - **Cardano**: Charms are plain Cardano native tokens (CNTs), so plain transfers run under ledger rules alone. A mint, burn, or Scrolls spend uses `V16_CARDANO_SCRIPT` applied to the app VK, carries a bytes datum `(spell, falcon_proof, input_permutation)` on one of the last two outputs, and lists `CARDANO_VKEY_HASH` in `required_signers`. `CARDANO_VK` checks the whole body and signs its hash with Ed25519. Pre-v16 tokens migrate by burning them or locking them at `PRE_V16_BURN_SCRIPT_HASH` in the transaction that mints the v16 tokens. The client verifies released v0 to v15 proofs. Pre-v16 Cardano signing stays in `scrolls_cardano`. Cardano NFT charms are rejected. See `src/tx/cardano_tx/` and `charms-client/src/cardano_tx.rs`.
 - **Ethereum**: `CharmsApply` takes the spell, its `spellVk`, and a 1280-byte Falcon proof plus a BIP-340 signature from `ETH_VERIFIER_VK`. `Charms.setMetadata` takes a BIP-340 signature from `METADATA_VK` with `version = (1 << 63) + proven_block_height`.
 
-**Scrolls**: A v16 Bitcoin or Litecoin Scrolls output is a Taproot output with internal key `NUMS_H` and one leaf `<P> OP_CHECKSIG`. `P` is the `Schnorr_Secp256k1` key that teeVM derives for the chain's Scrolls VK and a 32-byte `signing_nonce`:
+**Scrolls**: On Bitcoin and Litecoin, a v16 Scrolls output is a Taproot output with internal key `NUMS_H` and one leaf `<P> OP_CHECKSIG`, where `P` is the `Schnorr_Secp256k1` key teeVM derives for `SCROLLS_BITCOIN_VK` or `SCROLLS_LITECOIN_VK` and a 32-byte `signing_nonce`. On Dogecoin, a v16 Scrolls output is a legacy P2PKH output whose `Ecdsa_Secp256k1` compressed public key `P` teeVM derives for `SCROLLS_DOGECOIN_VK` and the same `signing_nonce`:
 
 - `signing_nonce = SHA-256(anchor_32 || prev_vout_le || vout_le)`, a 40-byte preimage built from the creating transaction's first input.
 - For a non-coinbase creator, `anchor_32` is that input's `prev_txid` in wire byte order.
