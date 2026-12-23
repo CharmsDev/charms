@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # bitcoinconsensus compiles C++ against libstdc++ headers.
+      # secp256k1-sys for wasm32-wasip3 needs clang 23. Ubuntu's clang emits the
+      # old __stack_pointer global, which wasm32-wasip3 refuses to link.
+      - name: Install the C and C++ toolchains
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install --yes clang-23 libstdc++-14-dev wasi-libc
+          # Ubuntu's wasi-libc ships a wasm32-wasi sysroot. Clang looks for wasm32-wasip3.
+          for dir in /usr/include /usr/lib; do
+            if [ ! -e "$dir/wasm32-wasip3" ]; then
+              sudo ln -s wasm32-wasi "$dir/wasm32-wasip3"
+            fi
+          done
+
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache-workspaces: .
+          target: wasm32-wasip3
+          # v2 denies rustc warnings unless this is warn. Leave RUSTFLAGS unset.
+          rustflags: ''
+          build-warnings: warn
+
+      - name: Resolve release version
+        id: version
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo_version=$(cargo metadata --locked --format-version 1 --no-deps \
+            | python3 -c 'import json,sys; pkgs=json.load(sys.stdin)["packages"]; print(next(p["version"] for p in pkgs if p["name"] == "charms"))')
+          if [[ "$REF" == refs/tags/v* ]]; then
+            version="$REF_NAME"
+            tag_semver="${version#v}"
+            if [[ "$tag_semver" != "$cargo_version" && "$tag_semver" != "${cargo_version}-"* ]]; then
+              echo "Tag $version does not match Cargo.toml version $cargo_version" >&2
+              exit 1
+            fi
+          else
+            version="v${cargo_version}-${SHA:0:7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build the charms-cli WASI P3 component
+        run: cargo build --locked --release --target wasm32-wasip3 -p charms-cli --features component
+
+      - name: Build the charms proving WASI P3 component
+        run: cargo build --locked --release --target wasm32-wasip3 --features component
+
+      - name: Build the charms-verifier WASI P3 component
+        run: cargo build --locked --release --target wasm32-wasip3 -p charms-verifier --features component
+
+      - name: Package release artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          target_dir=$(cargo metadata --locked --format-version 1 --no-deps \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          wasm_dir="${target_dir}/wasm32-wasip3/release"
+          stage_root="${RUNNER_TEMP}/stage"
+          cli_dir="${stage_root}/charms-cli-${VERSION}"
+          dist_dir="${GITHUB_WORKSPACE}/dist"
+
+          rm -rf "$stage_root" "$dist_dir"
+          mkdir -p "$cli_dir" "$dist_dir"
+
+          install -m 755 bin/charms "$cli_dir/charms"
+          install -m 755 bin/charms-app-new "$cli_dir/charms-app-new"
+          install -m 755 bin/charms-app-build "$cli_dir/charms-app-build"
+          install -m 755 bin/charms-package-name "$cli_dir/charms-package-name"
+          cp -R app-template "$cli_dir/charms-app-template"
+          install -m 644 "${wasm_dir}/charms_cli.wasm" "$cli_dir/charms.wasm"
+          install -m 644 LICENSE "$cli_dir/LICENSE"
+
+          tar -C "$stage_root" -czf "${dist_dir}/charms-cli-${VERSION}.tar.gz" "charms-cli-${VERSION}"
+          install -m 644 "${wasm_dir}/charms.wasm" "${dist_dir}/charms.wasm"
+          install -m 644 "${wasm_dir}/charms_cli.wasm" "${dist_dir}/charms_cli.wasm"
+          install -m 644 "${wasm_dir}/charms_verifier.wasm" "${dist_dir}/charms_verifier.wasm"
+
+          (
+            cd "$dist_dir"
+            sha256sum \
+              charms.wasm \
+              charms_cli.wasm \
+              charms_verifier.wasm \
+              "charms-cli-${VERSION}.tar.gz" \
+              > SHA256SUMS.txt
+          )
+          ls -lh "$dist_dir"
+
+      - name: Install Wasmtime 51.0.2
+        working-directory: ${{ runner.temp }}
+        run: |
+          tarball=wasmtime-v51.0.2-x86_64-linux.tar.xz
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 2 \
+            --remote-name \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.2/${tarball}"
+          echo "e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe  ${tarball}" | sha256sum --check
+          tar -xJf "$tarball"
+          sudo install -m 755 wasmtime-v51.0.2-x86_64-linux/wasmtime /usr/local/bin/wasmtime
+
+      - name: Smoke-test packaged artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          unpack_dir="${RUNNER_TEMP}/smoke"
+          rm -rf "$unpack_dir"
+          mkdir -p "$unpack_dir"
+          tar -xzf "dist/charms-cli-${VERSION}.tar.gz" -C "$unpack_dir"
+          "${unpack_dir}/charms-cli-${VERSION}/charms" --version
+          "${unpack_dir}/charms-cli-${VERSION}/charms" --help >/dev/null
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: charms-release-artifacts
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    runs-on: ubuntu-latest
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: charms-release-artifacts
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GH_REPO" --clobber
+          else
+            extra_args=()
+            if [[ "$TAG" == *-* ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "$TAG" \
+              --generate-notes \
+              "${extra_args[@]}"
+          fi
