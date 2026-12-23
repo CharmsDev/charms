@@ -221,24 +221,24 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
     }
 
     // Pass 2: if any chain is still recovering from a fork or hit its pass-1 cap and other chains
-    // left unused global subrequests behind, let the stalled chain borrow the surplus without
-    // having starved any later chain's pass-1 progress guarantee.
+    // left unused global subrequests behind, let the stalled chain borrow the surplus while
+    // strictly preserving its remaining per-tick header allowance.
     for &(idx, chain_cfg) in &enabled_in_order {
-        let needs_extra = matches!(
-            slots[idx].as_ref().map(|o| o.status),
-            Some("reorg_in_progress" | "budget_exhausted")
-        );
-        if !needs_extra || budgeted.remaining() < min_chain_progress_budget(chain_cfg) {
+        let Some(prev_outcome) = slots[idx].as_ref() else {
             continue;
-        }
-        let canister_id = chain_cfg
+        };
+        let Some(retry_cfg) = pass2_chain_config(chain_cfg, prev_outcome, budgeted.remaining())
+        else {
+            continue;
+        };
+        let canister_id = retry_cfg
             .canister_id
             .expect("enabled chain has canister_id");
         let extra_http = BudgetedHttpClient::new(&budgeted, budgeted.remaining());
         let canister = IcCanisterClient::new(&extra_http, &config.ic_host, canister_id);
-        let source = HttpChainSource::new(&extra_http, chain_cfg);
+        let source = HttpChainSource::new(&extra_http, &retry_cfg);
         if let Ok(extra) = sync_chain(
-            chain_cfg,
+            &retry_cfg,
             &canister,
             &source,
             config.max_reorg_walkback,
@@ -270,6 +270,29 @@ pub async fn run_cron_tick<C: HttpClient>(config: &RelayerConfig, http: &C) -> T
         subrequests_used: budgeted.used(),
         chains: slots.into_iter().map(Option::unwrap).collect(),
     }
+}
+
+/// Computes the Pass-2 retry config for a chain that finished Pass 1 in `reorg_in_progress` or
+/// `budget_exhausted`, subtracting headers already accepted in Pass 1 so the combined passes never
+/// exceed `max_headers_per_tick`. Returns `None` once the per-tick header cap is spent or the
+/// remaining global subrequest budget cannot fund another batch.
+pub fn pass2_chain_config(
+    chain_cfg: &ChainConfig,
+    pass1: &ChainSyncOutcome,
+    remaining_global_budget: usize,
+) -> Option<ChainConfig> {
+    if !matches!(pass1.status, "reorg_in_progress" | "budget_exhausted") {
+        return None;
+    }
+    let remaining_headers = chain_cfg
+        .max_headers_per_tick
+        .saturating_sub(pass1.accepted as usize);
+    if remaining_headers == 0 || remaining_global_budget < min_chain_progress_budget(chain_cfg) {
+        return None;
+    }
+    let mut retry_cfg = chain_cfg.clone();
+    retry_cfg.max_headers_per_tick = remaining_headers;
+    Some(retry_cfg)
 }
 
 /// Collects a read-only tip and freshness snapshot across all configured chains.
@@ -2677,5 +2700,43 @@ mod tests {
             synced,
             "16-block reorg must converge within 8 ticks under 19-subrequest cap"
         );
+    }
+
+    #[test]
+    fn pass2_carries_remaining_header_allowance_and_skips_when_cap_spent() {
+        // Reproduces Greptile P2 #5027764823: a 3-block fork with max_headers_per_tick=1 stores
+        // 1 header in Pass 1 and returns `reorg_in_progress`. Even with spare global subrequests,
+        // Pass 2 must be skipped once the per-tick header cap is spent; when partially spent
+        // (e.g. 1 of 4), Pass 2 receives only the remaining 3-header allowance.
+        let shared = build_chain(100, [0x00; 32], 1, 1, 1_700_000_000);
+        let lca = &shared[0];
+        let orphan_fork = build_chain(101, lca.hash, 3, 2, lca.time + 600);
+        let canon_fork = build_chain(101, lca.hash, 5, 3, lca.time + 600);
+
+        let mut canister_seed = shared.clone();
+        canister_seed.extend(orphan_fork.clone());
+        let canister = MockCanister::new(&canister_seed);
+
+        let mut canonical = shared;
+        canonical.extend(canon_fork);
+        let source = MockSource::new(&canonical, &orphan_fork);
+
+        let cfg_cap_one = test_chain_config(1);
+        let pass1 = block_on(sync_chain(&cfg_cap_one, &canister, &source, 64, 0, &|| 19)).unwrap();
+        assert_eq!(pass1.status, "reorg_in_progress");
+        assert_eq!(pass1.accepted, 1);
+        assert!(
+            pass2_chain_config(&cfg_cap_one, &pass1, 30).is_none(),
+            "Pass 2 must skip once max_headers_per_tick is exhausted in Pass 1"
+        );
+
+        let cfg_cap_four = test_chain_config(4);
+        let retry_cfg = pass2_chain_config(&cfg_cap_four, &pass1, 30)
+            .expect("Pass 2 should run with remaining allowance");
+        assert_eq!(retry_cfg.max_headers_per_tick, 3);
+
+        // Running Pass 2 with the carried 3-header cap keeps combined accepted <= 4.
+        let pass2 = block_on(sync_chain(&retry_cfg, &canister, &source, 64, 300, &|| 30)).unwrap();
+        assert_eq!(pass1.accepted + pass2.accepted, 4);
     }
 }
