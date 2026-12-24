@@ -27,6 +27,6 @@ serde_json = "1.0.157"
 sha2 = "0.10"
 sha2_v9 = { package = "sha2", version = "0.9" }
 ssz_types = "0.11"
-teevm-hedge = { version = "0.2.0", features = ["falcon", "canister"] }
+teevm-hedge = { version = "0.3.0", features = ["falcon", "canister"] }
 tree_hash = "0.10.0"
 wat = "1.264.0"
