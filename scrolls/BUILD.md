@@ -65,7 +65,10 @@ icp build finality_cardano
 icp build scrolls_ethereum
 icp build charms_blobs
 
-# Deploy or upgrade a canister on IC mainnet (see BITCOIN-V16.md for confidential-subnet rules)
+# Deploy or upgrade a canister on IC mainnet.
+# Finality canisters must be created on the AMD SEV-SNP confidential subnet
+# (re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae), not a
+# standard application subnet (see BITCOIN-V16.md for subnet verification before provisioning S).
 icp canister create <canister> -e ic --subnet <subnet-id> --cycles <amount>
 icp deploy <canister> --no-create -e ic
 icp canister status <canister> -e ic
