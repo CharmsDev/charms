@@ -35,7 +35,7 @@ pallas-crypto = "1.5.2"
 rand_chacha = "0.3.1"
 serde_json = "1.0"
 sha2 = "0.10.9"
-teevm-core = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false }
+teevm-core = { version = "0.2.0", default-features = false }
 
 [profile.release]
 codegen-units = 1

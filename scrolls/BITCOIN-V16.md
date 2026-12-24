@@ -31,7 +31,7 @@ Three rules apply to every step.
 | --- | --- |
 | Production teeVM canister | `tacke-5iaaa-aaaay-aae4q-cai` |
 | teeVM subnet | `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` |
-| teeVM checkout (`scripts/hedge-provision`) | `teevm/teevm` commit `2408393934f52e299b3ca7322f0547d5686fcd6b` (`Cargo.toml` pins `teevm-core` and `teevm-wasi-p3` at `91547a18dcb90f168aa15cb02d9681bbf3f2760f`; `scrolls/src/finality_falcon/Cargo.toml` pins `teevm-hedge` at `2408393934f52e299b3ca7322f0547d5686fcd6b`) |
+| teeVM checkout (`scripts/hedge-provision`) | `teevm/teevm` `v0.2.0` (`330036e0d39986416e631eb7ac9eed3bfaaed49c`; `Cargo.toml` pins `teevm-core` and `teevm-wasi-p3` at crates.io `0.2.0`; `scrolls/src/finality_falcon/Cargo.toml` pins `teevm-hedge` at crates.io `0.2.0`) |
 | `PRE_V16_BURN_SCRIPT_HASH` | `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313` |
 | `MITHRIL_NETWORK` | `mainnet` |
 | `MITHRIL_GENESIS_VK` | `bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` |
@@ -76,7 +76,7 @@ Set up the working directory. Run every later command from the root of this repo
 
 ```bash
 export V16="$HOME/charms-v16"
-export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at 2408393934f52e299b3ca7322f0547d5686fcd6b
+export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at v0.2.0 (330036e0d39986416e631eb7ac9eed3bfaaed49c)
 export CHARMS_V16_PINS_FILE="$V16/pins.json"
 mkdir -p -m 700 "$V16/keys" "$V16/wasm"
 echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"

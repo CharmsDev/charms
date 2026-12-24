@@ -269,13 +269,33 @@ mod tests {
         }));
         assert!(manifest.lines().any(|line| {
             let trimmed = line.trim();
-            trimmed.starts_with("hpke ") && trimmed.contains("\"=0.15.2\"")
+            trimmed.starts_with("hpke ") && trimmed.contains("\"=0.15.3\"")
         }));
         assert!(manifest.lines().any(|line| {
             let trimmed = line.trim();
             trimmed.starts_with("teevm-hedge ")
-                && trimmed.contains("https://github.com/teevm/teevm")
-                && trimmed.contains("2408393934f52e299b3ca7322f0547d5686fcd6b")
+                && trimmed.contains("version = \"0.2.0\"")
+                && !trimmed.contains("git =")
         }));
+
+        let lockfile = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
+        assert!(
+            !lockfile.contains("git+https://github.com/teevm/teevm"),
+            "scrolls/Cargo.lock still references git+https://github.com/teevm/teevm"
+        );
+        let hedge_packages: Vec<&str> = lockfile
+            .split("[[package]]")
+            .filter(|block| block.lines().any(|l| l.trim() == "name = \"teevm-hedge\""))
+            .collect();
+        assert_eq!(hedge_packages.len(), 1);
+        assert!(
+            hedge_packages[0]
+                .lines()
+                .any(|l| l.trim() == "version = \"0.2.0\"")
+        );
+        assert!(
+            hedge_packages[0].lines().any(|l| l.trim()
+                == "source = \"registry+https://github.com/rust-lang/crates.io-index\"")
+        );
     }
 }

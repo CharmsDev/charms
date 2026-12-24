@@ -3178,9 +3178,9 @@ dependencies = [
 
 [[package]]
 name = "hpke"
-version = "0.15.2"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead 0.6.1",
  "chacha20poly1305",
@@ -6056,8 +6056,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teevm-core"
-version = "0.1.0"
-source = "git+https://github.com/teevm/teevm?rev=91547a18dcb90f168aa15cb02d9681bbf3f2760f#91547a18dcb90f168aa15cb02d9681bbf3f2760f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a08e412516e252bb3ba92827952d897f5f07c08d123e7787b9c920e8bda3ad3"
 dependencies = [
  "blake3",
  "fn-dsa",
@@ -6068,8 +6069,9 @@ dependencies = [
 
 [[package]]
 name = "teevm-hedge"
-version = "0.1.0"
-source = "git+https://github.com/teevm/teevm?rev=2408393934f52e299b3ca7322f0547d5686fcd6b#2408393934f52e299b3ca7322f0547d5686fcd6b"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27e0b390254927990123e7007010b98b7bc6a5d216fdf68e0bf8b85661474137"
 dependencies = [
  "blake3",
  "candid",
