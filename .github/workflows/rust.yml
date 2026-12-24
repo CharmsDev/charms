@@ -22,12 +22,31 @@ jobs:
       # secp256k1-sys for the wasip3 CLI needs clang 23. Ubuntu's clang emits the
       # old __stack_pointer global, which wasm32-wasip3 refuses to link.
       - name: Install the C and C++ toolchains
+        env:
+          LLVM_GPG_FINGERPRINT: 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          set -euo pipefail
+          llvm_key="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          gnupg_home=$(mktemp -d)
+          chmod 700 "$gnupg_home"
+          trap 'gpgconf --homedir "$gnupg_home" --kill all 2>/dev/null || true; rm -rf "$gnupg_home" "$llvm_key"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --retry 5 --retry-all-errors --retry-delay 2 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key -o "$llvm_key"
+          gpg --homedir "$gnupg_home" --batch --import "$llvm_key"
+          actual_fpr=$(gpg --homedir "$gnupg_home" --batch --list-keys --with-colons \
+            | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')
+          if [ "$actual_fpr" != "$LLVM_GPG_FINGERPRINT" ]; then
+            echo "LLVM GPG key fingerprint mismatch: got '${actual_fpr:-<none>}', expected '${LLVM_GPG_FINGERPRINT}'" >&2
+            exit 1
+          fi
+          gpg --homedir "$gnupg_home" --batch --export "$LLVM_GPG_FINGERPRINT" \
+            | sudo tee /usr/share/keyrings/llvm-archive-keyring.gpg >/dev/null
+          test -s /usr/share/keyrings/llvm-archive-keyring.gpg
+          sudo chmod 644 /usr/share/keyrings/llvm-archive-keyring.gpg
           codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-23.list
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
           sudo apt-get update
           sudo apt-get install --yes clang-23 libstdc++-14-dev wasi-libc
           # Ubuntu's wasi-libc ships a wasm32-wasi sysroot. Clang looks for wasm32-wasip3.
