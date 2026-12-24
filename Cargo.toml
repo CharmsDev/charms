@@ -58,8 +58,8 @@ serde = { version = "1.0" }
 serde_json = { version = "1.0.157" }
 serde_yaml = { version = "0.9.34" }
 sha2 = { version = "0.10.9" }
-teevm-core = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false }
-teevm-wasi-p3 = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false, features = ["prove"] }
+teevm-core = { version = "0.2.0", default-features = false }
+teevm-wasi-p3 = { version = "0.2.0", default-features = false, features = ["prove"] }
 test-strategy = { version = "0.4.5" }
 tracing = { version = "0.1" }
 

@@ -9,13 +9,13 @@ readme = "README.md"
 blake3 = { version = "1.8.9", default-features = false }
 candid = { version = "0.10.42" }
 fn-dsa = "=0.4.0"
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
 ic-cdk = { version = "0.20.4" }
 ic-cdk-timers = "1.0"
 ic-stable-structures = "0.7.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11"
-teevm-hedge = { git = "https://github.com/teevm/teevm", rev = "2408393934f52e299b3ca7322f0547d5686fcd6b", features = ["falcon", "canister"] }
+teevm-hedge = { version = "0.2.0", features = ["falcon", "canister"] }
 zeroize = { version = "1.9.2", features = ["alloc", "derive"] }
 
 [dev-dependencies]

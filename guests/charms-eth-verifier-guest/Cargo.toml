@@ -15,7 +15,7 @@ charms-client = { path = "../../charms-client", default-features = false }
 charms-data = { path = "../../charms-data" }
 serde = { version = "1.0", features = ["derive"] }
 serde_with = "3.25.0"
-teevm-core = { git = "https://github.com/teevm/teevm", rev = "91547a18dcb90f168aa15cb02d9681bbf3f2760f", default-features = false }
+teevm-core = { version = "0.2.0", default-features = false }
 
 [build-dependencies]
 charms-client = { path = "../../charms-client", default-features = false }

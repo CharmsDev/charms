@@ -2862,9 +2862,9 @@ dependencies = [
 
 [[package]]
 name = "hpke"
-version = "0.15.2"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead",
  "chacha20poly1305",
@@ -5223,8 +5223,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teevm-core"
-version = "0.1.0"
-source = "git+https://github.com/teevm/teevm?rev=91547a18dcb90f168aa15cb02d9681bbf3f2760f#91547a18dcb90f168aa15cb02d9681bbf3f2760f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a08e412516e252bb3ba92827952d897f5f07c08d123e7787b9c920e8bda3ad3"
 dependencies = [
  "blake3",
  "candid",
@@ -5244,13 +5245,16 @@ dependencies = [
  "serde_bytes",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+ "wasm-encoder",
+ "wasmparser 0.264.0",
  "zeroize",
 ]
 
 [[package]]
 name = "teevm-wasi-p3"
-version = "0.1.0"
-source = "git+https://github.com/teevm/teevm?rev=91547a18dcb90f168aa15cb02d9681bbf3f2760f#91547a18dcb90f168aa15cb02d9681bbf3f2760f"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cb4278891074337f0d24c3e9b2b24fd899aceaa96155a235d4c493149985931"
 dependencies = [
  "bytes",
  "candid",
@@ -5853,6 +5857,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
  "semver 1.0.28",
+ "serde",
 ]
 
 [[package]]
