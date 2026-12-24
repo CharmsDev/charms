@@ -26,9 +26,9 @@ use charms::spell::{ProveSpellTxImpl, TeeVmSpellProver, deployment_pins};
 use charms_client::pins::V16DeploymentPins;
 use ed25519_dalek::pkcs8::DecodePrivateKey as _;
 #[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
-use teevm_wasi_p3::Config;
+use teevm_wasi_p3::{Config, SignerConfig};
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
-use teevm_wasi_p3::Identity;
+use teevm_wasi_p3::{Identity, Session, SignerSession};
 
 /// An ICP identity read from a PEM file: secp256k1 (`dfx` default) or Ed25519.
 #[derive(Debug)]
@@ -45,6 +45,11 @@ impl PemIdentity {
     ///
     /// teeVM WASI sessions accept Ed25519 and secp256k1. A P-256 PEM is rejected.
     pub fn from_pem(pem: &str) -> anyhow::Result<Self> {
+        if pem_block(pem, "ENCRYPTED PRIVATE KEY").is_some() {
+            bail!(
+                "encrypted PEM identities are not supported; export a plaintext PEM with `icp identity export`"
+            );
+        }
         if let Some(block) = pem_block(pem, "EC PRIVATE KEY") {
             if let Ok(key) = k256::SecretKey::from_sec1_pem(block) {
                 return Ok(Self::Secp256k1(key.to_bytes().into()));
@@ -71,6 +76,30 @@ impl PemIdentity {
             Self::Secp256k1(secret) => Identity::secp256k1(*secret).map_err(|e| anyhow!("{e}")),
         }
     }
+}
+
+/// A mainnet teeVM session for `identity`.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn session(identity: Identity) -> anyhow::Result<Session> {
+    Session::mainnet(identity).map_err(|e| anyhow!("{e}"))
+}
+
+/// A teeVM session for PocketIC or another network.
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+pub fn session_open(config: Config) -> anyhow::Result<Session> {
+    Session::open(config).map_err(|e| anyhow!("{e}"))
+}
+
+/// A mainnet remote signer session (`7rqb7-fqaaa-aaaay-aafsa-cai`) for `identity`.
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+pub fn signer_session(identity: Identity) -> anyhow::Result<SignerSession> {
+    SignerSession::mainnet(identity).map_err(|e| anyhow!("{e}"))
+}
+
+/// A remote signer session for PocketIC or another network.
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+pub fn signer_session_open(config: SignerConfig) -> anyhow::Result<SignerSession> {
+    SignerSession::open(config).map_err(|e| anyhow!("{e}"))
 }
 
 /// A prover calling teeVM as `identity`.
@@ -117,10 +146,7 @@ pub fn pins_for_canister(
     test,
     all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
 ))]
-pub fn resolve_test_ic_url(
-    cli_url: Option<&str>,
-    env: impl Fn(&str) -> Option<String>,
-) -> String {
+pub fn resolve_test_ic_url(cli_url: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
     cli_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -131,6 +157,15 @@ pub fn resolve_test_ic_url(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "https://ic0.app".into())
+}
+
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+fn test_root_key() -> anyhow::Result<Vec<u8>> {
+    match std::env::var("CHARMS_IC_ROOT_KEY") {
+        Ok(hex) if !hex.is_empty() => hex::decode(hex.trim_start_matches("0x"))
+            .map_err(|e| anyhow!("CHARMS_IC_ROOT_KEY is not hex: {e}")),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Builds a `Session::open` config for `canister_id`.
@@ -147,15 +182,31 @@ pub fn test_config(
     let url = resolve_test_ic_url(ic_url, |name| std::env::var(name).ok());
     let ledger_id = std::env::var("CHARMS_TEVM_LEDGER")
         .unwrap_or_else(|_| "thdmq-qqaaa-aaaay-aae4a-cai".into());
-    let root_key = match std::env::var("CHARMS_IC_ROOT_KEY") {
-        Ok(hex) if !hex.is_empty() => hex::decode(hex.trim_start_matches("0x"))
-            .map_err(|e| anyhow!("CHARMS_IC_ROOT_KEY is not hex: {e}"))?,
-        _ => Vec::new(),
-    };
+    let root_key = test_root_key()?;
     Ok(Config {
         url,
         canister_id,
         ledger_id,
+        identity,
+        root_key,
+    })
+}
+
+/// Builds a `SignerSession::open` config for `signer_id`.
+///
+/// `ic_url` takes precedence over `CHARMS_IC_URL` (defaulting to `https://ic0.app`).
+/// An empty `CHARMS_IC_ROOT_KEY` uses the mainnet root key.
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+pub fn test_signer_config(
+    identity: Identity,
+    signer_id: String,
+    ic_url: Option<&str>,
+) -> anyhow::Result<SignerConfig> {
+    let url = resolve_test_ic_url(ic_url, |name| std::env::var(name).ok());
+    let root_key = test_root_key()?;
+    Ok(SignerConfig {
+        url,
+        signer_id,
         identity,
         root_key,
     })
@@ -276,6 +327,12 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("not a secp256k1 or Ed25519"), "{err}");
+        let enc_err = PemIdentity::from_pem(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(enc_err.contains("encrypted PEM"), "{enc_err}");
     }
 
     #[test]

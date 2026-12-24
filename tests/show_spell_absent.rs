@@ -1,5 +1,7 @@
 //! CLI check that a transaction without a spell reports that no spell was found.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     io::Write,
     path::PathBuf,
@@ -208,3 +210,168 @@ fn a_piped_spell_is_read_from_stdin() {
     assert!(!err.to_ascii_lowercase().contains("no such file"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_wrapper_forwards_identity_only_for_remote_signer_teevm_commands() {
+    let base = std::env::temp_dir().join(format!("charms-wrapper-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let id_dir = base.join("env-identity");
+    let cli_id_dir = base.join("cli-identity");
+    let work_dir = base.join("work");
+    let pubkey_dir = base.join("pubkeys");
+    std::fs::create_dir_all(&id_dir).unwrap();
+    std::fs::create_dir_all(&cli_id_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let env_pem = id_dir.join("env.pem");
+    let cli_pem = cli_id_dir.join("cli.pem");
+    let fake_component = base.join("fake.wasm");
+    let fake_wasmtime = base.join("fake-wasmtime");
+    std::fs::write(&env_pem, "env-pem").unwrap();
+    std::fs::write(&cli_pem, "cli-pem").unwrap();
+    std::fs::write(&fake_component, "wasm").unwrap();
+    std::fs::write(
+        &fake_wasmtime,
+        "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_wasmtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_wrapper = |args: &[&str]| -> Vec<String> {
+        let out = Command::new(wrapper())
+            .current_dir(&work_dir)
+            .env("CHARMS_COMPONENT", &fake_component)
+            .env("WASMTIME", &fake_wasmtime)
+            .env("CHARMS_ICP_IDENTITY", &env_pem)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "wrapper failed for {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    };
+
+    let preopened_dirs = |argv: &[String]| -> Vec<String> {
+        argv.windows(2)
+            .filter_map(|w| (w[0] == "--dir").then(|| w[1].clone()))
+            .collect()
+    };
+
+    let id_dir_str = id_dir.to_str().unwrap().to_string();
+    let cli_id_dir_str = cli_id_dir.to_str().unwrap().to_string();
+    let pubkey_out = pubkey_dir.join("cardano.pub");
+    let pubkey_out_str = pubkey_out.to_str().unwrap();
+
+    for args in [
+        vec![
+            "teevm",
+            "sign",
+            "--wasm",
+            "m.wasm",
+            "--remote-signer",
+            "charms/v16/cardano",
+            "--version",
+            "1",
+            "--pubkey-out",
+            pubkey_out_str,
+        ],
+        vec![
+            "teevm",
+            "sign",
+            "--wasm",
+            "m.wasm",
+            "--remote-signer-hex",
+            "deadbeef",
+            "--version",
+            "1",
+        ],
+        vec![
+            "teevm",
+            "sign-deploy",
+            "--wasm",
+            "m.wasm",
+            "--remote-signer=charms/v16/cardano",
+            "--version",
+            "1",
+        ],
+        vec![
+            "teevm",
+            "signer",
+            "public-key",
+            "--identifier",
+            "charms/v16/cardano",
+        ],
+        vec![
+            "teevm",
+            "signer",
+            "sign",
+            "--identifier",
+            "charms/v16/cardano",
+            "--digest",
+            "00",
+        ],
+        vec!["teevm", "balance"],
+    ] {
+        let argv = run_wrapper(&args);
+        let dirs = preopened_dirs(&argv);
+        assert!(
+            dirs.contains(&id_dir_str),
+            "expected CHARMS_ICP_IDENTITY dir {id_dir_str} to be preopened for {args:?}, got {dirs:?}"
+        );
+    }
+    assert!(
+        pubkey_dir.is_dir(),
+        "--pubkey-out parent directory should be created"
+    );
+
+    let explicit_argv = run_wrapper(&[
+        "teevm",
+        "sign",
+        "--wasm",
+        "m.wasm",
+        "--remote-signer",
+        "charms/v16/cardano",
+        "--version",
+        "1",
+        "--identity",
+        cli_pem.to_str().unwrap(),
+    ]);
+    let explicit_dirs = preopened_dirs(&explicit_argv);
+    assert!(explicit_dirs.contains(&cli_id_dir_str), "{explicit_dirs:?}");
+    assert!(!explicit_dirs.contains(&id_dir_str), "{explicit_dirs:?}");
+
+    for args in [
+        vec!["teevm", "vk", "--wasm", "m.wasm"],
+        vec!["teevm", "sign", "--wasm", "m.wasm"],
+        vec![
+            "teevm",
+            "sign",
+            "--wasm",
+            "m.wasm",
+            "--key",
+            "k.json",
+            "--version",
+            "1",
+        ],
+        vec!["teevm", "sign", "--wasm", "--remote-signer"],
+        vec!["teevm", "signer", "help"],
+        vec!["teevm", "signer", "public-key", "--help"],
+        vec!["teevm", "balance", "--help"],
+    ] {
+        let argv = run_wrapper(&args);
+        let dirs = preopened_dirs(&argv);
+        assert!(
+            !dirs.contains(&id_dir_str),
+            "offline/help command {args:?} must not preopen CHARMS_ICP_IDENTITY dir {id_dir_str}, got {dirs:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
