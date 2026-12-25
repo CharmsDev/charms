@@ -10,6 +10,8 @@ use fn_dsa::{
 };
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs,
     future::Future,
@@ -659,18 +661,17 @@ fn check_single_output_path(
     Ok(())
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    let resolved = charms::utils::open_path(path);
+fn normalize_resolved_path(resolved: &Path) -> PathBuf {
     let abs = if resolved.is_absolute() {
-        resolved
+        resolved.to_path_buf()
     } else {
         let base = std::env::var_os("CHARMS_CWD")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok());
         match base {
-            Some(cwd) => cwd.join(&resolved),
-            None => resolved,
+            Some(cwd) => cwd.join(resolved),
+            None => resolved.to_path_buf(),
         }
     };
     let mut normalized = PathBuf::new();
@@ -691,8 +692,24 @@ fn normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
+#[cfg(unix)]
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_existing_file(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 fn paths_match(a: &Path, b: &Path) -> bool {
-    normalize_path(a) == normalize_path(b)
+    let resolved_a = charms::utils::open_path(a);
+    let resolved_b = charms::utils::open_path(b);
+    normalize_resolved_path(&resolved_a) == normalize_resolved_path(&resolved_b)
+        || same_existing_file(&resolved_a, &resolved_b)
 }
 
 fn resolve_previous_hash(
@@ -1539,6 +1556,180 @@ mod tests {
         assert!(err.to_string().contains("does not exist"), "{err}");
 
         assert!(calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_linked_outputs_are_rejected_before_overwriting_or_paying() {
+        let dir = temp_dir("hard-link-guard");
+        let wasm = dir.join("guest.wasm");
+        let id_pem = dir.join("id.pem");
+        let key_path = dir.join("dev.json");
+        fs::write(&wasm, module(9)).unwrap();
+        let id_bytes = b"-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----\n";
+        fs::write(&id_pem, id_bytes).unwrap();
+        write_test_developer_key(&key_path).unwrap();
+        let key_bytes = fs::read(&key_path).unwrap();
+
+        let id_hardlink = dir.join("id-hardlink.bin");
+        let key_hardlink = dir.join("key-hardlink.bin");
+        fs::hard_link(&id_pem, &id_hardlink).unwrap();
+        fs::hard_link(&key_path, &key_hardlink).unwrap();
+
+        let out_a = dir.join("out-a.bin");
+        let out_b = dir.join("out-b.bin");
+        fs::write(&out_a, b"existing").unwrap();
+        fs::hard_link(&out_a, &out_b).unwrap();
+
+        let distinct_out = dir.join("distinct.deploy.bin");
+        fs::write(&distinct_out, b"old-deploy").unwrap();
+
+        assert!(paths_match(&id_hardlink, &id_pem));
+        assert!(paths_match(&key_hardlink, &key_path));
+        assert!(paths_match(&out_a, &out_b));
+        assert!(!paths_match(&distinct_out, &id_pem));
+        assert!(!paths_match(&distinct_out, &key_path));
+
+        let err = sign_deploy(
+            &wasm,
+            Some(&key_path),
+            Some(1),
+            None,
+            None,
+            &key_hardlink,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("would overwrite --key"), "{err}");
+
+        let err = sign_deploy(
+            &wasm,
+            Some(&key_path),
+            Some(1),
+            None,
+            None,
+            &distinct_out,
+            Some(&key_hardlink),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("would overwrite --key"), "{err}");
+
+        let err = sign_deploy(
+            &wasm,
+            Some(&key_path),
+            Some(1),
+            None,
+            None,
+            &out_a,
+            Some(&out_b),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--out and --pubkey-out must not refer to the same path"),
+            "{err}"
+        );
+
+        let transport = MockSignerTransport::new(43, MockFault::None);
+        let calls = transport.calls.clone();
+        let client = SignerClient::new(transport, mainnet_signer());
+
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &id_hardlink,
+            None,
+            false,
+            &[("--identity", &id_pem)],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("would overwrite --identity"),
+            "{err}"
+        );
+
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &distinct_out,
+            Some(&id_hardlink),
+            false,
+            &[("--identity", &id_pem)],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("would overwrite --identity"),
+            "{err}"
+        );
+
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &out_a,
+            Some(&out_b),
+            false,
+            &[("--identity", &id_pem)],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--out and --pubkey-out must not refer to the same path"),
+            "{err}"
+        );
+
+        let err = signer_public_key(
+            &client,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            Some(&id_hardlink),
+            &[("--identity", &id_pem)],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("would overwrite --identity"),
+            "{err}"
+        );
+
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&id_pem).unwrap(), id_bytes);
+        assert_eq!(fs::read(&key_path).unwrap(), key_bytes);
+
+        sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &distinct_out,
+            None,
+            false,
+            &[("--identity", &id_pem)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(fs::read(&id_pem).unwrap(), id_bytes);
+
         let _ = fs::remove_dir_all(dir);
     }
 }
