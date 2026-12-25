@@ -19,6 +19,7 @@ test-overrides = ["charms-client/test-overrides"]
 anyhow = "1.0.105"
 charms-client = { path = "../../charms-client", version = "16.0.0", default-features = false, features = ["validate", "pre-v16-groth16"] }
 charms-data = { path = "../../charms-data", version = "16.0.0" }
+wasmi_ir = { version = "2.0.6", default-features = false, features = ["chunked-encode"] }
 
 [build-dependencies]
 charms-client = { path = "../../charms-client", version = "16.0.0", default-features = false }
@@ -40,16 +41,14 @@ teevm-core = { version = "0.3.0", default-features = false }
 [profile.release]
 codegen-units = 1
 lto = "fat"
-opt-level = "z"
+opt-level = 3
 strip = "symbols"
 panic = "abort"
 overflow-checks = true
 
-[profile.release.package.ark-ff]
-opt-level = 3
-
-[profile.release.package.ark-ec]
-opt-level = 3
-
-[profile.release.package.ark-bn254]
-opt-level = 3
+# Required to stay under IC's 1,000,000 per-function Wasm complexity cap on
+# wasmi_ir::Op::encode under teeVM instrumentation (CharmsDev/wasmi branch v2.0.6-chunked-encode).
+# wasmi_core is patched to the same rev so wasmi and wasmi_ir share one wasmi_core crate.
+[patch.crates-io]
+wasmi_core = { git = "https://github.com/CharmsDev/wasmi", rev = "b241963070ecb2aced9ae2707f30e0b591d2215d" }
+wasmi_ir = { git = "https://github.com/CharmsDev/wasmi", rev = "b241963070ecb2aced9ae2707f30e0b591d2215d" }
