@@ -96,17 +96,16 @@ Set up the working directory. Run every later command from the root of this repo
 
 ```bash
 export V16="$HOME/charms-v16"
-export CHARMS_V16_PINS_FILE="$V16/pins.json"
+export CHARMS_V16_PINS_FILE="$V16/pins.json" # Track B: point at the existing committed production pins file instead.
 export CHARMS_ICP_IDENTITY="$V16/keys/deploy-identity.pem"
 export TEEVM_CANISTER=tacke-5iaaa-aaaay-aae4q-cai
 export CONFIDENTIAL_SUBNET=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
 mkdir -p -m 700 "$V16/keys" "$V16/wasm"
-echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"
 
 ZERO32=0000000000000000000000000000000000000000000000000000000000000000
 # Candid blob literal from hex (for icp-cli calls where teevm-cli has no subcommand).
 blob() { printf 'blob "%s"' "$(printf '%s' "$1" | sed 's/../\\&/g')"; }
-# Add or replace one hex pin.
+# Add or replace one hex pin (Track A only).
 pin() { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CHARMS_V16_PINS_FILE" >"$CHARMS_V16_PINS_FILE.tmp" && mv "$CHARMS_V16_PINS_FILE.tmp" "$CHARMS_V16_PINS_FILE"; }
 ```
 
@@ -139,6 +138,13 @@ Run these checks from a clean checkout of `main` before deploying anything or cu
 ## Track A — New protocol version release (v16 procedure)
 
 Follow steps 1 through 9 in order for a new protocol version. For routine maintenance within an already-deployed protocol version, skip to [Track B](#track-b--routine-maintenance-within-a-protocol-version).
+
+For a fresh Track A release only, initialize a new pins file (refusing to overwrite an existing one):
+
+```bash
+test ! -e "$CHARMS_V16_PINS_FILE" && \
+	echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"
+```
 
 ### 1. Verify the external teeVM attestation key (client-side)
 
@@ -479,11 +485,14 @@ Use this track for non-breaking releases during an active protocol version (for 
 
 ### Update a chain guest at its existing VK
 
-Replace an updatable chain guest at its existing VK to ship new guest code (for example, changing chain-specific transaction handling). Build the new module with the same committed `CHARMS_V16_PINS_FILE` so it compiles in the same `(SPELL_VK, V16_FALCON_PUBKEY)`.
+Replace an updatable chain guest at its existing VK to ship new guest code (for example, changing chain-specific transaction handling). Load the existing committed production pins file without overwriting it so the rebuilt module compiles in the same `(SPELL_VK, V16_FALCON_PUBKEY)` (plus `v16_cardano_script` / `pre_v16_burn_script_hash` for Cardano and `bitcoin_finality_vkey` for metadata); unset pins compile to fail-closed sentinels.
 
 Sign with the same ICP identity (`CHARMS_ICP_IDENTITY` or `--identity`) and the exact same remote signer identifier `charms/v16/<guest>` against `7rqb7-fqaaa-aaaay-aafsa-cai` (`$0.25` per sign; confirm the printed VK matches `<guest>_vk` before submitting). If the original deploy used an offline keyfile instead of the remote signer, pass `--key "$V16/keys/<guest>.json"` instead of `--remote-signer`.
 
 ```bash
+export CHARMS_V16_PINS_FILE=<path-to-committed-production-pins.json>
+jq -e '.spell_vk and .v16_falcon_pubkey and .v16_cardano_script and .pre_v16_burn_script_hash and .bitcoin_finality_vkey' "$CHARMS_V16_PINS_FILE" >/dev/null
+
 guests/build-guests.sh
 cp target/teevm-guests/<binary>.wasm "$V16/wasm/<guest>-v<N>.wasm"
 teevm check --wasm "$V16/wasm/<guest>-v<N>.wasm"
