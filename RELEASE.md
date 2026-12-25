@@ -245,11 +245,14 @@ The spell checker compiles all five public keys in permanently, so never delete 
 
 ```bash
 cd scrolls
-# For canisters already recorded in .icp/data/mappings/ic.ids.json:
-# use `--mode install` on a brand-new empty canister, or `--mode upgrade` on an existing canister.
+# Existing installed canisters (including scrolls_ethereum and previously installed canisters in ic.ids.json):
 for canister in finality_bitcoin finality_litecoin finality_dogecoin finality_cardano scrolls_ethereum; do
 	icp deploy "$canister" --mode upgrade --no-create -e ic
 done
+
+# For a brand-new empty canister created via `icp canister create <canister> -e ic --subnet "$CONFIDENTIAL_SUBNET" --cycles <cycles>`,
+# install the initial module with `--mode install` instead of `--mode upgrade`:
+# icp deploy <canister> --mode install --no-create -e ic
 
 # Verify every finality canister is hosted on the confidential subnet before provisioning S.
 for canister in finality_bitcoin finality_litecoin finality_dogecoin finality_cardano scrolls_ethereum; do
@@ -314,9 +317,11 @@ Deploy or upgrade `charms_blobs` for off-chain BLAKE3 spell payloads. Because `c
 
 ```bash
 cd scrolls
-# For a brand-new environment without an existing ID in ic.ids.json:
-# icp canister create charms_blobs -e ic --cycles <creation cycles>
+# Upgrade an existing charms_blobs canister:
 icp deploy charms_blobs --mode upgrade --no-create -e ic
+# Or, for a brand-new environment without an existing ID in ic.ids.json:
+# icp canister create charms_blobs -e ic --cycles <creation cycles>
+# icp deploy charms_blobs --mode install --no-create -e ic
 icp canister call charms_blobs get_config --query -e ic
 icp canister call charms_blobs stats --query -e ic
 cd ..
@@ -421,14 +426,16 @@ The Scrolls guests have no single key to pin. Their keys are derived per output.
 
 The pins file is now final. Open one pull request targeting `main` that commits:
 
-- The finalized public pins JSON (`$CHARMS_V16_PINS_FILE`), **and** wires release builds to compile it in. Note: `charms-verifier/build.rs` reads `CHARMS_V16_PINS_FILE` from the environment, and `.github/workflows/release.yml` does not currently set `CHARMS_V16_PINS_FILE`. Before tagging a production release, wire the committed pins file into `charms-verifier/build.rs` or `.github/workflows/release.yml` so release builds compile in the production pins instead of the fail-closed `[0; 32]` / `None` sentinels.
+- The finalized public pins JSON (`$CHARMS_V16_PINS_FILE`), **and** wires release builds to compile it in. Note: `charms-verifier/build.rs` currently reads `CHARMS_V16_PINS_FILE` only from the environment, and `.github/workflows/release.yml` does not set `CHARMS_V16_PINS_FILE`. Before tagging a production release, wire the committed pins file as the default in `charms-verifier/build.rs` (preferred, so both local builds and `.github/workflows/release.yml` embed the production pins without extra env vars) or pass `CHARMS_V16_PINS_FILE=<committed-pins-path>` in `.github/workflows/release.yml`; otherwise builds compile in the fail-closed `[0; 32]` / `None` sentinels.
 - The `[config.mainnet]` section of `cardano/aiken.toml` and `cardano/plutus-mainnet.json`.
 - Any updated mainnet canister IDs in `scrolls/.icp/data/mappings/ic.ids.json` and `scrolls/canister_ids.json`.
 
-After that PR merges to `main`, build the `charms` CLI component from that commit with `CHARMS_V16_PINS_FILE` unset so the build tests the committed pins rather than the local file, and confirm `charms spell vk` prints `"version": 16` and `"vk": "<SPELL_VK>"`:
+After that PR merges to `main`, build the `charms` CLI component from that commit without pointing at your local `$V16/pins.json`, and confirm `charms spell vk` prints `"version": 16` and `"vk": "<SPELL_VK>"`:
 
 ```bash
+# When the committed pins file is wired as the default in charms-verifier/build.rs:
 env -u CHARMS_V16_PINS_FILE cargo build --locked --release --target wasm32-wasip3 -p charms-cli --features component
+# (If wired only via CHARMS_V16_PINS_FILE in .github/workflows/release.yml, pass that committed repo path here instead of `env -u`.)
 CHARMS_COMPONENT=target/wasm32-wasip3/release/charms_cli.wasm ./bin/charms spell vk
 ```
 
@@ -542,7 +549,7 @@ On a `v*` tag push, `.github/workflows/release.yml` performs these steps:
    - `charms.wasm` (`--features component`)
    - `charms_verifier.wasm` (`-p charms-verifier --features component`)
 3. **Packages and checksums artifacts:**
-   - `charms-cli-<TAG>.tar.gz` containing `bin/charms`, `bin/charms-app-new`, `bin/charms-app-build`, `bin/charms-package-name`, `app-template` (as `charms-app-template`), `charms_cli.wasm` (as `charms.wasm`), and `LICENSE`
+   - `charms-cli-<TAG>.tar.gz` extracting to `charms-cli-<TAG>/` containing `charms`, `charms-app-new`, `charms-app-build`, `charms-package-name`, `charms-app-template/` (from `app-template/`), `charms.wasm` (from `charms_cli.wasm`), and `LICENSE`
    - Standalone `charms.wasm`, `charms_cli.wasm`, and `charms_verifier.wasm`
    - `SHA256SUMS.txt` covering all four artifacts
 4. **Smoke-tests** the unpacked CLI (`charms --version` and `charms --help`) under pinned Wasmtime 51.0.2.
@@ -585,6 +592,6 @@ When opening the next release cycle after cutting a tag, commit a version bump (
 - Internal `version = "..."` path-dependency pins in member crates (`charms-app-runner`, `charms-cli`, `charms-client`, `charms-sdk`, `charms-verifier`), `guests/*/Cargo.toml`, `scrolls/src/*/Cargo.toml`, and `teevm-pocket-tests/Cargo.toml`.
 - `cardano/aiken.toml` (`version`) when bumping the protocol version.
 - `app-template/Cargo.toml.liquid` (`charms-sdk` version) once the corresponding `charms-sdk` version is published to crates.io.
-- Every affected lockfile (`Cargo.lock`, `guests/*/Cargo.lock`, `scrolls/Cargo.lock`, `scrolls/src/finality_falcon/pocket-tests/Cargo.lock`, `teevm-pocket-tests/Cargo.lock`).
+- Every affected lockfile (`Cargo.lock`, `ethereum/vectors/Cargo.lock`, `guests/*/Cargo.lock`, `scrolls/Cargo.lock`, `scrolls/src/finality_falcon/pocket-tests/Cargo.lock`, `teevm-pocket-tests/Cargo.lock`).
 
-Confirm no stale internal version pins remain (`rg '<OLD_VERSION>' --glob '*Cargo.toml'`) and run `just test-all` before merging.
+Confirm no stale internal version pins remain (`rg '<OLD_VERSION>' --glob '*Cargo.toml' --glob '*Cargo.lock'`) and run `just test-all` before merging.
