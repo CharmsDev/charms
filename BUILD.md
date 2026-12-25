@@ -84,7 +84,7 @@ Charms is a Rust framework for programmable assets on Bitcoin, Litecoin, Cardano
 
 Version 16 certifies spells with teeVM, a canister on the Internet Computer (ICP) that runs WASI (`wasm32-wasip1`) guest modules and signs their stdout with keys derived from each module's verification key (VK). The production teeVM canister is `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. The pinned teeVM remote signer canister is `7rqb7-fqaaa-aaaay-aafsa-cai`. A v16 spell proof is a 1280-byte Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) signature by the immutable spell-checker module. Version 16 has no SP1 prover, no Groth16 wrapper, no mock proving, and no Charms fee output.
 
-The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md`. The deploy runbook is `scrolls/BITCOIN-V16.md`.
+The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md`. The release runbook is `RELEASE.md`.
 
 ## Targets
 
