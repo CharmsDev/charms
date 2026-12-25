@@ -96,7 +96,6 @@ Set up the working directory. Run every later command from the root of this repo
 
 ```bash
 export V16="$HOME/charms-v16"
-export CHARMS_V16_PINS_FILE="$V16/pins.json" # Track B: point at the existing committed production pins file instead.
 export CHARMS_ICP_IDENTITY="$V16/keys/deploy-identity.pem"
 export TEEVM_CANISTER=tacke-5iaaa-aaaay-aae4q-cai
 export CONFIDENTIAL_SUBNET=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
@@ -109,7 +108,7 @@ blob() { printf 'blob "%s"' "$(printf '%s' "$1" | sed 's/../\\&/g')"; }
 pin() { jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CHARMS_V16_PINS_FILE" >"$CHARMS_V16_PINS_FILE.tmp" && mv "$CHARMS_V16_PINS_FILE.tmp" "$CHARMS_V16_PINS_FILE"; }
 ```
 
-`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Keys are the `V16DeploymentPins` field names in `charms-client/src/pins.rs`, and values are hex. The loader rejects module VKs and Falcon-1024 keys that are not pairwise distinct. Leave `teevm_canister_id` out, which selects `tacke-5iaaa-aaaay-aae4q-cai`.
+`CHARMS_V16_PINS_FILE` is the JSON file that `charms-verifier/build.rs` and every guest's `build.rs` compile in. Leave it unset during [Pre-release checks](#pre-release-checks-all-release-tracks) (an exported path to a file that does not exist yet makes `V16DeploymentPins::from_env` fail compilation), then set it at the start of Track A (new pins file) or Track B (existing committed production pins file). Keys are the `V16DeploymentPins` field names in `charms-client/src/pins.rs`, and values are hex. The loader rejects module VKs and Falcon-1024 keys that are not pairwise distinct. Leave `teevm_canister_id` out, which selects `tacke-5iaaa-aaaay-aae4q-cai`.
 
 Keep every `.wasm` file you deploy in `$V16/wasm`. A replacement deploy signs the BLAKE3 hash of the stored module.
 
@@ -139,9 +138,10 @@ Run these checks from a clean checkout of `main` before deploying anything or cu
 
 Follow steps 1 through 9 in order for a new protocol version. For routine maintenance within an already-deployed protocol version, skip to [Track B](#track-b--routine-maintenance-within-a-protocol-version).
 
-For a fresh Track A release only, initialize a new pins file (refusing to overwrite an existing one):
+For a fresh Track A release only, point `CHARMS_V16_PINS_FILE` at `$V16/pins.json` and initialize it (refusing to overwrite an existing file):
 
 ```bash
+export CHARMS_V16_PINS_FILE="$V16/pins.json"
 test ! -e "$CHARMS_V16_PINS_FILE" && \
 	echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"
 ```
