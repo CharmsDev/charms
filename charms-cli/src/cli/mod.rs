@@ -21,8 +21,6 @@ use crate::cli::spell::{Check, SpellCli};
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
 use anyhow::Context as _;
 use anyhow::bail;
-#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
-use candid::Principal;
 use charms::{
     blobs::{BLOBS_CANISTER_ENV, BLOBS_HTTP_URL_ENV, BLOBS_MAX_CYCLES_ENV, BlobsConfig},
     finality::{
@@ -87,7 +85,8 @@ pub struct SignerParams {
     #[arg(long)]
     pub signer_canister: Option<String>,
 
-    /// IC HTTP API boundary URL for `test-overrides` builds (defaults to `https://ic0.app`).
+    /// IC HTTP API boundary URL for `test-overrides` builds (requires `--signer-canister`;
+    /// defaults to `https://ic0.app`).
     #[arg(long, env = "CHARMS_IC_URL")]
     pub ic_url: Option<String>,
 }
@@ -105,26 +104,38 @@ impl SignerParams {
 
     #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
     pub(crate) fn open_session(&self) -> anyhow::Result<teevm_wasi_p3::SignerSession> {
+        let target = crate::teevm_session::resolve_session_target(
+            self.signer_canister.as_deref(),
+            "--signer-canister",
+            self.ic_url.as_deref(),
+            |name| std::env::var(name).ok(),
+            cfg!(feature = "test-overrides"),
+        )?;
         let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
-        if let Some(canister_text) = self.signer_canister.as_deref() {
-            let canister = Principal::from_text(canister_text)
-                .with_context(|| format!("--signer-canister {canister_text} is not a principal"))?;
-            #[cfg(feature = "test-overrides")]
-            {
-                let config = crate::teevm_session::test_signer_config(
-                    identity,
-                    canister.to_text(),
-                    self.ic_url.as_deref(),
-                )?;
-                return crate::teevm_session::signer_session_open(config);
+        match target {
+            crate::teevm_session::SessionTarget::Mainnet => {
+                crate::teevm_session::signer_session(identity)
             }
-            #[cfg(not(feature = "test-overrides"))]
-            {
-                let _ = canister;
-                bail!("--signer-canister needs a test-overrides build");
+            crate::teevm_session::SessionTarget::Override {
+                canister_id,
+                ic_url,
+            } => {
+                #[cfg(feature = "test-overrides")]
+                {
+                    let config = crate::teevm_session::test_signer_config(
+                        identity,
+                        canister_id,
+                        Some(&ic_url),
+                    )?;
+                    crate::teevm_session::signer_session_open(config)
+                }
+                #[cfg(not(feature = "test-overrides"))]
+                {
+                    let _ = (canister_id, ic_url);
+                    unreachable!("resolve_session_target rejects overrides in production builds")
+                }
             }
         }
-        crate::teevm_session::signer_session(identity)
     }
 }
 
@@ -134,24 +145,35 @@ impl TeeVmParams {
         &self,
         ic_url: Option<&str>,
     ) -> anyhow::Result<teevm_wasi_p3::Session> {
+        let target = crate::teevm_session::resolve_session_target(
+            self.teevm_canister.as_deref(),
+            "--teevm-canister",
+            ic_url,
+            |name| std::env::var(name).ok(),
+            cfg!(feature = "test-overrides"),
+        )?;
         let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
-        if let Some(canister_text) = self.teevm_canister.as_deref() {
-            let canister = Principal::from_text(canister_text)
-                .with_context(|| format!("--teevm-canister {canister_text} is not a principal"))?;
-            #[cfg(feature = "test-overrides")]
-            {
-                let config =
-                    crate::teevm_session::test_config(identity, canister.to_text(), ic_url)?;
-                return crate::teevm_session::session_open(config);
+        match target {
+            crate::teevm_session::SessionTarget::Mainnet => {
+                crate::teevm_session::session(identity)
             }
-            #[cfg(not(feature = "test-overrides"))]
-            {
-                let _ = (canister, ic_url);
-                bail!("--teevm-canister needs a test-overrides build");
+            crate::teevm_session::SessionTarget::Override {
+                canister_id,
+                ic_url,
+            } => {
+                #[cfg(feature = "test-overrides")]
+                {
+                    let config =
+                        crate::teevm_session::test_config(identity, canister_id, Some(&ic_url))?;
+                    crate::teevm_session::session_open(config)
+                }
+                #[cfg(not(feature = "test-overrides"))]
+                {
+                    let _ = (canister_id, ic_url);
+                    unreachable!("resolve_session_target rejects overrides in production builds")
+                }
             }
         }
-        let _ = ic_url;
-        crate::teevm_session::session(identity)
     }
 }
 
@@ -1243,7 +1265,8 @@ pub struct TeevmBalanceParams {
     #[command(flatten)]
     pub teevm: TeeVmParams,
 
-    /// IC HTTP API boundary URL for `test-overrides` builds (defaults to `https://ic0.app`).
+    /// IC HTTP API boundary URL for `test-overrides` builds (requires `--teevm-canister`;
+    /// defaults to `https://ic0.app`).
     #[arg(long, env = "CHARMS_IC_URL")]
     pub ic_url: Option<String>,
 }
@@ -1424,8 +1447,8 @@ async fn run_teevm_component(command: TeevmCommands) -> anyhow::Result<()> {
                 .out
                 .clone()
                 .unwrap_or_else(|| teevm::default_out(&params.wasm));
-            let identity_path = params.signer.identity_path()?;
             let session = params.signer.open_session()?;
+            let identity_path = params.signer.identity_path()?;
             let result = teevm::sign_deploy_remote(
                 &session,
                 &params.wasm,
@@ -1449,8 +1472,8 @@ async fn run_teevm_component(command: TeevmCommands) -> anyhow::Result<()> {
         TeevmCommands::Signer { command } => match command {
             TeevmSignerCommands::PublicKey(params) => {
                 let identifier = params.signer_identifier()?;
-                let identity_path = params.signer.identity_path()?;
                 let session = params.signer.open_session()?;
+                let identity_path = params.signer.identity_path()?;
                 let (public_key, vk) = teevm::signer_public_key(
                     &session,
                     &identifier,

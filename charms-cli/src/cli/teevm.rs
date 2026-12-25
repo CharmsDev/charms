@@ -14,7 +14,7 @@ use std::{
     fs,
     future::Future,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use teevm_core::{
     ATTESTATION_KEY_LEN, BuiltDeploy, DeployRequest, FnDsaSignature, MAX_WASM_BYTES,
@@ -624,6 +624,30 @@ fn check_single_output_path(
     out: &Path,
     protected_inputs: &[(&str, &Path)],
 ) -> Result<()> {
+    let resolved = charms::utils::open_path(out);
+    let looks_like_dir = out.file_name().is_none()
+        || out
+            .to_str()
+            .is_some_and(|s| s.ends_with('/') || s.ends_with(std::path::MAIN_SEPARATOR));
+    if looks_like_dir || fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir()) {
+        bail!(
+            "{flag} ({}) is a directory; pass a file path",
+            out.display()
+        );
+    }
+    if let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let meta = fs::metadata(parent).with_context(|| {
+            format!(
+                "{flag} parent directory {} does not exist",
+                parent.display()
+            )
+        })?;
+        ensure!(
+            meta.is_dir(),
+            "{flag} parent {} is not a directory",
+            parent.display()
+        );
+    }
     for (input_flag, input_path) in protected_inputs {
         ensure!(
             !paths_match(out, input_path),
@@ -635,16 +659,40 @@ fn check_single_output_path(
     Ok(())
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let resolved = charms::utils::open_path(path);
+    let abs = if resolved.is_absolute() {
+        resolved
+    } else {
+        let base = std::env::var_os("CHARMS_CWD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        match base {
+            Some(cwd) => cwd.join(&resolved),
+            None => resolved,
+        }
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => {
+                let next = normalized.join(part);
+                normalized = fs::canonicalize(&next).unwrap_or(next);
+            }
+        }
+    }
+    normalized
+}
+
 fn paths_match(a: &Path, b: &Path) -> bool {
-    let resolved_a = charms::utils::open_path(a);
-    let resolved_b = charms::utils::open_path(b);
-    if resolved_a == resolved_b {
-        return true;
-    }
-    match (fs::canonicalize(&resolved_a), fs::canonicalize(&resolved_b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
+    normalize_path(a) == normalize_path(b)
 }
 
 fn resolve_previous_hash(
@@ -1324,5 +1372,173 @@ mod tests {
         assert!(verify_remote_deploy(&wasm, 3, None, &built).is_err());
         assert!(verify_remote_deploy(&wasm, 2, Some([1u8; 32]), &built).is_err());
         assert!(verify_remote_deploy(&module(6), 2, None, &built).is_err());
+    }
+
+    #[tokio::test]
+    async fn relative_and_absolute_nonexistent_out_and_pubkey_out_are_rejected_before_paying() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel_name = format!(
+            "target/teevm-path-collision-test-{}.deploy.bin",
+            std::process::id()
+        );
+        let rel_path = PathBuf::from(&rel_name);
+        let abs_path = cwd.join(&rel_name);
+        let dotdot_path = PathBuf::from(format!(
+            "target/nonexistent/../{}",
+            rel_name.strip_prefix("target/").unwrap()
+        ));
+        let _ = fs::remove_file(&abs_path);
+        fs::create_dir_all(abs_path.parent().unwrap()).unwrap();
+
+        let dir = temp_dir("rel-abs-collision");
+        let wasm = dir.join("guest.wasm");
+        let key_path = dir.join("dev.json");
+        fs::write(&wasm, module(7)).unwrap();
+        write_test_developer_key(&key_path).unwrap();
+
+        assert!(paths_match(&rel_path, &abs_path));
+        assert!(paths_match(&dotdot_path, &abs_path));
+
+        let err = sign_deploy(
+            &wasm,
+            Some(&key_path),
+            Some(1),
+            None,
+            None,
+            &rel_path,
+            Some(&abs_path),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--out and --pubkey-out must not refer to the same path"),
+            "{err}"
+        );
+        assert!(!abs_path.exists());
+
+        let transport = MockSignerTransport::new(41, MockFault::None);
+        let calls = transport.calls.clone();
+        let client = SignerClient::new(transport, mainnet_signer());
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &rel_path,
+            Some(&abs_path),
+            false,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--out and --pubkey-out must not refer to the same path"),
+            "{err}"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!abs_path.exists());
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("real");
+            let link_dir = dir.join("link");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            assert!(paths_match(
+                &real_dir.join("new.deploy.bin"),
+                &link_dir.join("new.deploy.bin"),
+            ));
+        }
+
+        let _ = fs::remove_file(&abs_path);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn directory_and_missing_parent_outputs_are_rejected_before_paying() {
+        let dir = temp_dir("dir-output-guard");
+        let existing_subdir = dir.join("existing-dir");
+        fs::create_dir_all(&existing_subdir).unwrap();
+        let wasm = dir.join("guest.wasm");
+        fs::write(&wasm, module(8)).unwrap();
+
+        let transport = MockSignerTransport::new(42, MockFault::None);
+        let calls = transport.calls.clone();
+        let client = SignerClient::new(transport, mainnet_signer());
+
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &existing_subdir,
+            None,
+            false,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("is a directory"), "{err}");
+
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &dir.join("ok.deploy.bin"),
+            Some(&existing_subdir),
+            false,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("is a directory"), "{err}");
+
+        let err = signer_public_key(
+            &client,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            Some(&existing_subdir),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("is a directory"), "{err}");
+
+        let err = sign_deploy_remote(
+            &client,
+            &wasm,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            1,
+            None,
+            None,
+            &dir.join("missing-parent").join("out.deploy.bin"),
+            None,
+            false,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        let err = signer_public_key(
+            &client,
+            &SignerIdentifier::Text("charms/v16/cardano".into()),
+            Some(&dir.join("missing-parent").join("pk.hex")),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 }

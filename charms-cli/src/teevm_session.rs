@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 #[cfg(any(
     test,
-    all(feature = "test-overrides", target_os = "wasi", target_env = "p3")
+    all(feature = "component", target_os = "wasi", target_env = "p3")
 ))]
 use candid::Principal;
 #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
@@ -138,6 +138,100 @@ pub fn pins_for_canister(
         .map_err(|e| anyhow!("teeVM canister {canister_id} is not a principal: {e}"))?;
     pins.teevm_canister_id = Some(canister.as_slice().to_vec());
     Ok(pins)
+}
+
+/// Target endpoint for a `teevm-wasi-p3` `Session` or `SignerSession`.
+#[cfg(any(
+    test,
+    all(feature = "component", target_os = "wasi", target_env = "p3")
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTarget {
+    /// Pinned mainnet canister and boundary endpoint.
+    Mainnet,
+    /// Explicit canister and IC HTTP URL override (`test-overrides` builds only).
+    Override {
+        /// Target canister principal text.
+        canister_id: String,
+        /// Validated IC HTTP API boundary URL.
+        ic_url: String,
+    },
+}
+
+/// Validates `--signer-canister`/`--teevm-canister` and `--ic-url`/`CHARMS_IC_URL` before opening
+/// a teeVM or remote signer session.
+///
+/// Production builds refuse both canister and URL overrides. `test-overrides` builds require the
+/// canister flag whenever `--ic-url` or `CHARMS_IC_URL` is set so a test URL cannot silently fall
+/// back to mainnet.
+#[cfg(any(
+    test,
+    all(feature = "component", target_os = "wasi", target_env = "p3")
+))]
+pub fn resolve_session_target(
+    canister: Option<&str>,
+    canister_flag: &str,
+    ic_url: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+    test_overrides_enabled: bool,
+) -> anyhow::Result<SessionTarget> {
+    let effective_url = ic_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            env("CHARMS_IC_URL")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(canister_text) = canister {
+        if !test_overrides_enabled {
+            bail!("{canister_flag} needs a test-overrides build");
+        }
+        let trimmed = canister_text.trim();
+        let principal = Principal::from_text(trimmed)
+            .map_err(|e| anyhow!("{canister_flag} {trimmed} is not a principal: {e}"))?;
+        let url = match effective_url {
+            Some(raw) => validate_test_ic_url(&raw)?,
+            None => "https://ic0.app".into(),
+        };
+        return Ok(SessionTarget::Override {
+            canister_id: principal.to_text(),
+            ic_url: url,
+        });
+    }
+
+    if effective_url.is_some() {
+        if !test_overrides_enabled {
+            bail!("--ic-url / CHARMS_IC_URL needs a test-overrides build");
+        }
+        bail!(
+            "--ic-url / CHARMS_IC_URL requires {canister_flag} so test URLs cannot silently \
+             target mainnet"
+        );
+    }
+
+    Ok(SessionTarget::Mainnet)
+}
+
+#[cfg(any(
+    test,
+    all(feature = "component", target_os = "wasi", target_env = "p3")
+))]
+fn validate_test_ic_url(url: &str) -> anyhow::Result<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let scheme_len = if trimmed.starts_with("https://") {
+        "https://".len()
+    } else if trimmed.starts_with("http://") {
+        "http://".len()
+    } else {
+        bail!("--ic-url / CHARMS_IC_URL must start with https:// or http://");
+    };
+    if trimmed.len() <= scheme_len {
+        bail!("--ic-url / CHARMS_IC_URL must include a host");
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Resolves the IC HTTP URL for `Session::open`: explicit `--ic-url`, else `CHARMS_IC_URL`,
@@ -361,5 +455,124 @@ mod tests {
             "https://env.example"
         );
         assert_eq!(resolve_test_ic_url(None, |_| None), "https://ic0.app");
+    }
+
+    #[test]
+    fn resolve_session_target_enforces_prod_and_test_override_guards() {
+        let no_env = |_: &str| None;
+        let url_env =
+            |name: &str| (name == "CHARMS_IC_URL").then(|| "http://127.0.0.1:4943/".to_string());
+
+        assert_eq!(
+            resolve_session_target(None, "--signer-canister", None, no_env, false).unwrap(),
+            SessionTarget::Mainnet
+        );
+        assert_eq!(
+            resolve_session_target(None, "--teevm-canister", None, no_env, true).unwrap(),
+            SessionTarget::Mainnet
+        );
+
+        let prod_canister =
+            resolve_session_target(Some("aaaaa-aa"), "--signer-canister", None, no_env, false)
+                .unwrap_err();
+        assert!(
+            prod_canister
+                .to_string()
+                .contains("needs a test-overrides build"),
+            "{prod_canister}"
+        );
+
+        let prod_url = resolve_session_target(
+            None,
+            "--signer-canister",
+            Some("http://127.0.0.1:4943"),
+            no_env,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            prod_url
+                .to_string()
+                .contains("needs a test-overrides build"),
+            "{prod_url}"
+        );
+
+        let prod_env_url =
+            resolve_session_target(None, "--teevm-canister", None, url_env, false).unwrap_err();
+        assert!(
+            prod_env_url
+                .to_string()
+                .contains("needs a test-overrides build"),
+            "{prod_env_url}"
+        );
+
+        let test_url_without_signer = resolve_session_target(
+            None,
+            "--signer-canister",
+            Some("http://127.0.0.1:4943"),
+            no_env,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            test_url_without_signer
+                .to_string()
+                .contains("requires --signer-canister"),
+            "{test_url_without_signer}"
+        );
+
+        let test_url_without_teevm =
+            resolve_session_target(None, "--teevm-canister", None, url_env, true).unwrap_err();
+        assert!(
+            test_url_without_teevm
+                .to_string()
+                .contains("requires --teevm-canister"),
+            "{test_url_without_teevm}"
+        );
+
+        assert_eq!(
+            resolve_session_target(
+                Some("aaaaa-aa"),
+                "--signer-canister",
+                Some("http://127.0.0.1:4943/"),
+                no_env,
+                true,
+            )
+            .unwrap(),
+            SessionTarget::Override {
+                canister_id: "aaaaa-aa".into(),
+                ic_url: "http://127.0.0.1:4943".into(),
+            }
+        );
+
+        assert_eq!(
+            resolve_session_target(Some("aaaaa-aa"), "--teevm-canister", None, no_env, true)
+                .unwrap(),
+            SessionTarget::Override {
+                canister_id: "aaaaa-aa".into(),
+                ic_url: "https://ic0.app".into(),
+            }
+        );
+
+        assert!(
+            resolve_session_target(
+                Some("aaaaa-aa"),
+                "--signer-canister",
+                Some("ftp://example.com"),
+                no_env,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_session_target(
+                Some("not-a-principal"),
+                "--signer-canister",
+                None,
+                no_env,
+                true
+            )
+            .is_err()
+        );
     }
 }

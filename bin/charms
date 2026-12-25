@@ -447,6 +447,7 @@ teevm_needs_env_identity() {
 prepare_guest() {
     scan_args "$@"
     forward_env
+    replace_env CHARMS_CWD "$(pwd -P)"
     cmd=${1:-}
     sub=${2:-}
     if [ "$cmd" = spell ] && [ "$sub" = prove ]; then
