@@ -141,10 +141,12 @@ fn wrapper_rejects_hard_linked_teevm_outputs_before_launching_wasmtime() {
     let id_pem = work.join("id.pem");
     let key_json = work.join("dev.json");
     let distinct_out = work.join("distinct.deploy.bin");
+    let distinct_pubkey_out = work.join("distinct.pub");
     fs::write(&wasm, b"\0asm\x01\0\0\0").unwrap();
     fs::write(&id_pem, b"secret-id").unwrap();
     fs::write(&key_json, b"secret-key").unwrap();
     fs::write(&distinct_out, b"old-deploy").unwrap();
+    fs::write(&distinct_pubkey_out, b"old-pubkey").unwrap();
 
     let id_hardlink = work.join("id-hardlink.bin");
     let key_hardlink = work.join("key-hardlink.bin");
@@ -177,6 +179,7 @@ fn wrapper_rejects_hard_linked_teevm_outputs_before_launching_wasmtime() {
     let id_hl_s = id_hardlink.to_str().unwrap();
     let key_hl_s = key_hardlink.to_str().unwrap();
     let distinct_s = distinct_out.to_str().unwrap();
+    let distinct_pk_s = distinct_pubkey_out.to_str().unwrap();
     let out_a_s = out_a.to_str().unwrap();
     let out_b_s = out_b.to_str().unwrap();
     let out_eq = format!("--out={id_hl_s}");
@@ -347,16 +350,18 @@ fn wrapper_rejects_hard_linked_teevm_outputs_before_launching_wasmtime() {
             id_s,
             "--out",
             distinct_s,
+            "--pubkey-out",
+            distinct_pk_s,
         ],
         None,
     );
     assert!(
         ok.status.success(),
-        "distinct existing output should reach wasmtime: {}",
+        "distinct existing --out and --pubkey-out should reach wasmtime: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
     assert!(
         log.exists(),
-        "distinct existing output should launch wasmtime"
+        "distinct existing --out and --pubkey-out should launch wasmtime"
     );
 }

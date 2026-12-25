@@ -465,28 +465,24 @@ teevm_default_out() {
 }
 
 check_teevm_output_collision() {
-    out_flag=$1
-    out_path=$2
-    in_flag=$3
-    in_path=$4
-    [ -n "$out_path" ] && [ -n "$in_path" ] || return 0
-    if [ "$out_path" -ef "$in_path" ]; then
-        die "$out_flag ($out_path) would overwrite $in_flag ($in_path)"
+    [ -n "$2" ] && [ -n "$4" ] || return 0
+    if [ "$2" -ef "$4" ]; then
+        die "$1 ($2) would overwrite $3 ($4)"
     fi
 }
 
 check_teevm_hardlinks() {
     [ "${1:-}" = teevm ] || return 0
     wants_help "$@" && return 0
-    sub=${2:-}
-    case $sub in
+    hl_sub=${2:-}
+    case $hl_sub in
         sign | sign-deploy)
-            mode=sign
+            hl_mode=sign
             shift 2
             ;;
         signer)
             [ "${3:-}" = public-key ] || return 0
-            mode=signer_pk
+            hl_mode=signer_pk
             shift 3
             ;;
         *)
@@ -494,78 +490,78 @@ check_teevm_hardlinks() {
             ;;
     esac
 
-    wasm_path=
-    prev_wasm_path=
-    key_path=
-    identity_path=
-    out_path=
-    pubkey_out_path=
-    uses_remote=0
-    expect_flag=
+    hl_wasm=
+    hl_prev_wasm=
+    hl_key=
+    hl_identity=
+    hl_out=
+    hl_pubkey_out=
+    hl_uses_remote=0
+    hl_expect=
 
     while [ $# -gt 0 ]; do
-        arg=$1
+        hl_arg=$1
         shift
-        if [ -n "$expect_flag" ]; then
-            case $expect_flag in
-                wasm) wasm_path=$arg ;;
-                previous-wasm) prev_wasm_path=$arg ;;
-                key) key_path=$arg ;;
-                identity) identity_path=$arg ;;
-                out) out_path=$arg ;;
-                pubkey-out) pubkey_out_path=$arg ;;
+        if [ -n "$hl_expect" ]; then
+            case $hl_expect in
+                wasm) hl_wasm=$hl_arg ;;
+                previous-wasm) hl_prev_wasm=$hl_arg ;;
+                key) hl_key=$hl_arg ;;
+                identity) hl_identity=$hl_arg ;;
+                out) hl_out=$hl_arg ;;
+                pubkey-out) hl_pubkey_out=$hl_arg ;;
             esac
-            expect_flag=
+            hl_expect=
             continue
         fi
-        case $arg in
+        case $hl_arg in
             --) break ;;
-            --wasm) expect_flag=wasm ;;
-            --wasm=*) wasm_path=${arg#--wasm=} ;;
-            --previous-wasm) expect_flag=previous-wasm ;;
-            --previous-wasm=*) prev_wasm_path=${arg#--previous-wasm=} ;;
-            --key) expect_flag=key ;;
-            --key=*) key_path=${arg#--key=} ;;
-            --identity) expect_flag=identity ;;
-            --identity=*) identity_path=${arg#--identity=} ;;
-            --out) expect_flag=out ;;
-            --out=*) out_path=${arg#--out=} ;;
-            --pubkey-out) expect_flag=pubkey-out ;;
-            --pubkey-out=*) pubkey_out_path=${arg#--pubkey-out=} ;;
+            --wasm) hl_expect=wasm ;;
+            --wasm=*) hl_wasm=${hl_arg#--wasm=} ;;
+            --previous-wasm) hl_expect=previous-wasm ;;
+            --previous-wasm=*) hl_prev_wasm=${hl_arg#--previous-wasm=} ;;
+            --key) hl_expect=key ;;
+            --key=*) hl_key=${hl_arg#--key=} ;;
+            --identity) hl_expect=identity ;;
+            --identity=*) hl_identity=${hl_arg#--identity=} ;;
+            --out) hl_expect=out ;;
+            --out=*) hl_out=${hl_arg#--out=} ;;
+            --pubkey-out) hl_expect=pubkey-out ;;
+            --pubkey-out=*) hl_pubkey_out=${hl_arg#--pubkey-out=} ;;
             --remote-signer | --remote-signer-hex)
-                uses_remote=1
-                expect_flag=other
+                hl_uses_remote=1
+                hl_expect=other
                 ;;
             --remote-signer=* | --remote-signer-hex=*)
-                uses_remote=1
+                hl_uses_remote=1
                 ;;
             --version | --previous-hash | --signer-canister | --teevm-canister | --ic-url | --identifier | --identifier-hex | --digest | --pubkey | --immutable | --updatable)
-                expect_flag=other
+                hl_expect=other
                 ;;
         esac
     done
 
-    if [ "$mode" = sign ] && [ -z "$out_path" ] && [ -n "$wasm_path" ]; then
-        out_path=$(teevm_default_out "$wasm_path")
+    if [ "$hl_mode" = sign ] && [ -z "$hl_out" ] && [ -n "$hl_wasm" ]; then
+        hl_out=$(teevm_default_out "$hl_wasm")
     fi
-    if [ -z "$identity_path" ] && { [ "$mode" = signer_pk ] || [ "$uses_remote" = 1 ]; }; then
-        identity_path=${CHARMS_ICP_IDENTITY:-}
+    if [ -z "$hl_identity" ] && { [ "$hl_mode" = signer_pk ] || [ "$hl_uses_remote" = 1 ]; }; then
+        hl_identity=${CHARMS_ICP_IDENTITY:-}
     fi
 
-    if [ -n "$out_path" ]; then
-        check_teevm_output_collision --out "$out_path" --wasm "$wasm_path"
-        check_teevm_output_collision --out "$out_path" --previous-wasm "$prev_wasm_path"
-        check_teevm_output_collision --out "$out_path" --key "$key_path"
-        check_teevm_output_collision --out "$out_path" --identity "$identity_path"
+    if [ -n "$hl_out" ]; then
+        check_teevm_output_collision --out "$hl_out" --wasm "$hl_wasm"
+        check_teevm_output_collision --out "$hl_out" --previous-wasm "$hl_prev_wasm"
+        check_teevm_output_collision --out "$hl_out" --key "$hl_key"
+        check_teevm_output_collision --out "$hl_out" --identity "$hl_identity"
     fi
-    if [ -n "$pubkey_out_path" ]; then
-        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --wasm "$wasm_path"
-        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --previous-wasm "$prev_wasm_path"
-        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --key "$key_path"
-        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --identity "$identity_path"
+    if [ -n "$hl_pubkey_out" ]; then
+        check_teevm_output_collision --pubkey-out "$hl_pubkey_out" --wasm "$hl_wasm"
+        check_teevm_output_collision --pubkey-out "$hl_pubkey_out" --previous-wasm "$hl_prev_wasm"
+        check_teevm_output_collision --pubkey-out "$hl_pubkey_out" --key "$hl_key"
+        check_teevm_output_collision --pubkey-out "$hl_pubkey_out" --identity "$hl_identity"
     fi
-    if [ -n "$out_path" ] && [ -n "$pubkey_out_path" ] && [ "$out_path" -ef "$pubkey_out_path" ]; then
-        die "--out and --pubkey-out must not refer to the same path ($out_path)"
+    if [ -n "$hl_out" ] && [ -n "$hl_pubkey_out" ] && [ "$hl_out" -ef "$hl_pubkey_out" ]; then
+        die "--out and --pubkey-out must not refer to the same path ($hl_out)"
     fi
 }
 
