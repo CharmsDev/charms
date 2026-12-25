@@ -8,7 +8,7 @@ Build, test, and layout reference for the `scrolls/` Internet Computer (ICP) wor
 
 The pre-v16 signing canisters (`scrolls_bitcoin_v14`, `scrolls_bitcoin_v15`, `scrolls_litecoin`, and `scrolls_cardano`) hold threshold keys for pre-v16 outputs. Do not delete or upgrade them.
 
-The full v16 deployment procedure lives in `BITCOIN-V16.md`.
+The full release and deployment procedure lives in [`../RELEASE.md`](../RELEASE.md).
 
 ## Prerequisites
 
@@ -68,7 +68,7 @@ icp build charms_blobs
 # Deploy or upgrade a canister on IC mainnet.
 # Finality canisters must be created on the AMD SEV-SNP confidential subnet
 # (re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae), not a
-# standard application subnet (see BITCOIN-V16.md for subnet verification before provisioning S).
+# standard application subnet (see ../RELEASE.md for subnet verification before provisioning S).
 icp canister create <canister> -e ic --subnet <subnet-id> --cycles <amount>
 icp deploy <canister> --no-create -e ic
 icp canister status <canister> -e ic
@@ -106,7 +106,7 @@ icp canister status <canister> -e ic
 
 Every finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`) caches its Falcon-1024 secret key in canister heap memory and stores its write-once hedge secret `S` in stable memory. Production deployment requires an AMD SEV-SNP confidential ICP subnet (`re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`) so node operators cannot read canister memory.
 
-Provision `S` offline with `scripts/hedge-provision` from the pinned `teevm/teevm` checkout after confirming each canister's subnet. See `BITCOIN-V16.md` for the full procedure.
+Provision `S` offline using `teevm-hedge` / `hedge-provision` after confirming each canister's subnet. See [`../RELEASE.md`](../RELEASE.md) for the full procedure.
 
 ## Mainnet canister IDs
 
@@ -121,7 +121,7 @@ Mainnet canister IDs are recorded in `.icp/data/mappings/ic.ids.json` (used by `
 | `scrolls_litecoin` | `ya3wx-vqaaa-aaaak-qzmja-cai` | Pre-v16, do not delete or upgrade |
 | `scrolls_cardano` | `tty7k-waaaa-aaaak-qvngq-cai` | Pre-v16, do not delete or upgrade |
 
-`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `charms_blobs` receive mainnet IDs when deployed per `BITCOIN-V16.md`.
+`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `charms_blobs` are recorded in `.icp/data/mappings/ic.ids.json` and `canister_ids.json` and deployed per [`../RELEASE.md`](../RELEASE.md).
 
 ## Workspace notes
 

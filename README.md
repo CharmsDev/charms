@@ -85,7 +85,7 @@ Concepts and guides: [docs.charms.dev](https://docs.charms.dev)
 A recorded Bitcoin-to-Ethereum eBTC beam: [docs/ebtc-ethereum-beam.md](docs/ebtc-ethereum-beam.md).
 
 Version 16 design: [docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md](docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md).
-Version 16 deploy runbook: [scrolls/BITCOIN-V16.md](scrolls/BITCOIN-V16.md).
+Release runbook: [RELEASE.md](RELEASE.md).
 
 Charms CLI:
 

@@ -35,4 +35,4 @@ SCROLLS_ETHEREUM_WASM=scrolls/target/wasm32-unknown-unknown/release/scrolls_ethe
 	cargo test --locked --manifest-path scrolls/src/finality_falcon/pocket-tests/Cargo.toml
 ```
 
-Build and workspace reference lives in `BUILD.md`. The deploy runbook is `BITCOIN-V16.md`.
+Build and workspace reference lives in `BUILD.md`. The release runbook is [`../RELEASE.md`](../RELEASE.md).
