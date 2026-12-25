@@ -444,7 +444,133 @@ teevm_needs_env_identity() {
     [ "$needs_id" = 1 ] && [ "$has_identity" = 0 ]
 }
 
+teevm_default_out() {
+    path=$1
+    dir=$(dirname -- "$path")
+    base=$(basename -- "$path")
+    case $base in
+        ?*.*) stem=${base%.*} ;;
+        *) stem=$base ;;
+    esac
+    if [ "$dir" = "." ]; then
+        case $path in
+            ./*) printf './%s.deploy.bin\n' "$stem" ;;
+            *) printf '%s.deploy.bin\n' "$stem" ;;
+        esac
+    elif [ "$dir" = "/" ]; then
+        printf '/%s.deploy.bin\n' "$stem"
+    else
+        printf '%s/%s.deploy.bin\n' "$dir" "$stem"
+    fi
+}
+
+check_teevm_output_collision() {
+    out_flag=$1
+    out_path=$2
+    in_flag=$3
+    in_path=$4
+    [ -n "$out_path" ] && [ -n "$in_path" ] || return 0
+    if [ "$out_path" -ef "$in_path" ]; then
+        die "$out_flag ($out_path) would overwrite $in_flag ($in_path)"
+    fi
+}
+
+check_teevm_hardlinks() {
+    [ "${1:-}" = teevm ] || return 0
+    wants_help "$@" && return 0
+    sub=${2:-}
+    case $sub in
+        sign | sign-deploy)
+            mode=sign
+            shift 2
+            ;;
+        signer)
+            [ "${3:-}" = public-key ] || return 0
+            mode=signer_pk
+            shift 3
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+
+    wasm_path=
+    prev_wasm_path=
+    key_path=
+    identity_path=
+    out_path=
+    pubkey_out_path=
+    uses_remote=0
+    expect_flag=
+
+    while [ $# -gt 0 ]; do
+        arg=$1
+        shift
+        if [ -n "$expect_flag" ]; then
+            case $expect_flag in
+                wasm) wasm_path=$arg ;;
+                previous-wasm) prev_wasm_path=$arg ;;
+                key) key_path=$arg ;;
+                identity) identity_path=$arg ;;
+                out) out_path=$arg ;;
+                pubkey-out) pubkey_out_path=$arg ;;
+            esac
+            expect_flag=
+            continue
+        fi
+        case $arg in
+            --) break ;;
+            --wasm) expect_flag=wasm ;;
+            --wasm=*) wasm_path=${arg#--wasm=} ;;
+            --previous-wasm) expect_flag=previous-wasm ;;
+            --previous-wasm=*) prev_wasm_path=${arg#--previous-wasm=} ;;
+            --key) expect_flag=key ;;
+            --key=*) key_path=${arg#--key=} ;;
+            --identity) expect_flag=identity ;;
+            --identity=*) identity_path=${arg#--identity=} ;;
+            --out) expect_flag=out ;;
+            --out=*) out_path=${arg#--out=} ;;
+            --pubkey-out) expect_flag=pubkey-out ;;
+            --pubkey-out=*) pubkey_out_path=${arg#--pubkey-out=} ;;
+            --remote-signer | --remote-signer-hex)
+                uses_remote=1
+                expect_flag=other
+                ;;
+            --remote-signer=* | --remote-signer-hex=*)
+                uses_remote=1
+                ;;
+            --version | --previous-hash | --signer-canister | --teevm-canister | --ic-url | --identifier | --identifier-hex | --digest | --pubkey | --immutable | --updatable)
+                expect_flag=other
+                ;;
+        esac
+    done
+
+    if [ "$mode" = sign ] && [ -z "$out_path" ] && [ -n "$wasm_path" ]; then
+        out_path=$(teevm_default_out "$wasm_path")
+    fi
+    if [ -z "$identity_path" ] && { [ "$mode" = signer_pk ] || [ "$uses_remote" = 1 ]; }; then
+        identity_path=${CHARMS_ICP_IDENTITY:-}
+    fi
+
+    if [ -n "$out_path" ]; then
+        check_teevm_output_collision --out "$out_path" --wasm "$wasm_path"
+        check_teevm_output_collision --out "$out_path" --previous-wasm "$prev_wasm_path"
+        check_teevm_output_collision --out "$out_path" --key "$key_path"
+        check_teevm_output_collision --out "$out_path" --identity "$identity_path"
+    fi
+    if [ -n "$pubkey_out_path" ]; then
+        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --wasm "$wasm_path"
+        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --previous-wasm "$prev_wasm_path"
+        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --key "$key_path"
+        check_teevm_output_collision --pubkey-out "$pubkey_out_path" --identity "$identity_path"
+    fi
+    if [ -n "$out_path" ] && [ -n "$pubkey_out_path" ] && [ "$out_path" -ef "$pubkey_out_path" ]; then
+        die "--out and --pubkey-out must not refer to the same path ($out_path)"
+    fi
+}
+
 prepare_guest() {
+    check_teevm_hardlinks "$@"
     scan_args "$@"
     forward_env
     replace_env CHARMS_CWD "$(pwd -P)"
