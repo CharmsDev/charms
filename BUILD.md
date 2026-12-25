@@ -82,7 +82,7 @@ charms app build
 
 Charms is a Rust framework for programmable assets on Bitcoin, Litecoin, Cardano, and Ethereum. Users create "spells" (transaction metadata) that define creation and transformation of "charms" (bundles of tokens, NFTs, and app state) attached to UTXOs. The current protocol version is **V16**.
 
-Version 16 certifies spells with teeVM, a canister on the Internet Computer (ICP) that runs WASI (`wasm32-wasip1`) guest modules and signs their stdout with keys derived from each module's verification key (VK). The production teeVM canister is `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. A v16 spell proof is a 1280-byte Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) signature by the immutable spell-checker module. Version 16 has no SP1 prover, no Groth16 wrapper, no mock proving, and no Charms fee output.
+Version 16 certifies spells with teeVM, a canister on the Internet Computer (ICP) that runs WASI (`wasm32-wasip1`) guest modules and signs their stdout with keys derived from each module's verification key (VK). The production teeVM canister is `tacke-5iaaa-aaaay-aae4q-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. The pinned teeVM remote signer canister is `7rqb7-fqaaa-aaaay-aafsa-cai`. A v16 spell proof is a 1280-byte Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) signature by the immutable spell-checker module. Version 16 has no SP1 prover, no Groth16 wrapper, no mock proving, and no Charms fee output.
 
 The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-design.md`. The deploy runbook is `scrolls/BITCOIN-V16.md`.
 
@@ -90,8 +90,8 @@ The design is `docs/plans/2026-11-27-0145-charms-v16-teevm-spell-verification-de
 
 The `charms` crate builds for these targets:
 
-- **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments, and forwards `CHARMS_*` and `RUST_LOG`. `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `${XDG_DATA_HOME:-$HOME/.local/share}/charms` and links `~/.local/bin/charms` to the wrapper. `just stage-cli` writes the same files to `target/debug`.
-- **CLI component** (`charms-cli`, `wasm32-wasip3`, `--features component`). `wasi:cli/run` is the command. `spell prove` opens a `teevm-wasi-p3` session and calls the `charms` library. PEM parsing stays in `charms-cli`. teeVM sessions accept Ed25519 and secp256k1.
+- **`charms` shell wrapper.** `bin/charms` is a POSIX shell script. It finds `charms.wasm` next to itself, from `CHARMS_COMPONENT`, or in the Cargo `wasm32-wasip3` layout, then runs `wasmtime run -S cli,http,p3`. It preopens `.` and the directories of file arguments (creating parent directories for `--out` and `--pubkey-out`), forwards `CHARMS_*` and `RUST_LOG`, and exposes `CHARMS_ICP_IDENTITY` only for IC-calling commands (`spell`, `blob`, `finality`, `teevm sign --remote-signer`, `teevm signer`, `teevm balance`). `app new` and `app build` dispatch to `bin/charms-app-new` and `bin/charms-app-build`. `app keygen` and `teevm keygen` run in the component, print JSON on stdout, and the wrapper writes the file with mode `0600`. `just install` writes the wrapper, helpers, template, and component to `${XDG_DATA_HOME:-$HOME/.local/share}/charms` and links `~/.local/bin/charms` to the wrapper. `just stage-cli` writes the same files to `target/debug`.
+- **CLI component** (`charms-cli`, `wasm32-wasip3`, `--features component`). `wasi:cli/run` is the command. `spell prove`, `teevm sign --remote-signer`, `teevm signer`, and `teevm balance` open `teevm-wasi-p3` `Session` or `SignerSession` transports and call the `charms` / `teevm-core` libraries. PEM parsing stays in `charms-cli`. teeVM and signer sessions accept unencrypted PKCS#8 Ed25519 and secp256k1 PEM files.
 - **`charms` component** (`wasm32-wasip3`, `--features component`). The WIT exports are `prove` and `extract-and-verify-spell`. `prove` takes JSON of a `ProveRequest` and an Ed25519 or secp256k1 identity, then returns JSON of the chain transactions. `extract-and-verify-spell` takes JSON of a `Tx` and returns CBOR of the verified spell. `Session::mainnet` is the production session. `Session::open` is only for PocketIC and local tests with `--features test-overrides`. jco 1.44 maps HTTP through `@bytecodealliance/preview3-shim`. Node 26 or a JSPI-enabled browser is required.
 - **`charms-verifier` component** (`wasm32-wasip3`) for browsers and Node. The WIT export is `extract-and-verify-spell`. It takes JSON of a `Tx` and returns CBOR of the verified spell. Default features verify released v0 to v15 Groth16 proofs. The crate also compiles in `SPELL_VK` and `V16_FALCON_PUBKEY`. It does not prove. Use this component when you only need to read a spell. It is much smaller than the `charms` component.
 
@@ -160,7 +160,8 @@ Other directories:
 
 - An immutable module's VK is `BLAKE3(decompressed wasm)`.
 - A developer-signed module's VK is `BLAKE3(scheme_id || dev_pubkey)`. A replacement signs `BLAKE3(u32be(version) || new_hash || previous_hash)` and keeps the VK and every derived runtime key.
-- The six chain guests use six distinct developer keys, so their VKs differ.
+- The six chain guests use six distinct developer keys (stable remote signer identifiers `charms/v16/<guest>` on `7rqb7-fqaaa-aaaay-aafsa-cai`, or offline Falcon-1024 keyfiles), so their VKs differ.
+- Remote signer custody and cost: each paid call (`sign` or `public-key`) to `7rqb7-fqaaa-aaaay-aafsa-cai` costs `$0.25` from the caller's teeVM ledger credit balance. Each derived Falcon-1024 key is tied to `(msg_caller, identifier)`, the signer canister's write-once hedge secret `S`, and canister survival. Keep offline backups of both the ICP identity PEM and `S`.
 - Every chain guest pins v16's one `(SPELL_VK, V16_FALCON_PUBKEY)` pair for the life of v16.
 
 **Proof pipeline**:
@@ -201,9 +202,12 @@ Main commands in `charms-cli/src/cli/`. The `charms` wrapper runs every command.
 - `app keygen [--out <FILE>]` - Generate a BIP-340 signing key (default `.charms/app-key.json`, mode `0600`)
 - `app sign [--key] [--bin] [--out]` - Sign an app binary (default out `<wasm>.sig.yaml`)
 - `app verify [--bin] [--sig]` - Verify an app binary's signature(s)
-- `teevm keygen --out <FILE>` - Generate a Falcon-1024 teeVM developer key (mode `0600`)
-- `teevm vk (--pubkey <FILE> | --wasm <FILE>)` - Print a developer-signed module VK, or an immutable module VK
-- `teevm sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] --out <FILE> [--allow-oversized]` - Write a Candid `DeployRequest` for teeVM `deploy`, with the module gzipped when that is smaller. Without `--key` it is an immutable deploy. Refuses a module over 10 MiB, and a request over the 2 MiB ICP ingress limit unless `--allow-oversized`
+- `teevm keygen --out <FILE>` - Generate an offline Falcon-1024 teeVM developer key (mode `0600`)
+- `teevm vk (--pubkey <FILE> | --wasm <FILE>)` - Print a developer-signed module VK (from a key JSON or hex public-key file), or an immutable module VK
+- `teevm sign --wasm <FILE> [(--key <FILE> | --remote-signer <TEXT> | --remote-signer-hex <HEX>) --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] [--out <FILE>] [--pubkey-out <FILE>] [--allow-oversized] [--identity <FILE>]` (alias `sign-deploy`) - Write a Candid `DeployRequest` for teeVM `deploy`, with the module gzipped when that is smaller. Without a signing flag it writes an immutable deploy. With `--remote-signer` or `--remote-signer-hex`, checks the full encoded deploy size before making one paid `$0.25` `sign_program` call to `7rqb7-fqaaa-aaaay-aafsa-cai`, verifies the returned public key and signature locally via `teevm_core::verify_deploy`, and optionally writes the hex public key to `--pubkey-out`. Refuses a module over 10 MiB, and a request over the 2 MiB ICP ingress limit unless `--allow-oversized`
+- `teevm signer public-key (--identifier <TEXT> | --identifier-hex <HEX>) [--out <FILE>] [--identity <FILE>]` - Fetch the 1793-byte Falcon-1024 public key for `(caller, identifier)` from `7rqb7-fqaaa-aaaay-aafsa-cai` (`$0.25`)
+- `teevm signer sign (--identifier <TEXT> | --identifier-hex <HEX>) --digest <HEX> [--identity <FILE>]` - Sign a 32-byte hex digest under `(caller, identifier)` via `7rqb7-fqaaa-aaaay-aafsa-cai` (`$0.25`) and print JSON `{public_key, signature, vk}`
+- `teevm balance [--identity <FILE>]` - Print the caller's teeVM ledger credit balance in microcents
 - `util dest` - Derive a hex `dest` from a Bitcoin, Litecoin, Cardano, or Ethereum address (`--addr`) or a Cardano proxy address (`--apps`)
 - `completions <SHELL>` - Generate static shell completion scripts
 
@@ -213,7 +217,7 @@ Main commands in `charms-cli/src/cli/`. The `charms` wrapper runs every command.
 - `CHARMS_V16_<FIELD>` - Overrides one pin, for example `CHARMS_V16_SPELL_VK`.
 - The wrapper and the component also read those two variables at run time and override the pins compiled into `charms-verifier`.
 - An unset pin compiles to a fail-closed sentinel. An unset `teevm_canister_id` means the production canister.
-- `CHARMS_ICP_IDENTITY` - ICP identity PEM for `spell prove`. teeVM refuses the anonymous principal.
+- `CHARMS_ICP_IDENTITY` - Unencrypted PKCS#8 secp256k1 or Ed25519 ICP identity PEM for `spell prove`, `spell check`, `blob`, `finality`, and remote-signer `teevm` commands (`teevm sign --remote-signer`, `teevm signer`, `teevm balance`). teeVM and the remote signer refuse the anonymous principal.
 - `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the `charms` wrapper runs.
 - `WASMTIME` - Wasmtime binary that the `charms` wrapper starts. The default is `wasmtime` on `PATH`.
 - `just install` copies the test-profile component to `${XDG_DATA_HOME:-$HOME/.local/share}/charms/charms.wasm`. The installed wrapper loads that file when `CHARMS_COMPONENT` is unset.

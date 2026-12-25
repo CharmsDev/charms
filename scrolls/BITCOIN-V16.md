@@ -20,18 +20,19 @@ Three rules apply to every step.
   | `scrolls_cardano` | `tty7k-waaaa-aaaak-qvngq-cai` |
 
   `charms_metadata` (`z4e4c-oqaaa-aaaak-qzlqq-cai`) also stays on its current wasm. `scrolls_ethereum` (`j2w4j-gqaaa-aaaay-aagia-cai`, hosted on the AMD SEV-SNP confidential subnet `re2t4-...`) upgrades to hedged Falcon-1024 finality signing for v16.
-- **Commit no secret.** Keep the teeVM hedge secret `S`, the six developer keys, the deploy identity, and the Ethereum admin key offline. Each finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`) also has its own write-once hedge secret `S`. Keep two offline backups of every secret, and never commit or log one. The pins file holds public values only.
+- **Commit no secret.** Keep the teeVM hedge secret `S`, the remote signer canister's hedge secret `S`, the deploy / signer ICP identity PEM (and any offline developer key files if using `--key`), and the Ethereum admin key offline. Each finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, and `scrolls_ethereum`) also has its own write-once hedge secret `S`. Keep two offline backups of every secret and identity, and never commit or log one. The pins file holds public values only.
 - **Guess no key.** Every pin comes from a command output in this runbook. An unset pin compiles to a sentinel that fails closed. The immutable spell checker can never be replaced, so a wrong or missing pin in step 6 breaks protocol version 16 for good.
 
-**Accepted risk.** A v16 Scrolls output is locked to a key `P` that only teeVM can sign with. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently. Losing the teeVM canister, its hedge secret `S`, or its vetKD key causes this.
+**Accepted risk.** A v16 Scrolls output is locked to a key `P` that only teeVM can sign with. If teeVM can no longer sign for `P`, coins in Scrolls outputs are stuck permanently. Losing the teeVM canister, its hedge secret `S`, or its vetKD key causes this. Similarly, developer keys derived by the remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) are tied to `(msg_caller, identifier)`, the signer canister's write-once hedge secret `S`, and canister survival; losing the ICP identity, losing `S`, or reinstalling the signer canister without re-provisioning the same `S` permanently loses the ability to replace modules under those VKs.
 
 ## Pinned values
 
 | Name | Value |
 | --- | --- |
 | Production teeVM canister | `tacke-5iaaa-aaaay-aae4q-cai` |
+| Production teeVM signer canister | `7rqb7-fqaaa-aaaay-aafsa-cai` |
 | teeVM subnet | `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` |
-| teeVM checkout (`scripts/hedge-provision`) | `teevm/teevm` `v0.2.0` (`330036e0d39986416e631eb7ac9eed3bfaaed49c`; `Cargo.toml` pins `teevm-core` and `teevm-wasi-p3` at crates.io `0.2.0`; `scrolls/src/finality_falcon/Cargo.toml` pins `teevm-hedge` at crates.io `0.2.0`) |
+| teeVM checkout (`scripts/hedge-provision`) | `teevm/teevm` `v0.3.0` (`3c84df33e086208da36d0ab297b066ed97811834`; `Cargo.toml` pins `teevm-core` and `teevm-wasi-p3` at crates.io `0.3.0`; `scrolls/src/finality_falcon/Cargo.toml` pins `teevm-hedge` at crates.io `0.3.0`) |
 | `PRE_V16_BURN_SCRIPT_HASH` | `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313` |
 | `MITHRIL_NETWORK` | `mainnet` |
 | `MITHRIL_GENESIS_VK` | `bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` |
@@ -68,7 +69,7 @@ You need these tools:
 
 You need these accounts:
 
-- An ICP deploy identity. It is the sole controller of teeVM and holds a teeVM ledger credit account. `deploy`, `prepare`, `public_keys`, and `run` charge that account, and the `prices` query lists the rates.
+- An ICP deploy identity (unencrypted PKCS#8 secp256k1 or Ed25519 PEM for `CHARMS_ICP_IDENTITY`). It is the sole controller of teeVM and holds a teeVM ledger credit account. teeVM (`deploy`, `prepare`, `public_keys`, `run`) and the remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`, `$0.25` per paid call) charge that account. Run `charms teevm balance` to check the credit balance and `teevm prices --query` for teeVM rates.
 - An ICP identity with cycles to create the four new finality canisters (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`) and `charms_blobs`.
 - The Ethereum admin key of the `Charms` proxy.
 
@@ -76,8 +77,9 @@ Set up the working directory. Run every later command from the root of this repo
 
 ```bash
 export V16="$HOME/charms-v16"
-export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at v0.2.0 (330036e0d39986416e631eb7ac9eed3bfaaed49c)
+export TEEVM_DIR="$HOME/teevm"   # checkout of teevm/teevm at v0.3.0 (3c84df33e086208da36d0ab297b066ed97811834)
 export CHARMS_V16_PINS_FILE="$V16/pins.json"
+export CHARMS_ICP_IDENTITY="$V16/keys/deploy-identity.pem"
 mkdir -p -m 700 "$V16/keys" "$V16/wasm"
 echo '{ "pre_v16_burn_script_hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313" }' >"$CHARMS_V16_PINS_FILE"
 
@@ -131,14 +133,23 @@ Verify the response before deploying modules:
 3. Confirm that the certified `module_hash` is the teeVM build from step 1, and that `controllers` lists only the deploy identity.
 4. Confirm that the 1793-byte `public_key` matches `teevm_core::MAINNET_ATTESTATION_KEY` (pinned in `teevm-core`). For a non-mainnet test canister, build with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<public_key hex>`.
 
-### 3. Create the six developer keys
+### 3. Derive and pin the six developer VKs via the remote signer
 
-Each updatable chain guest has its own Falcon-1024 developer key. Whoever holds a guest's key can replace that guest's code, so the Scrolls keys control every v16 Scrolls output. Store the key files offline after the deploy.
+Each updatable chain guest has its own Falcon-1024 developer key derived by the remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) under stable UTF-8 identifiers `charms/v16/<guest>`. Whoever controls a guest's key can replace that guest's code, so the Scrolls keys control every v16 Scrolls output.
+
+**Custody and cost:**
+
+- **Cost:** Each paid call to `7rqb7-fqaaa-aaaay-aafsa-cai` (`charms teevm signer public-key`, `charms teevm signer sign`, or `charms teevm sign --remote-signer`) costs `$0.25` from the caller's teeVM ledger credit balance (check with `charms teevm balance`).
+- **Key binding & survival:** Every remote signer key is tied to `(msg_caller, identifier)`, the signer canister's write-once hedge secret `S`, and canister survival (`7rqb7-fqaaa-aaaay-aafsa-cai` must stay upgrade-only; a reinstall wipes `S` and permanently changes every key unless the same `S` is re-provisioned). Keep two offline backups of both the ICP identity PEM (`$CHARMS_ICP_IDENTITY`) and the signer canister's `S`.
+- **Offline alternative:** Operators who prefer air-gapped local Falcon-1024 keyfiles can still generate keys with `charms teevm keygen --out "$V16/keys/$guest.json"` and sign with `--key "$V16/keys/$guest.json"` instead of `--remote-signer`.
+
+Because step 6 compiles the Scrolls VKs into the immutable spell checker before step 8 deploys the Scrolls guests, fetch the six public keys now and pin their VKs (the public key files under `$V16/keys/$guest.pub` contain public hex only, no secret):
 
 ```bash
+charms teevm balance
 for guest in scrolls_bitcoin scrolls_litecoin scrolls_dogecoin cardano eth_verifier metadata; do
-	charms teevm keygen --out "$V16/keys/$guest.json"
-	pin "${guest}_vk" "$(charms teevm vk --pubkey "$V16/keys/$guest.json")"
+	charms teevm signer public-key --identifier "charms/v16/$guest" --out "$V16/keys/$guest.pub"
+	pin "${guest}_vk" "$(charms teevm vk --pubkey "$V16/keys/$guest.pub")"
 done
 jq -r '[.scrolls_bitcoin_vk, .scrolls_litecoin_vk, .scrolls_dogecoin_vk, .cardano_vk, .eth_verifier_vk, .metadata_vk] | length, (unique | length)' "$CHARMS_V16_PINS_FILE"
 ```
@@ -154,8 +165,11 @@ guests/build-guests.sh
 cp target/teevm-guests/charms-cardano-guest-stub.wasm "$V16/wasm/cardano-v1.wasm"
 wasmtime run "$V16/wasm/cardano-v1.wasm" </dev/null && echo "stub did not trap" >&2
 
-charms teevm sign-deploy --wasm "$V16/wasm/cardano-v1.wasm" --key "$V16/keys/cardano.json" \
-	--version 1 --out "$V16/wasm/cardano-v1.deploy.bin"
+charms teevm sign --wasm "$V16/wasm/cardano-v1.wasm" \
+	--remote-signer "charms/v16/cardano" \
+	--version 1 \
+	--out "$V16/wasm/cardano-v1.deploy.bin" \
+	--pubkey-out "$V16/keys/cardano.pub"
 teevm deploy --args-file "$V16/wasm/cardano-v1.deploy.bin" --args-format bin
 
 CARDANO_VK=$(jq -r .cardano_vk "$CHARMS_V16_PINS_FILE")
@@ -163,7 +177,7 @@ teevm module_metadata "(record { vk = $(blob "$CARDANO_VK") })" --query
 teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Ed25519 } } })"
 ```
 
-`sign-deploy` hashes and signs the decompressed module, and refuses a module over 10 MiB. The request carries the module gzipped when gzip makes it smaller. A `deploy` call from `teevm` is an ICP ingress message, so `sign-deploy` refuses a request over 2 MiB. Pass `--allow-oversized` only to write a request for a canister that relays it to teeVM by inter-canister call.
+`charms teevm sign` hashes and signs the decompressed module, refuses a module over 10 MiB, and checks the full encoded Candid deploy size against the 2 MiB ICP ingress limit before calling the paid remote signer (`$0.25`, one `sign_program` call). It verifies the returned public key and signature locally with `teevm_core::verify_deploy`, optionally writes the hex public key to `--pubkey-out`, and compresses the module with gzip when that is smaller. Pass `--allow-oversized` only to write a request for a canister that relays it to teeVM by inter-canister call.
 
 Check these results:
 
@@ -291,7 +305,7 @@ jq '{scrolls_bitcoin_vk, scrolls_litecoin_vk, scrolls_dogecoin_vk, cardano_vkey_
 guests/build-guests.sh
 cp target/teevm-guests/charms-spell-checker.wasm "$V16/wasm/spell-checker.wasm"
 SPELL_VK=$(charms teevm vk --wasm "$V16/wasm/spell-checker.wasm")
-charms teevm sign-deploy --wasm "$V16/wasm/spell-checker.wasm" --out "$V16/wasm/spell-checker.deploy.bin"
+charms teevm sign --wasm "$V16/wasm/spell-checker.wasm" --out "$V16/wasm/spell-checker.deploy.bin"
 teevm deploy --args-file "$V16/wasm/spell-checker.deploy.bin" --args-format bin
 teevm module_metadata "(record { vk = $(blob "$SPELL_VK") })" --query
 teevm public_keys "(record { vk = $(blob "$SPELL_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Fn_Dsa_1024_V0_4_0 } } })"
@@ -312,13 +326,16 @@ pin v16_falcon_pubkey <Fn_Dsa_1024_V0_4_0 key hex>
 
 ### 7. Replace the Cardano stub with the production guest
 
-The production `charms-cardano-guest` embeds `V16_CARDANO_SCRIPT` and pins `(SPELL_VK, V16_FALCON_PUBKEY)`. It deploys as version 2 over the stub, so `CARDANO_VK` and `CARDANO_VKEY_HASH` do not change.
+The production `charms-cardano-guest` embeds `V16_CARDANO_SCRIPT` and pins `(SPELL_VK, V16_FALCON_PUBKEY)`. It deploys as version 2 over the stub using the same ICP identity and remote signer identifier `charms/v16/cardano` (`$0.25`), so `CARDANO_VK` and `CARDANO_VKEY_HASH` do not change.
 
 ```bash
 guests/build-guests.sh
 cp target/teevm-guests/charms-cardano-guest.wasm "$V16/wasm/cardano-v2.wasm"
-charms teevm sign-deploy --wasm "$V16/wasm/cardano-v2.wasm" --key "$V16/keys/cardano.json" \
-	--version 2 --previous-wasm "$V16/wasm/cardano-v1.wasm" --out "$V16/wasm/cardano-v2.deploy.bin"
+charms teevm sign --wasm "$V16/wasm/cardano-v2.wasm" \
+	--remote-signer "charms/v16/cardano" \
+	--version 2 \
+	--previous-wasm "$V16/wasm/cardano-v1.wasm" \
+	--out "$V16/wasm/cardano-v2.deploy.bin"
 teevm deploy --args-file "$V16/wasm/cardano-v2.deploy.bin" --args-format bin
 teevm module_metadata "(record { vk = $(blob "$CARDANO_VK") })" --query
 teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob "$ZERO32"); schemes = vec { variant { Ed25519 } } })"
@@ -328,7 +345,7 @@ teevm public_keys "(record { vk = $(blob "$CARDANO_VK"); signing_nonce = $(blob 
 
 ### 8. Deploy the Scrolls, Ethereum verifier, and metadata guests
 
-Each of these five guests pins `(SPELL_VK, V16_FALCON_PUBKEY)` and deploys directly at version 1 under its own developer key.
+Each of these five guests pins `(SPELL_VK, V16_FALCON_PUBKEY)` and deploys directly at version 1 under its own remote signer identifier `charms/v16/<guest>` (`$0.25` per sign, verified locally before writing the deploy payload).
 
 ```bash
 guests/build-guests.sh
@@ -342,8 +359,11 @@ do
 	guest=${pair%%:*}
 	bin=${pair#*:}
 	cp "target/teevm-guests/$bin.wasm" "$V16/wasm/$guest-v1.wasm"
-	charms teevm sign-deploy --wasm "$V16/wasm/$guest-v1.wasm" --key "$V16/keys/$guest.json" \
-		--version 1 --out "$V16/wasm/$guest-v1.deploy.bin"
+	charms teevm sign --wasm "$V16/wasm/$guest-v1.wasm" \
+		--remote-signer "charms/v16/$guest" \
+		--version 1 \
+		--out "$V16/wasm/$guest-v1.deploy.bin" \
+		--pubkey-out "$V16/keys/$guest.pub"
 	teevm deploy --args-file "$V16/wasm/$guest-v1.deploy.bin" --args-format bin
 done
 
@@ -404,11 +424,16 @@ cd ..
 
 Replace a chain guest at its existing VK to ship new code, for example to change spell extraction for a chain. Build the new module with the same `CHARMS_V16_PINS_FILE`, so it pins the same `(SPELL_VK, V16_FALCON_PUBKEY)`. The spell checker never changes during version 16.
 
+Sign with the same ICP identity (`CHARMS_ICP_IDENTITY` or `--identity`) and the exact same remote signer identifier `charms/v16/<guest>` against `7rqb7-fqaaa-aaaay-aafsa-cai` (`$0.25` per sign; confirm the printed VK matches `<guest>_vk` before running `teevm deploy`). If the original deploy used an offline keyfile instead of the remote signer, pass `--key "$V16/keys/<guest>.json"` instead of `--remote-signer`.
+
 ```bash
 guests/build-guests.sh
 cp target/teevm-guests/<binary>.wasm "$V16/wasm/<guest>-v<N>.wasm"
-charms teevm sign-deploy --wasm "$V16/wasm/<guest>-v<N>.wasm" --key "$V16/keys/<guest>.json" \
-	--version <N> --previous-wasm "$V16/wasm/<guest>-v<N-1>.wasm" --out "$V16/wasm/<guest>-v<N>.deploy.bin"
+charms teevm sign --wasm "$V16/wasm/<guest>-v<N>.wasm" \
+	--remote-signer "charms/v16/<guest>" \
+	--version <N> \
+	--previous-wasm "$V16/wasm/<guest>-v<N-1>.wasm" \
+	--out "$V16/wasm/<guest>-v<N>.deploy.bin"
 teevm deploy --args-file "$V16/wasm/<guest>-v<N>.deploy.bin" --args-format bin
 ```
 

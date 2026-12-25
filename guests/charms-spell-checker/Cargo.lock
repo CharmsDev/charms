@@ -2609,9 +2609,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teevm-core"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a08e412516e252bb3ba92827952d897f5f07c08d123e7787b9c920e8bda3ad3"
+checksum = "6b1fcffbc9caf92f0e3a7e57b2fbfc3e9d814d3acab662d3fac3465ba6dde4b3"
 dependencies = [
  "blake3",
  "fn-dsa",

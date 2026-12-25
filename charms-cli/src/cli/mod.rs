@@ -18,6 +18,8 @@ pub mod util;
 #[cfg(feature = "component")]
 use crate::cli::spell::Prove;
 use crate::cli::spell::{Check, SpellCli};
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+use anyhow::Context as _;
 use anyhow::bail;
 use charms::{
     blobs::{BLOBS_CANISTER_ENV, BLOBS_HTTP_URL_ENV, BLOBS_MAX_CYCLES_ENV, BlobsConfig},
@@ -67,6 +69,112 @@ pub struct TeeVmParams {
     /// (`tacke-5iaaa-aaaay-aae4q-cai` in production).
     #[arg(long)]
     teevm_canister: Option<String>,
+}
+
+/// How to reach the teeVM remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+#[derive(Args, Clone, Debug, Default)]
+pub struct SignerParams {
+    /// ICP identity PEM file (secp256k1 or Ed25519) that calls the remote signer. The signer
+    /// refuses the anonymous principal.
+    #[arg(long, env = "CHARMS_ICP_IDENTITY")]
+    pub identity: Option<PathBuf>,
+
+    /// Remote signer canister ID. Production builds refuse this flag. A `test-overrides` build
+    /// opens `SignerSession::open` for the given canister. Defaults to the pinned mainnet signer
+    /// (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+    #[arg(long)]
+    pub signer_canister: Option<String>,
+
+    /// IC HTTP API boundary URL for `test-overrides` builds (requires `--signer-canister`;
+    /// defaults to `https://ic0.app`).
+    #[arg(long, env = "CHARMS_IC_URL")]
+    pub ic_url: Option<String>,
+}
+
+impl SignerParams {
+    /// Returns the ICP identity PEM path, failing when omitted.
+    pub fn identity_path(&self) -> anyhow::Result<&std::path::Path> {
+        self.identity.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "--identity or CHARMS_ICP_IDENTITY is required: the remote signer refuses the \
+                 anonymous principal"
+            )
+        })
+    }
+
+    #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+    pub(crate) fn open_session(&self) -> anyhow::Result<teevm_wasi_p3::SignerSession> {
+        let target = crate::teevm_session::resolve_session_target(
+            self.signer_canister.as_deref(),
+            "--signer-canister",
+            self.ic_url.as_deref(),
+            |name| std::env::var(name).ok(),
+            cfg!(feature = "test-overrides"),
+        )?;
+        let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
+        match target {
+            crate::teevm_session::SessionTarget::Mainnet => {
+                crate::teevm_session::signer_session(identity)
+            }
+            crate::teevm_session::SessionTarget::Override {
+                canister_id,
+                ic_url,
+            } => {
+                #[cfg(feature = "test-overrides")]
+                {
+                    let config = crate::teevm_session::test_signer_config(
+                        identity,
+                        canister_id,
+                        Some(&ic_url),
+                    )?;
+                    crate::teevm_session::signer_session_open(config)
+                }
+                #[cfg(not(feature = "test-overrides"))]
+                {
+                    let _ = (canister_id, ic_url);
+                    unreachable!("resolve_session_target rejects overrides in production builds")
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+impl TeeVmParams {
+    pub(crate) fn open_session(
+        &self,
+        ic_url: Option<&str>,
+    ) -> anyhow::Result<teevm_wasi_p3::Session> {
+        let target = crate::teevm_session::resolve_session_target(
+            self.teevm_canister.as_deref(),
+            "--teevm-canister",
+            ic_url,
+            |name| std::env::var(name).ok(),
+            cfg!(feature = "test-overrides"),
+        )?;
+        let identity = crate::teevm_session::identity_from_pem_file(self.identity_path()?)?;
+        match target {
+            crate::teevm_session::SessionTarget::Mainnet => {
+                crate::teevm_session::session(identity)
+            }
+            crate::teevm_session::SessionTarget::Override {
+                canister_id,
+                ic_url,
+            } => {
+                #[cfg(feature = "test-overrides")]
+                {
+                    let config =
+                        crate::teevm_session::test_config(identity, canister_id, Some(&ic_url))?;
+                    crate::teevm_session::session_open(config)
+                }
+                #[cfg(not(feature = "test-overrides"))]
+                {
+                    let _ = (canister_id, ic_url);
+                    unreachable!("resolve_session_target rejects overrides in production builds")
+                }
+            }
+        }
+    }
 }
 
 /// Shared IC HTTP boundary URL and optional cycles wallet configuration.
@@ -988,6 +1096,181 @@ pub struct DestParams {
     chain: Option<Chain>,
 }
 
+/// Flags of `charms teevm sign`.
+#[derive(Args, Clone, Debug)]
+pub struct TeevmSignParams {
+    /// Decompressed Wasm module to deploy.
+    #[arg(long)]
+    pub wasm: PathBuf,
+
+    /// Developer key JSON from `teevm keygen` (offline signing).
+    #[arg(long, group = "signing_source")]
+    pub key: Option<PathBuf>,
+
+    /// Remote signer canister key derivation identifier as UTF-8 text (at most 128 bytes).
+    #[arg(long, group = "signing_source")]
+    pub remote_signer: Option<String>,
+
+    /// Remote signer canister key derivation identifier as hex bytes (at most 128 bytes).
+    #[arg(long, group = "signing_source")]
+    pub remote_signer_hex: Option<String>,
+
+    /// Module version. Must be at least 1 and not lower than the deployed version.
+    #[arg(long, requires = "signing_source")]
+    pub version: Option<u32>,
+
+    /// The deployed Wasm module this deploy replaces.
+    #[arg(long, requires = "signing_source", conflicts_with = "previous_hash")]
+    pub previous_wasm: Option<PathBuf>,
+
+    /// BLAKE3 hash (hex) of the deployed Wasm module this deploy replaces.
+    #[arg(long, requires = "signing_source")]
+    pub previous_hash: Option<String>,
+
+    /// Path to write the Candid request to (default: `<wasm>` with extension `deploy.bin`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Optional path to write the lowercase hex Falcon-1024 public key (for `teevm vk --pubkey`).
+    #[arg(long, requires = "signing_source")]
+    pub pubkey_out: Option<PathBuf>,
+
+    /// Write a request over the 2 MiB ICP ingress limit, for a canister that relays it to
+    /// teeVM by inter-canister call.
+    #[arg(long)]
+    pub allow_oversized: bool,
+
+    /// Remote signer identity and canister settings (used only with `--remote-signer` or
+    /// `--remote-signer-hex`).
+    #[command(flatten)]
+    pub signer: SignerParams,
+}
+
+impl TeevmSignParams {
+    /// Returns the remote signer identifier when `--remote-signer` or `--remote-signer-hex` is set.
+    pub fn remote_signer_identifier(&self) -> Option<teevm::SignerIdentifier> {
+        if let Some(text) = &self.remote_signer {
+            Some(teevm::SignerIdentifier::Text(text.clone()))
+        } else {
+            self.remote_signer_hex
+                .as_ref()
+                .map(|hex| teevm::SignerIdentifier::Hex(hex.clone()))
+        }
+    }
+
+    /// Returns true when this `teevm sign` invocation calls the remote signer canister.
+    pub fn uses_remote_signer(&self) -> bool {
+        self.remote_signer.is_some() || self.remote_signer_hex.is_some()
+    }
+}
+
+/// Flags of `charms teevm signer public-key`.
+#[derive(Args, Clone, Debug)]
+pub struct TeevmSignerPublicKeyParams {
+    /// Key derivation identifier as UTF-8 text (at most 128 bytes).
+    #[arg(
+        long,
+        group = "signer_identifier",
+        required_unless_present = "identifier_hex"
+    )]
+    pub identifier: Option<String>,
+
+    /// Key derivation identifier as hex bytes (at most 128 bytes).
+    #[arg(
+        long,
+        group = "signer_identifier",
+        required_unless_present = "identifier"
+    )]
+    pub identifier_hex: Option<String>,
+
+    /// Optional path to write the lowercase hex Falcon-1024 public key.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Remote signer identity and canister settings.
+    #[command(flatten)]
+    pub signer: SignerParams,
+}
+
+impl TeevmSignerPublicKeyParams {
+    /// Returns the selected [`teevm::SignerIdentifier`].
+    pub fn signer_identifier(&self) -> anyhow::Result<teevm::SignerIdentifier> {
+        signer_identifier_from_pair(self.identifier.as_deref(), self.identifier_hex.as_deref())
+    }
+}
+
+/// Flags of `charms teevm signer sign`.
+#[derive(Args, Clone, Debug)]
+pub struct TeevmSignerSignParams {
+    /// Key derivation identifier as UTF-8 text (at most 128 bytes).
+    #[arg(
+        long,
+        group = "signer_identifier",
+        required_unless_present = "identifier_hex"
+    )]
+    pub identifier: Option<String>,
+
+    /// Key derivation identifier as hex bytes (at most 128 bytes).
+    #[arg(
+        long,
+        group = "signer_identifier",
+        required_unless_present = "identifier"
+    )]
+    pub identifier_hex: Option<String>,
+
+    /// 32-byte digest to sign, as 64 hex characters (optional `0x` prefix).
+    #[arg(long)]
+    pub digest: String,
+
+    /// Remote signer identity and canister settings.
+    #[command(flatten)]
+    pub signer: SignerParams,
+}
+
+impl TeevmSignerSignParams {
+    /// Returns the selected [`teevm::SignerIdentifier`].
+    pub fn signer_identifier(&self) -> anyhow::Result<teevm::SignerIdentifier> {
+        signer_identifier_from_pair(self.identifier.as_deref(), self.identifier_hex.as_deref())
+    }
+}
+
+fn signer_identifier_from_pair(
+    text: Option<&str>,
+    hex: Option<&str>,
+) -> anyhow::Result<teevm::SignerIdentifier> {
+    match (text, hex) {
+        (Some(t), None) => Ok(teevm::SignerIdentifier::Text(t.to_string())),
+        (None, Some(h)) => Ok(teevm::SignerIdentifier::Hex(h.to_string())),
+        _ => bail!("pass exactly one of --identifier or --identifier-hex"),
+    }
+}
+
+/// `charms teevm signer` subcommands.
+#[derive(Subcommand, Clone, Debug)]
+pub enum TeevmSignerCommands {
+    /// Fetch the 1793-byte Falcon-1024 public key for `(caller, identifier)` from the remote
+    /// signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`). Paid call ($0.25).
+    PublicKey(#[command(flatten)] TeevmSignerPublicKeyParams),
+
+    /// Sign a 32-byte digest under `(caller, identifier)` with Falcon-1024 via the remote signer
+    /// canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) and print JSON `{public_key, signature, vk}`.
+    /// Paid call ($0.25).
+    Sign(#[command(flatten)] TeevmSignerSignParams),
+}
+
+/// Flags of `charms teevm balance`.
+#[derive(Args, Clone, Debug)]
+pub struct TeevmBalanceParams {
+    /// teeVM identity and canister.
+    #[command(flatten)]
+    pub teevm: TeeVmParams,
+
+    /// IC HTTP API boundary URL for `test-overrides` builds (requires `--teevm-canister`;
+    /// defaults to `https://ic0.app`).
+    #[arg(long, env = "CHARMS_IC_URL")]
+    pub ic_url: Option<String>,
+}
+
 /// `charms teevm` subcommands.
 #[derive(Subcommand)]
 pub enum TeevmCommands {
@@ -1024,40 +1307,24 @@ pub enum TeevmCommands {
 
     /// Write the Candid `DeployRequest` for teeVM `deploy` and print the module VK.
     ///
-    /// Without `--key` the module is immutable. With `--key`, signs version `--version` of the
-    /// module. A replacement names the module it replaces with `--previous-wasm` or
-    /// `--previous-hash`. The request carries the module gzipped when that is smaller, and must
-    /// fit the 2 MiB ICP ingress limit.
-    SignDeploy {
-        /// Decompressed Wasm module to deploy.
-        #[arg(long)]
-        wasm: PathBuf,
+    /// Without `--key`, `--remote-signer`, or `--remote-signer-hex`, the module is immutable.
+    /// With `--key`, signs offline. With `--remote-signer` or `--remote-signer-hex`, signs in
+    /// one paid call through the remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) and
+    /// verifies the returned key and signature locally. A replacement names the module it
+    /// replaces with `--previous-wasm` or `--previous-hash`. The request carries the module
+    /// gzipped when that is smaller, and must fit the 2 MiB ICP ingress limit.
+    #[command(alias = "sign-deploy")]
+    Sign(#[command(flatten)] TeevmSignParams),
 
-        /// Developer key JSON from `teevm keygen`.
-        #[arg(long)]
-        key: Option<PathBuf>,
-
-        /// Module version. Must exceed the deployed version.
-        #[arg(long, requires = "key")]
-        version: Option<u32>,
-
-        /// The deployed Wasm module this deploy replaces.
-        #[arg(long, requires = "key", conflicts_with = "previous_hash")]
-        previous_wasm: Option<PathBuf>,
-
-        /// BLAKE3 hash (hex) of the deployed Wasm module this deploy replaces.
-        #[arg(long, requires = "key")]
-        previous_hash: Option<String>,
-
-        /// Path to write the Candid request to (default: `<wasm>` with extension `deploy.bin`).
-        #[arg(long)]
-        out: Option<PathBuf>,
-
-        /// Write a request over the 2 MiB ICP ingress limit, for a canister that relays it to
-        /// teeVM by inter-canister call.
-        #[arg(long)]
-        allow_oversized: bool,
+    /// Query or sign with the teeVM remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+    Signer {
+        /// `signer` subcommand.
+        #[command(subcommand)]
+        command: TeevmSignerCommands,
     },
+
+    /// Print the caller's teeVM ledger credit balance in microcents.
+    Balance(#[command(flatten)] TeevmBalanceParams),
 }
 
 /// `charms util` subcommands.
@@ -1143,7 +1410,105 @@ pub async fn run() -> anyhow::Result<()> {
                 bail!(NEEDS_ICP)
             }
         }
+        Commands::Teevm { command } if teevm_needs_ic(&command) => {
+            #[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+            {
+                run_teevm_component(command).await
+            }
+            #[cfg(not(all(feature = "component", target_os = "wasi", target_env = "p3")))]
+            {
+                let _ = command;
+                bail!(NEEDS_ICP)
+            }
+        }
         command => run_offline(command),
+    }
+}
+
+fn teevm_needs_ic(command: &TeevmCommands) -> bool {
+    match command {
+        TeevmCommands::Keygen { .. } | TeevmCommands::Vk { .. } => false,
+        TeevmCommands::Sign(params) => params.uses_remote_signer(),
+        TeevmCommands::Signer { .. } | TeevmCommands::Balance(_) => true,
+    }
+}
+
+#[cfg(all(feature = "component", target_os = "wasi", target_env = "p3"))]
+async fn run_teevm_component(command: TeevmCommands) -> anyhow::Result<()> {
+    match command {
+        TeevmCommands::Sign(params) => {
+            let identifier = params
+                .remote_signer_identifier()
+                .context("--remote-signer or --remote-signer-hex is required for remote signing")?;
+            let version = params
+                .version
+                .context("--version is required with --remote-signer or --remote-signer-hex")?;
+            let out = params
+                .out
+                .clone()
+                .unwrap_or_else(|| teevm::default_out(&params.wasm));
+            let session = params.signer.open_session()?;
+            let identity_path = params.signer.identity_path()?;
+            let result = teevm::sign_deploy_remote(
+                &session,
+                &params.wasm,
+                &identifier,
+                version,
+                params.previous_wasm.as_deref(),
+                params.previous_hash.as_deref(),
+                &out,
+                params.pubkey_out.as_deref(),
+                params.allow_oversized,
+                &[("--identity", identity_path)],
+            )
+            .await?;
+            eprintln!("wrote {}", out.display());
+            if let Some(pubkey_out) = params.pubkey_out.as_deref() {
+                eprintln!("wrote {}", pubkey_out.display());
+            }
+            println!("{}", hex::encode(result.vk));
+            Ok(())
+        }
+        TeevmCommands::Signer { command } => match command {
+            TeevmSignerCommands::PublicKey(params) => {
+                let identifier = params.signer_identifier()?;
+                let session = params.signer.open_session()?;
+                let identity_path = params.signer.identity_path()?;
+                let (public_key, vk) = teevm::signer_public_key(
+                    &session,
+                    &identifier,
+                    params.out.as_deref(),
+                    &[("--identity", identity_path)],
+                )
+                .await?;
+                if let Some(out) = params.out.as_deref() {
+                    eprintln!("wrote {} (vk {})", out.display(), hex::encode(vk));
+                } else {
+                    eprintln!("vk {}", hex::encode(vk));
+                    println!("{}", hex::encode(&public_key));
+                }
+                Ok(())
+            }
+            TeevmSignerCommands::Sign(params) => {
+                let identifier = params.signer_identifier()?;
+                let session = params.signer.open_session()?;
+                let output = teevm::signer_sign(&session, &identifier, &params.digest).await?;
+                println!("{}", serde_json::to_string_pretty(&output)?);
+                Ok(())
+            }
+        },
+        TeevmCommands::Balance(params) => {
+            let session = params.teevm.open_session(params.ic_url.as_deref())?;
+            let balance = session
+                .ledger_balance()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{balance}");
+            Ok(())
+        }
+        TeevmCommands::Keygen { .. } | TeevmCommands::Vk { .. } => {
+            unreachable!("offline teevm commands are dispatched before run_teevm_component")
+        }
     }
 }
 
@@ -1316,29 +1681,34 @@ fn run_offline(command: Commands) -> anyhow::Result<()> {
                 );
                 Ok(())
             }
-            TeevmCommands::SignDeploy {
-                wasm,
-                key,
-                version,
-                previous_wasm,
-                previous_hash,
-                out,
-                allow_oversized,
-            } => {
-                let out = out.unwrap_or_else(|| teevm::default_out(&wasm));
+            TeevmCommands::Sign(params) => {
+                if params.uses_remote_signer() {
+                    bail!(NEEDS_ICP);
+                }
+                if params.signer.signer_canister.is_some() {
+                    bail!("--signer-canister requires --remote-signer or --remote-signer-hex");
+                }
+                let out = params
+                    .out
+                    .unwrap_or_else(|| teevm::default_out(&params.wasm));
                 let vk = teevm::sign_deploy(
-                    &wasm,
-                    key.as_deref(),
-                    version,
-                    previous_wasm.as_deref(),
-                    previous_hash.as_deref(),
+                    &params.wasm,
+                    params.key.as_deref(),
+                    params.version,
+                    params.previous_wasm.as_deref(),
+                    params.previous_hash.as_deref(),
                     &out,
-                    allow_oversized,
+                    params.pubkey_out.as_deref(),
+                    params.allow_oversized,
                 )?;
                 eprintln!("wrote {}", out.display());
+                if let Some(pubkey_out) = params.pubkey_out.as_deref() {
+                    eprintln!("wrote {}", pubkey_out.display());
+                }
                 println!("{}", hex::encode(vk));
                 Ok(())
             }
+            TeevmCommands::Signer { .. } | TeevmCommands::Balance(_) => bail!(NEEDS_ICP),
         },
         Commands::Completions { shell } => generate_completions(shell),
         Commands::Util { command } => match command {
@@ -1965,19 +2335,22 @@ app_public_inputs: {}
 
     #[test]
     fn teevm_sign_deploy_needs_a_key_to_version_or_replace() {
-        let unsigned = ["charms", "teevm", "sign-deploy", "--wasm", "m.wasm"];
-        Cli::try_parse_from(unsigned).unwrap();
-        for extra in [
-            ["--version", "2"],
-            ["--previous-wasm", "old.wasm"],
-            ["--previous-hash", "00"],
-        ] {
-            assert!(Cli::try_parse_from([unsigned.as_slice(), &extra].concat()).is_err());
+        for sub in ["sign", "sign-deploy"] {
+            let unsigned = ["charms", "teevm", sub, "--wasm", "m.wasm"];
+            Cli::try_parse_from(unsigned).unwrap();
+            for extra in [
+                ["--version", "2"],
+                ["--previous-wasm", "old.wasm"],
+                ["--previous-hash", "00"],
+                ["--pubkey-out", "k.pub"],
+            ] {
+                assert!(Cli::try_parse_from([unsigned.as_slice(), &extra].concat()).is_err());
+            }
         }
         let cli = Cli::try_parse_from([
             "charms",
             "teevm",
-            "sign-deploy",
+            "sign",
             "--wasm",
             "m.wasm",
             "--key",
@@ -1986,36 +2359,244 @@ app_public_inputs: {}
             "2",
             "--previous-wasm",
             "old.wasm",
+            "--pubkey-out",
+            "key.pub",
+        ])
+        .unwrap();
+        let Commands::Teevm {
+            command: TeevmCommands::Sign(params),
+        } = cli.command
+        else {
+            panic!("teevm sign");
+        };
+        assert_eq!(params.version, Some(2));
+        assert_eq!(params.previous_wasm, Some(PathBuf::from("old.wasm")));
+        assert_eq!(params.out, None);
+        assert_eq!(params.pubkey_out, Some(PathBuf::from("key.pub")));
+        assert!(!params.allow_oversized);
+        assert!(!params.uses_remote_signer());
+
+        let relayed = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "sign",
+            "--wasm",
+            "m.wasm",
+            "--allow-oversized",
+        ]);
+        let Commands::Teevm {
+            command: TeevmCommands::Sign(params),
+        } = relayed.unwrap().command
+        else {
+            panic!("teevm sign");
+        };
+        assert!(params.allow_oversized);
+    }
+
+    #[test]
+    fn teevm_remote_signer_cli_flags_parse_and_enforce_exclusivity() {
+        let remote = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "sign",
+            "--wasm",
+            "cardano-v1.wasm",
+            "--remote-signer",
+            "charms/v16/cardano",
+            "--version",
+            "1",
+            "--out",
+            "cardano-v1.deploy.bin",
+            "--pubkey-out",
+            "cardano.pub",
+            "--identity",
+            "/keys/deploy.pem",
+            "--signer-canister",
+            "7rqb7-fqaaa-aaaay-aafsa-cai",
+        ])
+        .unwrap();
+        let Commands::Teevm {
+            command: TeevmCommands::Sign(params),
+        } = remote.command
+        else {
+            panic!("teevm sign");
+        };
+        assert!(params.uses_remote_signer());
+        assert_eq!(
+            params.remote_signer_identifier(),
+            Some(teevm::SignerIdentifier::Text("charms/v16/cardano".into()))
+        );
+        assert_eq!(params.version, Some(1));
+        assert_eq!(params.pubkey_out, Some(PathBuf::from("cardano.pub")));
+        assert_eq!(
+            params.signer.identity,
+            Some(PathBuf::from("/keys/deploy.pem"))
+        );
+        assert_eq!(
+            params.signer.signer_canister.as_deref(),
+            Some("7rqb7-fqaaa-aaaay-aafsa-cai")
+        );
+
+        let remote_hex = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "sign-deploy",
+            "--wasm",
+            "m.wasm",
+            "--remote-signer-hex",
+            "deadbeef",
+            "--version",
+            "2",
+            "--previous-hash",
+            &"11".repeat(32),
+        ])
+        .unwrap();
+        let Commands::Teevm {
+            command: TeevmCommands::Sign(params),
+        } = remote_hex.command
+        else {
+            panic!("teevm sign-deploy");
+        };
+        assert!(params.uses_remote_signer());
+        assert_eq!(
+            params.remote_signer_identifier(),
+            Some(teevm::SignerIdentifier::Hex("deadbeef".into()))
+        );
+
+        for conflict in [
+            vec![
+                "charms",
+                "teevm",
+                "sign",
+                "--wasm",
+                "m.wasm",
+                "--key",
+                "k.json",
+                "--remote-signer",
+                "id",
+                "--version",
+                "1",
+            ],
+            vec![
+                "charms",
+                "teevm",
+                "sign",
+                "--wasm",
+                "m.wasm",
+                "--remote-signer",
+                "id",
+                "--remote-signer-hex",
+                "aa",
+                "--version",
+                "1",
+            ],
+            vec![
+                "charms",
+                "teevm",
+                "sign",
+                "--wasm",
+                "m.wasm",
+                "--key",
+                "k.json",
+                "--remote-signer-hex",
+                "aa",
+                "--version",
+                "1",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(conflict).is_err());
+        }
+
+        let pk = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "signer",
+            "public-key",
+            "--identifier",
+            "charms/v16/cardano",
+            "--out",
+            "cardano.pub",
+            "--identity",
+            "/keys/deploy.pem",
         ])
         .unwrap();
         let Commands::Teevm {
             command:
-                TeevmCommands::SignDeploy {
-                    version,
-                    previous_wasm,
-                    out,
-                    allow_oversized,
-                    ..
+                TeevmCommands::Signer {
+                    command: TeevmSignerCommands::PublicKey(params),
                 },
-        } = cli.command
+        } = pk.command
         else {
-            panic!("teevm sign-deploy");
+            panic!("teevm signer public-key");
         };
-        assert_eq!(version, Some(2));
-        assert_eq!(previous_wasm, Some(PathBuf::from("old.wasm")));
-        assert_eq!(out, None);
-        assert!(!allow_oversized);
+        assert_eq!(
+            params.signer_identifier().unwrap(),
+            teevm::SignerIdentifier::Text("charms/v16/cardano".into())
+        );
+        assert_eq!(params.out, Some(PathBuf::from("cardano.pub")));
 
-        let relayed = Cli::try_parse_from([unsigned.as_slice(), &["--allow-oversized"]].concat());
+        assert!(Cli::try_parse_from(["charms", "teevm", "signer", "public-key"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "charms",
+                "teevm",
+                "signer",
+                "public-key",
+                "--identifier",
+                "a",
+                "--identifier-hex",
+                "61",
+            ])
+            .is_err()
+        );
+
+        let sign = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "signer",
+            "sign",
+            "--identifier-hex",
+            "6162",
+            "--digest",
+            &"cd".repeat(32),
+        ])
+        .unwrap();
         let Commands::Teevm {
-            command: TeevmCommands::SignDeploy {
-                allow_oversized, ..
-            },
-        } = relayed.unwrap().command
+            command:
+                TeevmCommands::Signer {
+                    command: TeevmSignerCommands::Sign(params),
+                },
+        } = sign.command
         else {
-            panic!("teevm sign-deploy");
+            panic!("teevm signer sign");
         };
-        assert!(allow_oversized);
+        assert_eq!(
+            params.signer_identifier().unwrap(),
+            teevm::SignerIdentifier::Hex("6162".into())
+        );
+        assert_eq!(params.digest, "cd".repeat(32));
+
+        let balance = Cli::try_parse_from([
+            "charms",
+            "teevm",
+            "balance",
+            "--identity",
+            "/keys/deploy.pem",
+        ])
+        .unwrap();
+        assert!(matches!(
+            balance.command,
+            Commands::Teevm {
+                command: TeevmCommands::Balance(_)
+            }
+        ));
+
+        let err = SignerParams::default().identity_path().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--identity or CHARMS_ICP_IDENTITY is required: the remote signer refuses the \
+             anonymous principal"
+        );
     }
 
     #[test]
@@ -2145,7 +2726,10 @@ app_public_inputs: {}
         };
         let blobs_cfg = blobs.to_config_with(&ic, bad_env).unwrap();
         assert!(blobs_cfg.is_write_configured());
-        assert_eq!(blobs_cfg.http_url.as_deref(), Some("https://blobs.example.com"));
+        assert_eq!(
+            blobs_cfg.http_url.as_deref(),
+            Some("https://blobs.example.com")
+        );
         assert_eq!(blobs_cfg.max_cycles, Some(500_000));
 
         let finality = FinalityCanisterParams {

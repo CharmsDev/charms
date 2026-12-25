@@ -202,7 +202,7 @@ expose_path() {
 
 is_path_flag() {
     case $1 in
-        spell | private-inputs | app-bins | app-signatures | identity | out | key | bin | sig | pubkey | wasm | previous-wasm | immutable | updatable | finality-proofs | file | headers-file | proof)
+        spell | private-inputs | app-bins | app-signatures | identity | out | pubkey-out | key | bin | sig | pubkey | wasm | previous-wasm | immutable | updatable | finality-proofs | file | headers-file | proof)
             return 0
             ;;
         *)
@@ -236,7 +236,7 @@ scan_args() {
                 name=${name%%=*}
                 value=${arg#*=}
                 if is_path_flag "$name"; then
-                    if [ "$name" = out ]; then
+                    if [ "$name" = out ] || [ "$name" = pubkey-out ]; then
                         expose_path "$value" 1
                     else
                         expose_path "$value" 0
@@ -247,7 +247,7 @@ scan_args() {
                 name=${arg#--}
                 if is_path_flag "$name"; then
                     path_next=1
-                    if [ "$name" = out ]; then
+                    if [ "$name" = out ] || [ "$name" = pubkey-out ]; then
                         output_next=1
                     else
                         output_next=0
@@ -383,9 +383,71 @@ needs_app_wasm() {
     esac
 }
 
+teevm_needs_env_identity() {
+    [ "${1:-}" = teevm ] || return 1
+    wants_help "$@" && return 1
+    sub=${2:-}
+    case $sub in
+        balance)
+            needs_id=1
+            shift 2 || return 1
+            ;;
+        signer)
+            case ${3:-} in
+                public-key | sign)
+                    needs_id=1
+                    shift 3 || return 1
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        sign | sign-deploy)
+            needs_id=0
+            shift 2 || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    has_identity=0
+    skip_next=0
+    while [ $# -gt 0 ]; do
+        arg=$1
+        shift
+        if [ "$skip_next" = 1 ]; then
+            skip_next=0
+            continue
+        fi
+        case $arg in
+            --) break ;;
+            --identity)
+                has_identity=1
+                skip_next=1
+                ;;
+            --identity=*)
+                has_identity=1
+                ;;
+            --remote-signer | --remote-signer-hex)
+                if [ "$sub" = sign ] || [ "$sub" = sign-deploy ]; then
+                    needs_id=1
+                fi
+                skip_next=1
+                ;;
+            --remote-signer=* | --remote-signer-hex=*)
+                if [ "$sub" = sign ] || [ "$sub" = sign-deploy ]; then
+                    needs_id=1
+                fi
+                ;;
+            --wasm | --key | --version | --previous-wasm | --previous-hash | --out | --pubkey-out | --signer-canister | --teevm-canister | --ic-url | --identifier | --identifier-hex | --digest | --pubkey | --immutable | --updatable)
+                skip_next=1
+                ;;
+        esac
+    done
+    [ "$needs_id" = 1 ] && [ "$has_identity" = 0 ]
+}
+
 prepare_guest() {
     scan_args "$@"
     forward_env
+    replace_env CHARMS_CWD "$(pwd -P)"
     cmd=${1:-}
     sub=${2:-}
     if [ "$cmd" = spell ] && [ "$sub" = prove ]; then
@@ -418,6 +480,8 @@ prepare_guest() {
                     ;;
             esac
         done
+    elif teevm_needs_env_identity "$@"; then
+        maybe_expose_env_file CHARMS_ICP_IDENTITY
     fi
     if needs_app_wasm "$@"; then
         if wasm=$(app_wasm_path); then
