@@ -2237,6 +2237,8 @@ app_public_inputs: {}
 
         assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
         let err = is_correct_with_pins(&input, &pins).unwrap_err();
+        assert_eq!(err.to_string(), "missing V16_FALCON_PUBKEY attestation");
+        let err = is_correct_with_trusted_pins(&input, &VerificationPins::default()).unwrap_err();
         assert_eq!(
             err.to_string(),
             "no v16 Falcon public key is pinned or attested"

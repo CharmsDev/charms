@@ -147,10 +147,8 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
         let prover = &self.prover;
         let spell_vk = prover.spell_vk()?;
         validate_request_structure(&mut prove_request, &prover.verification_pins())?;
-        let attestation = prover
-            .v16_pubkey_attestation(&prove_request.prev_txs)
-            .await?;
-        let pins = attested_pins(&prover.verification_pins(), &spell_vk, attestation.as_ref())?;
+        let attestation = prover.v16_pubkey_attestation().await?;
+        let pins = attested_pins(&prover.verification_pins(), &spell_vk, Some(&attestation))?;
         validate_prove_request(&mut prove_request, &spell_vk, &pins, 0)?;
 
         let scrolls_inputs = match prove_request.chain {
@@ -203,7 +201,7 @@ impl<T: TeeVmTransport> ProveSpellTxImpl<T> {
             spell: Default::default(),
             tx_ins_beamed_source_utxos,
             app_input,
-            v16_pubkey_attestation: attestation,
+            v16_pubkey_attestation: Some(attestation),
             scroll_attestations: None,
             scroll_chain: None,
         };
@@ -358,7 +356,7 @@ pub(crate) mod tests {
         NormalizedCharms, NormalizedSpell, VerificationPins,
         bitcoin_tx::{DogecoinTx, spell_commitment_op_return},
         ethereum_tx::{EthereumTx, PlaceholderRequest, eth_verifier_digest, plan_placeholder},
-        is_correct_with_pins, plain_cardano_prev_txids,
+        is_correct_with_trusted_pins, plain_cardano_prev_txids,
         scrolls::{
             SCROLLS_P2PKH_INPUT_WEIGHT_UNITS, SCROLLS_WITNESS_WEIGHT_UNITS, coinbase_utxo_id,
             scrolls_p2pkh_script_pubkey, scrolls_p2pkh_script_sig, scrolls_p2pkh_sighash,
@@ -995,7 +993,7 @@ app_public_inputs: {}
             scroll_attestations: None,
             scroll_chain: None,
         };
-        assert!(is_correct_with_pins(&input, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
     }
 
     #[tokio::test]
@@ -1469,7 +1467,8 @@ app_public_inputs: {}
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|call| call.0 != "public_keys")
+                .filter(|call| call.0 == "public_keys")
+                .all(|call| call.1 == [0x51; 32])
         );
 
         spell.tx.scrolls = Some(BTreeSet::from([0]));

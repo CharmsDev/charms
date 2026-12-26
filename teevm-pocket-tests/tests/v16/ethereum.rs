@@ -52,20 +52,22 @@ fn a_later_spell_verifies_the_proved_record_recursively() {
     assert!(f.ethereum.spend.app_input.is_none(), "only the record's proof admits the transfer");
 }
 
-/// The Ethereum spell proven by the spell checker under `self_spell_vk = [0x17; 32]`.
-fn foreign_proof(w: &World, input: &SpellProverInput) -> Vec<u8> {
+/// The Ethereum spell proven by the spell checker under a foreign deployed VK.
+fn foreign_proof(w: &World, input: &SpellProverInput) -> ([u8; 32], Vec<u8>) {
+    let teevm = w.teevm();
+    let foreign_vk = w.dev.metadata.vk();
+    let (_, foreign_key) = w.attested_key(&teevm, &foreign_vk, &[0; 32], FALCON);
     let foreign = SpellProverInput {
-        self_spell_vk: [0x17; 32],
-        v16_pubkey_attestation: None,
+        self_spell_vk: foreign_vk,
+        v16_pubkey_attestation: Some(foreign_key),
         ..input.clone()
     };
-    let teevm = w.teevm();
     let response = w.spell_check(&teevm, &foreign).result.unwrap();
-    let public_values = to_serialized_pv(16, &[0x17; 32], Chain::Ethereum, &input.spell);
+    let public_values = to_serialized_pv(16, &foreign_vk, Chain::Ethereum, &input.spell);
     assert_eq!(response.committed.as_slice(), public_values);
     let proof = response.signatures[&FALCON].to_vec();
     assert!(verify_stdout(FALCON, w.falcon_pubkey(), &public_values, &proof));
-    proof
+    (foreign_vk, proof)
 }
 
 #[test]
@@ -73,7 +75,7 @@ fn eth_verifier_refuses_any_other_spell_vk_or_a_bad_proof() {
     let f = flows();
     let w = world();
     let flow = &f.ethereum;
-    let foreign = foreign_proof(w, &flow.input);
+    let (foreign_vk, foreign) = foreign_proof(w, &flow.input);
     let mut flipped = flow.proof.clone();
     flipped[600] ^= 1;
     let mut other_spell = flow.input.spell.clone();
@@ -83,7 +85,7 @@ fn eth_verifier_refuses_any_other_spell_vk_or_a_bad_proof() {
         (
             "the foreign VK with its valid proof",
             EthVerifierInput {
-                spell_vk: [0x17; 32],
+                spell_vk: foreign_vk,
                 falcon_proof: foreign.clone(),
                 ..flow.stdin.clone()
             },

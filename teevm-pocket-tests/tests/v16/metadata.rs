@@ -59,14 +59,16 @@ fn metadata_vk_refuses_uncertified_or_forged_certificates_and_other_vks() {
     let forged_signature = sign_finality(LITECOIN_FINALITY, &message);
 
     let foreign_proof = {
+        let teevm = w.teevm();
+        let foreign_vk = w.dev.metadata.vk();
+        let (_, foreign_key) = w.attested_key(&teevm, &foreign_vk, &[0; 32], FALCON);
         let input = SpellProverInput {
-            self_spell_vk: [0x17; 32],
-            v16_pubkey_attestation: None,
+            self_spell_vk: foreign_vk,
+            v16_pubkey_attestation: Some(foreign_key),
             ..flow.proven.input.clone()
         };
-        let teevm = w.teevm();
         let response = w.spell_check(&teevm, &input).result.unwrap();
-        let public_values = to_serialized_pv(16, &[0x17; 32], Chain::Bitcoin, &input.spell);
+        let public_values = to_serialized_pv(16, &foreign_vk, Chain::Bitcoin, &input.spell);
         assert_eq!(response.committed.as_slice(), public_values);
         response.signatures[&FALCON].to_vec()
     };

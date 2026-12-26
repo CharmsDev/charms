@@ -14,10 +14,6 @@ use crate::{
     world::{FALCON, World, assert_refused_because, outcome, world},
 };
 
-/// A spell `SPELL_VK` did not prove: `self_spell_vk` is another VK, so no v16 key attestation
-/// applies and the spell checker commits that VK.
-const FOREIGN_VK: [u8; 32] = [0x17; 32];
-
 fn verifies(w: &World, tx: Tx) -> anyhow::Result<charms_client::NormalizedSpell> {
     tx.extract_and_verify_spell_with_pins(&w.spell_vk, &w.verification)
 }
@@ -86,7 +82,7 @@ fn a_v16_prev_tx_verifies_only_with_the_attested_falcon_key() {
         v16_pubkey_attestation: None,
         ..transfer.clone()
     };
-    refused(w, &missing, "no attestation", UNVERIFIED_PREV_TX);
+    refused(w, &missing, "no attestation", "missing V16_FALCON_PUBKEY attestation");
 
     let mut forged = w.v16_key.clone();
     forged.attestation[10] ^= 1;
@@ -122,17 +118,19 @@ fn a_v16_prev_tx_committing_another_vk_fails_proof_verification() {
     let source = &f.beam_source;
     let mut carried = token_spell(&[1000, 500]);
     carried.tx.beamed_outs = source.input.spell.tx.beamed_outs.clone();
-    let foreign_input = SpellProverInput {
-        self_spell_vk: FOREIGN_VK,
-        v16_pubkey_attestation: None,
-        ..source.input.clone()
-    };
     let foreign_proof = {
         let teevm = w.teevm();
+        let foreign_vk = w.dev.metadata.vk();
+        let (_, foreign_key) = w.attested_key(&teevm, &foreign_vk, &[0; 32], FALCON);
+        let foreign_input = SpellProverInput {
+            self_spell_vk: foreign_vk,
+            v16_pubkey_attestation: Some(foreign_key),
+            ..source.input.clone()
+        };
         let run = w.spell_check(&teevm, &foreign_input);
-        let response = run.result.expect("the spell checker proves for any self_spell_vk");
+        let response = run.result.expect("the spell checker proves for any attested self_spell_vk");
         let public_values =
-            to_serialized_pv(16, &FOREIGN_VK, Chain::Bitcoin, &foreign_input.spell);
+            to_serialized_pv(16, &foreign_vk, Chain::Bitcoin, &foreign_input.spell);
         assert_eq!(response.committed.as_slice(), public_values, "it commits the foreign VK");
         let proof = response.signatures[&FALCON].to_vec();
         assert!(verify_stdout(FALCON, w.falcon_pubkey(), &public_values, &proof));

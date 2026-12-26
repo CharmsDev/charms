@@ -720,7 +720,9 @@ pub fn sum_token_amount<'a>(
 ) -> Result<u64> {
     ensure!(app.tag == TOKEN);
     strings_of_charms.fold(Ok(0u64), |amount, charms| match charms.get(app) {
-        Some(state) => Ok(amount? + state.value::<u64>()?),
+        Some(state) => amount?
+            .checked_add(state.value::<u64>()?)
+            .ok_or_else(|| anyhow!("token amount overflow")),
         None => amount,
     })
 }
@@ -850,6 +852,21 @@ mod tests {
         assert!(is_null_outpoint(&UtxoId(TxId([0; 32]), u32::MAX)));
         assert!(!is_null_outpoint(&UtxoId(TxId([0; 32]), 100)));
         assert!(!is_null_outpoint(&UtxoId(TxId([1; 32]), u32::MAX)));
+    }
+
+    #[test]
+    fn sum_token_amount_rejects_u64_overflow() {
+        let app = App {
+            tag: TOKEN,
+            identity: B32([1; 32]),
+            vk: B32([2; 32]),
+        };
+        let charms = [
+            BTreeMap::from([(app.clone(), Data::from(&u64::MAX))]),
+            BTreeMap::from([(app.clone(), Data::from(&1u64))]),
+        ];
+        let err = sum_token_amount(&app, charms.iter()).unwrap_err();
+        assert!(err.to_string().contains("token amount overflow"), "{err}");
     }
 }
 

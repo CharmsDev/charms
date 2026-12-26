@@ -68,7 +68,6 @@ pub(super) fn scroll_input(key: &XOnlyPublicKey, host: fn(Transaction) -> Tx) ->
     let spell = committed(&with_spell(tx, &scroll_spell(2, 1), &[]));
     SpellProverInput {
         app_input: Some(accept_all_binaries()),
-        v16_pubkey_attestation: None,
         ..prover_input(spell, vec![host(source)])
     }
 }
@@ -174,7 +173,6 @@ fn coinbase_hosted_scroll_outputs_use_the_bip34_height_nonce() {
     let attested = attest(&SCROLLS_BITCOIN_VK, &nonce, scrolls_keys(&key));
     let input = SpellProverInput {
         app_input: Some(accept_all_binaries()),
-        v16_pubkey_attestation: None,
         scroll_attestations: Some(BTreeMap::from([(2, attested)])),
         scroll_chain: Some(Chain::Bitcoin),
         ..prover_input(spell, vec![])
@@ -231,7 +229,6 @@ fn dogecoin_scroll_input(dest: ScriptBuf) -> SpellProverInput {
     let spell = extract_spell_for_display(&doge(with_spell(tx, &scroll_spell(2, 1), &[]))).unwrap();
     SpellProverInput {
         app_input: Some(accept_all_binaries()),
-        v16_pubkey_attestation: None,
         ..prover_input(spell, vec![doge(source)])
     }
 }
@@ -291,7 +288,6 @@ fn coinbase_hosted_dogecoin_scroll_outputs_use_the_bip34_height_nonce() {
     let attested = attest(&SCROLLS_DOGECOIN_VK, &nonce, dogecoin_scrolls_keys(&key));
     let input = SpellProverInput {
         app_input: Some(accept_all_binaries()),
-        v16_pubkey_attestation: None,
         scroll_attestations: Some(BTreeMap::from([(2, attested)])),
         scroll_chain: Some(Chain::Dogecoin),
         ..prover_input(spell, vec![])

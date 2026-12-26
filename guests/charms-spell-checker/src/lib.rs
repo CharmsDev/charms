@@ -33,6 +33,10 @@ pub fn compiled_pins() -> Pins {
 pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
     let input: SpellProverInput = util::read(stdin).context("could not decode SpellProverInput")?;
     ensure!(
+        input.v16_pubkey_attestation.is_some(),
+        "missing V16_FALCON_PUBKEY attestation"
+    );
+    ensure!(
         is_correct_with_pins(&input, pins)?,
         "the spell's Scrolls outputs have no key attestations"
     );

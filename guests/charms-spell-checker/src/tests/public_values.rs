@@ -167,7 +167,7 @@ fn multi_app_versioned() -> NormalizedSpell {
 fn cases() -> Vec<(&'static str, Case)> {
     let as_vector_vk = |input: SpellProverInput| SpellProverInput {
         self_spell_vk: vector_vk(),
-        v16_pubkey_attestation: None,
+        v16_pubkey_attestation: Some(attest(&vector_vk(), &[0; 32], falcon_keys())),
         ..input
     };
     let source = v12_source();

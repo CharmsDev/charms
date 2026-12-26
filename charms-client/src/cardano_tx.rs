@@ -144,32 +144,15 @@ impl CardanoTx {
         Ok(spell)
     }
 
-    /// [`EnchantedTx::virtual_spell_with_pins`], and whether `self` is a plain CNT transfer:
-    /// a transaction without a valid spell, whose virtual spell is only its ledger `TOKEN` CNTs.
-    pub fn virtual_spell_and_is_plain(
+    fn verify_decoded_spell(
         &self,
-        spell_vk: &[u8; 32],
-        next_spell: &NormalizedSpell,
-        pins: &VerificationPins,
-    ) -> anyhow::Result<(NormalizedSpell, bool)> {
-        match self.extract_and_verify_spell_with_pins(spell_vk, pins) {
-            Ok(mut spell) => {
-                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
-                Ok((spell, false))
-            }
-            Err(_) => Ok((self.token_virtual_spell(next_spell, pins)?, true)),
-        }
-    }
-}
-
-impl EnchantedTx for CardanoTx {
-    fn extract_and_verify_spell_with_pins(
-        &self,
+        spell: NormalizedSpell,
+        proof: Proof,
+        permutation: Vec<u32>,
         spell_vk: &[u8; 32],
         pins: &VerificationPins,
     ) -> anyhow::Result<NormalizedSpell> {
         let tx = self.inner();
-        let (spell, proof, permutation) = decode_carried(tx)?;
         let spell = committed_spell(self, spell, &permutation)?;
 
         if spell.version == CURRENT_VERSION {
@@ -190,6 +173,43 @@ impl EnchantedTx for CardanoTx {
         )?;
 
         Ok(spell)
+    }
+
+    /// [`EnchantedTx::virtual_spell_with_pins`], and whether `self` is a plain CNT transfer:
+    /// a transaction without a valid spell, whose virtual spell is only its ledger `TOKEN` CNTs.
+    pub fn virtual_spell_and_is_plain(
+        &self,
+        spell_vk: &[u8; 32],
+        next_spell: &NormalizedSpell,
+        pins: &VerificationPins,
+    ) -> anyhow::Result<(NormalizedSpell, bool)> {
+        let verified = match decode_carried(self.inner()) {
+            Ok((spell, proof, permutation)) => {
+                if spell.version == V16 && pins.v16_falcon_pubkey.is_none() {
+                    bail!("no v16 Falcon public key is pinned or attested");
+                }
+                self.verify_decoded_spell(spell, proof, permutation, spell_vk, pins)
+            }
+            Err(err) => Err(err),
+        };
+        match verified {
+            Ok(mut spell) => {
+                spell.tx.coins = Some(self.all_coin_outs(&spell)?);
+                Ok((spell, false))
+            }
+            Err(_) => Ok((self.token_virtual_spell(next_spell, pins)?, true)),
+        }
+    }
+}
+
+impl EnchantedTx for CardanoTx {
+    fn extract_and_verify_spell_with_pins(
+        &self,
+        spell_vk: &[u8; 32],
+        pins: &VerificationPins,
+    ) -> anyhow::Result<NormalizedSpell> {
+        let (spell, proof, permutation) = decode_carried(self.inner())?;
+        self.verify_decoded_spell(spell, proof, permutation, spell_vk, pins)
     }
 
     fn virtual_spell_with_pins(
@@ -1533,7 +1553,15 @@ mod tests {
             v16_falcon_pubkey: None,
             ..v16_pins()
         };
-        assert_rejected(signed(), &no_falcon, "no v16 Falcon public key");
+        let signed_cardano = CardanoTx::Simple(signed());
+        let err = signed_cardano
+            .extract_and_verify_spell_with_pins(&[0; 32], &no_falcon)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no v16 Falcon public key"), "{err:#}");
+        let err = signed_cardano
+            .virtual_spell_and_is_plain(&[0; 32], &token_spell(0), &no_falcon)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no v16 Falcon public key"), "{err:#}");
 
         let mut forged = carrying(
             &spell,
@@ -1694,13 +1722,25 @@ mod tests {
             ]
         );
 
-        let pre_v16_only = VerificationPins::default();
+        let pre_v16_only = VerificationPins {
+            v16_cardano_script: Vec::new(),
+            ..test_falcon::pins()
+        };
         let virtual_spell = tx
             .virtual_spell_with_pins(&[0; 32], &next_spell, &pre_v16_only)
             .unwrap();
         assert_eq!(
             virtual_spell.tx.outs[0],
             NormalizedCharms::from([(token_index, Data::from(&3u64))])
+        );
+
+        let missing_falcon = VerificationPins::default();
+        let err = tx
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &missing_falcon)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no v16 Falcon public key"),
+            "{err:#}"
         );
     }
 
