@@ -78,7 +78,7 @@ pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
         "BITCOIN_FINALITY_VKEY is not pinned"
     );
     let input: MetadataGuestInput =
-        util::read(stdin).context("could not decode MetadataGuestInput")?;
+        util::read_exact(stdin).context("could not decode MetadataGuestInput")?;
     let nft = reference_nft(&input.app)?;
 
     let Some(cert) = input.tx.finality() else {

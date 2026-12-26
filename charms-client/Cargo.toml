@@ -12,7 +12,10 @@ homepage.workspace = true
 
 [features]
 default = ["validate", "pre-v16-groth16"]
-validate = ["charms-app-runner/validate"]
+# Runs Wasm app contracts during spell verification (`is_correct_with_pins`).
+app-runner = ["dep:charms-app-runner"]
+# Validates Wasm app binaries via wasmi before executing them.
+validate = ["app-runner", "charms-app-runner/validate"]
 # Pure-Rust verification of released v0..=v15 SP1 gnark Groth16 proofs. Linked in guest builds.
 pre-v16-groth16 = ["dep:ark-bn254", "dep:ark-ff", "dep:ark-groth16"]
 # Allows compiling against a custom TEEVM_ATTESTATION_KEY (PocketIC / non-mainnet builds).
@@ -28,8 +31,8 @@ ark-groth16 = { version = "0.6.0", default-features = false, optional = true }
 bincode = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
 blake3 = { workspace = true }
-# `default-features = false` lets charms-spell-checker leave `validate` off.
-charms-app-runner = { path = "../charms-app-runner", version = "16.0.0", default-features = false }
+# Optional so guests and verifiers that do not execute app contracts avoid pulling in wasmi.
+charms-app-runner = { path = "../charms-app-runner", version = "16.0.0", default-features = false, optional = true }
 charms-data = { path = "../charms-data", version = "16.0.0" }
 cml-chain = { workspace = true, default-features = false }
 cml-core = { workspace = true, default-features = false }

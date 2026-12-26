@@ -309,14 +309,14 @@ type V16Carried = (NormalizedSpell, Proof, Vec<u32>);
 /// datum; a pre-v16 spell carries it in the withdraw-0 redeemer.
 pub(crate) fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
     let data = extract_single_bytes_datum(&tx.body.outputs)?;
-    if let Ok((spell, proof, permutation)) = util::read::<V16Carried, _>(data.as_slice()) {
+    if let Ok((spell, proof, permutation)) = util::read_exact::<V16Carried>(data.as_slice()) {
         ensure!(
             spell.version == CURRENT_VERSION,
             "a 3-tuple datum must carry a v{CURRENT_VERSION} spell"
         );
         return Ok((spell, proof, permutation));
     }
-    let (spell, proof): (NormalizedSpell, Proof) = util::read(data.as_slice())
+    let (spell, proof): (NormalizedSpell, Proof) = util::read_exact(data.as_slice())
         .map_err(|e| anyhow!("could not parse spell and proof: {}", e))?;
     ensure!(
         spell.version < CURRENT_VERSION,
@@ -822,7 +822,7 @@ pub fn tx_hash(tx_id: TxId) -> TransactionHash {
     tx_hash
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "app-runner"))]
 pub(crate) mod test_support {
     use super::*;
     use cml_chain::{
@@ -1611,6 +1611,45 @@ mod tests {
         ambiguous.body.outputs.push(extra);
         cosign(&mut ambiguous, &cosigner());
         assert_rejected(ambiguous, &pins, "both of the last two outputs");
+    }
+
+    #[test]
+    fn decode_carried_rejects_trailing_bytes() {
+        let pins = v16_pins();
+        let spell = token_spell(1000);
+        let good = v16_tx(&spell, vec![token_out(1000)]);
+        let (decoded_spell, proof, permutation) = decode_carried(&good).unwrap();
+
+        let with_raw_datum = |raw: Vec<u8>| {
+            let out = TransactionOutput::new(
+                key_address(9),
+                Value::from(1_000_000u64),
+                Some(DatumOption::new_datum(PlutusData::new_bytes(raw))),
+                None,
+            );
+            let mut tx = unsigned_tx(1, vec![token_out(1000), out]);
+            cosign(&mut tx, &cosigner());
+            tx
+        };
+
+        // v16 3-tuple datum with trailing bytes must fail decode_carried and extraction.
+        let mut v16_bytes = util::write(&(decoded_spell, proof.clone(), permutation)).unwrap();
+        v16_bytes.push(0x00);
+        let v16_trailing = with_raw_datum(v16_bytes);
+        assert!(decode_carried(&v16_trailing).is_err());
+        assert_rejected(v16_trailing, &pins, "could not parse spell and proof");
+
+        // Pre-v16 2-tuple datum with trailing bytes must also fail decode_carried.
+        let mut v15_spell = spell;
+        v15_spell.version = V15;
+        let mut v15_bytes = util::write(&(v15_spell, proof)).unwrap();
+        v15_bytes.push(0x00);
+        let v15_trailing = with_raw_datum(v15_bytes);
+        let err = decode_carried(&v15_trailing).unwrap_err();
+        assert!(
+            err.to_string().contains("trailing bytes"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

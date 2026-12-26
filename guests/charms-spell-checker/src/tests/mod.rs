@@ -364,3 +364,16 @@ fn hosted(ins: &[UtxoId], carried: &NormalizedSpell) -> NormalizedSpell {
     let tx = bitcoin_tx(ins.iter().map(spending).collect(), outputs);
     committed(&with_spell(tx, carried, &[]))
 }
+
+#[test]
+fn trailing_stdin_bytes_are_rejected() {
+    let source = token_source(1000);
+    let spell = hosted(&[utxo(&source, 0)], &token_spell(&[1000]));
+    let input = prover_input(spell, vec![btc(source)]);
+    let mut bytes = util::write(&input).unwrap();
+    assert!(process(&bytes, &pins()).is_ok());
+
+    bytes.push(0x00);
+    let err = format!("{:#}", process(&bytes, &pins()).unwrap_err());
+    assert!(err.contains("trailing bytes"), "{err}");
+}

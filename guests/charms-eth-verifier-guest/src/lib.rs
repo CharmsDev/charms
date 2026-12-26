@@ -64,7 +64,8 @@ pub fn compiled_pins() -> Pins {
 
 /// Decodes [`EthVerifierInput`] and returns the 32 B Ethereum verifier digest.
 pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
-    let input: EthVerifierInput = util::read(stdin).context("could not decode EthVerifierInput")?;
+    let input: EthVerifierInput =
+        util::read_exact(stdin).context("could not decode EthVerifierInput")?;
     ensure!(pins.spell_vk != [0; 32], "SPELL_VK is not pinned");
     let falcon_pubkey =
         (pins.v16_falcon_pubkey.as_deref()).context("V16_FALCON_PUBKEY is not pinned")?;

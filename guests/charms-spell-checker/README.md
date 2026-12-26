@@ -1,6 +1,6 @@
 # charms-spell-checker
 
-Immutable teeVM guest behind `SPELL_VK`. It is a spell validator. It reads a CBOR `SpellProverInput` from stdin, verifies the spell against its previous transactions, and writes deterministic CBOR public values `(self_spell_vk, spell)` to stdout. teeVM signs that output with Falcon-1024. The signature is the spell proof.
+Immutable teeVM guest behind `SPELL_VK`. It is a spell validator. It reads a CBOR `SpellProverInput` from stdin, verifies the spell against its previous transactions, and writes deterministic CBOR public values `(self_spell_vk, host_chain, spell)` to stdout. teeVM signs that output with Falcon-1024. The signature is the spell proof.
 
 `SPELL_VK` is `BLAKE3` of this module, so the guest does not compile in `SPELL_VK` or `V16_FALCON_PUBKEY`. The Falcon key comes from a teeVM `public_keys` attestation for `self_spell_vk` in the input.
 

@@ -571,3 +571,29 @@ fn pre_v16_tokens_migrate_by_burning_or_locking_them() {
         "mints pre-v16 units of",
     );
 }
+
+#[test]
+fn trailing_stdin_and_datum_bytes_are_rejected() {
+    let draft = minting();
+    let tx = draft.proven();
+    let mut stdin = draft.stdin_for(&tx);
+    assert!(process(&stdin, &pins()).is_ok());
+
+    stdin.push(0x00);
+    assert_rejected(process(&stdin, &pins()), "trailing bytes");
+
+    let mut tx_with_trailing_datum = tx;
+    let datum_out = tx_with_trailing_datum.body.outputs.last_mut().unwrap();
+    let mut datum = extract_single_bytes_datum(&[datum_out.clone()]).unwrap();
+    datum.push(0x00);
+    *datum_out = TransactionOutput::new(
+        key_address(9),
+        Value::from(1_000_000u64),
+        Some(DatumOption::new_datum(PlutusData::new_bytes(datum))),
+        None,
+    );
+    assert_rejected(
+        process(&draft.stdin_for(&tx_with_trailing_datum), &pins()),
+        "trailing bytes",
+    );
+}
