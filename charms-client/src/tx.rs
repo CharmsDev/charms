@@ -590,6 +590,7 @@ pub(crate) mod test_falcon {
     }
 
     /// The test key attested as `V16_FALCON_PUBKEY` for `spell_vk` under [`attesting_pins`].
+    #[cfg(feature = "app-runner")]
     pub fn v16_key_attestation(spell_vk: &[u8; 32]) -> PublicKeyAttestation {
         attest(
             spell_vk,

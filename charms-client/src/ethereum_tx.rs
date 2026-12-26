@@ -1540,12 +1540,12 @@ fn address_word(addr: [u8; 20]) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::bitcoin_tx::BitcoinTx;
+    #[cfg(feature = "app-runner")]
     use crate::finality::FinalityVkeys;
     use crate::tx::{Chain, EnchantedTx, Tx, test_falcon};
-    use crate::{
-        BeamSource, NormalizedCharms, SpellProverInput, V14, is_correct_with_pins,
-        is_correct_with_trusted_pins,
-    };
+    #[cfg(feature = "app-runner")]
+    use crate::{BeamSource, SpellProverInput, is_correct_with_pins, is_correct_with_trusted_pins};
+    use crate::{NormalizedCharms, V14};
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -1560,6 +1560,7 @@ mod tests {
 
     /// [`is_correct_with_pins`] with the test key attested as `V16_FALCON_PUBKEY` for spell VK
     /// `[0; 32]`.
+    #[cfg(feature = "app-runner")]
     fn check_with_pins(
         spell: &NormalizedSpell,
         prev_txs: &[Tx],
@@ -1579,6 +1580,7 @@ mod tests {
         is_correct_with_pins(&input, pins)
     }
 
+    #[cfg(feature = "app-runner")]
     fn check(
         spell: &NormalizedSpell,
         prev_txs: &[Tx],
@@ -2029,6 +2031,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn deploy_fixture_placeholder_has_the_contract_id() {
         let caller = [0x11; 20];
         let reference = [0x22; 20];
@@ -2100,6 +2103,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_v15_placeholder_still_extracts_and_can_be_spent() {
         let mut carried = spell(1);
         carried.version = V15;
@@ -2148,6 +2152,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_nonzero_amount_is_rejected_for_an_ethereum_spell() {
         let source = plan_placeholder(&spell(1), &request(None)).unwrap().record;
         let claim = claim_of(&source, 1, vec![1; 20]);
@@ -2156,6 +2161,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_short_destination_is_rejected_for_an_ethereum_spell() {
         let source = plan_placeholder(&spell(1), &request(None)).unwrap().record;
         let claim = claim_of(&source, 0, vec![1; 19]);
@@ -2200,6 +2206,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_valid_ethereum_proof_is_accepted() {
         let spell = proved_spell();
         let record = proved_record(&spell, v16_proof(&spell));
@@ -2217,6 +2224,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn trusted_pins_verify_a_proved_record_without_an_attestation() {
         let spell = proved_spell();
         let record = proved_record(&spell, v16_proof(&spell));
@@ -2264,6 +2272,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_bad_ethereum_proof_is_rejected() {
         let spell = proved_spell();
         let proof = v16_proof(&spell);
@@ -2283,6 +2292,7 @@ app_public_inputs: {}
         assert_eq!(err.to_string(), "could not verify v16 spell proof");
     }
 
+    #[cfg(feature = "app-runner")]
     fn claim_spending(records: &[EthereumTx]) -> NormalizedSpell {
         let mut claim = NormalizedSpell::default();
         claim.tx.ins = Some(
@@ -2295,6 +2305,7 @@ app_public_inputs: {}
         claim
     }
 
+    #[cfg(feature = "app-runner")]
     fn check_claim(records: Vec<EthereumTx>) -> anyhow::Result<bool> {
         let claim = claim_spending(&records);
         let prev_txs: Vec<Tx> = records.into_iter().map(Tx::Ethereum).collect();
@@ -2403,6 +2414,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_proved_spell_with_a_nonzero_anchor_is_rejected() {
         let spell = proved_spell();
         let mut record = proved_record(&spell, v16_proof(&spell));
@@ -2427,6 +2439,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_record_from_another_host_is_rejected() {
         let host_spell = proved_spell();
         let host = proved_record(&host_spell, v16_proof(&host_spell));
@@ -2532,6 +2545,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_bitcoin_spell_claims_a_proof_free_ethereum_beam_out() {
         use crate::attestation::test_support::{keygen_falcon_1024, sign_falcon_1024};
         use crate::{BeamSource, utxo_id_hash_with_nonce};
@@ -2713,6 +2727,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_proved_ethereum_spell_spends_a_proof_free_transfer() {
         let creator = creator_record(8_000, [0x44; 20], [4; 32], [0x33; 20]);
         let mut transfer = NormalizedSpell::default();
@@ -2746,6 +2761,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_proof_free_record_that_breaks_native_rules_is_rejected() {
         let creator = creator_record(8_000, [0x44; 20], [5; 32], [0x33; 20]);
         let mut spell = NormalizedSpell::default();

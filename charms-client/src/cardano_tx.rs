@@ -822,7 +822,7 @@ pub fn tx_hash(tx_id: TxId) -> TransactionHash {
     tx_hash
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "app-runner"))]
 pub(crate) mod test_support {
     use super::*;
     use cml_chain::{

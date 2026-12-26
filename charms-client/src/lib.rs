@@ -1531,29 +1531,37 @@ pub fn beamed_out_to_hash(spell: &NormalizedSpell, i: u32) -> Option<&B32> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::bitcoin_tx::LitecoinTx;
+    #[cfg(feature = "app-runner")]
     use crate::bitcoin_tx::{
-        BitcoinTx, LitecoinTx,
+        BitcoinTx,
         test_support::{proven_v16_tx, spending},
     };
+    #[cfg(feature = "app-runner")]
     use crate::cardano_tx::test_support::plain_token_transfer;
-    use crate::scrolls::{
-        coinbase_utxo_id, scrolls_p2pkh_script_pubkey, scrolls_p2tr_script_pubkey,
-    };
+    #[cfg(feature = "app-runner")]
+    use crate::scrolls::coinbase_utxo_id;
+    use crate::scrolls::{scrolls_p2pkh_script_pubkey, scrolls_p2tr_script_pubkey};
     use crate::tx::{
         EnchantedTx,
         test_falcon::{self, attest},
     };
     use crate::{BeamSource, NormalizedSpell};
+    #[cfg(feature = "app-runner")]
+    use bitcoin::{hashes::Hash, secp256k1::Message};
     use bitcoin::{
         CompressedPublicKey,
-        hashes::Hash,
-        secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey},
+        secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey},
     };
-    use charms_data::{App, AppSignature, Data, NativeOutput, TxId, UtxoId, VersionedApp, util};
+    #[cfg(feature = "app-runner")]
+    use charms_data::AppSignature;
+    use charms_data::{App, Data, NativeOutput, TxId, UtxoId, VersionedApp, util};
+    #[cfg(feature = "app-runner")]
     use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
     use std::str::FromStr;
     use test_strategy::proptest;
 
+    #[cfg(feature = "app-runner")]
     fn prover_input(spell: NormalizedSpell, prev_txs: Vec<Tx>) -> SpellProverInput {
         SpellProverInput {
             self_spell_vk: [0; 32],
@@ -1571,6 +1579,7 @@ mod test {
     fn dummy() {}
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn an_ethereum_prev_tx_is_not_a_verified_spell() {
         let mut salt = [0u8; 32];
         salt[31] = 7;
@@ -2480,6 +2489,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn coinbase_hosted_dogecoin_scroll_outputs_use_p2pkh_and_declared_chain() {
         let first_input = coinbase_utxo_id(5_000_000);
         let key = scrolls_ecdsa_key(0x42);
@@ -2504,6 +2514,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn coinbase_hosted_scroll_outputs_use_the_declared_chain() {
         let first_input = coinbase_utxo_id(840_000);
         let key = scrolls_key(0x42);
@@ -2528,6 +2539,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn coinbase_hosted_spell_needs_no_prev_tx_for_its_only_input() {
         let mut spell = NormalizedSpell::default();
         spell.tx.ins = Some(vec![coinbase_utxo_id(840_000)]);
@@ -2563,6 +2575,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn duplicate_prev_txs_are_rejected() {
         let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
         let mut spell = NormalizedSpell::default();
@@ -2705,6 +2718,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_coinbase_hosted_spell_needs_exactly_the_prev_txs_of_its_references() {
         let ref_tx = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
         let unrelated = Tx::try_from(SAMPLE_CARDANO_TX_HEX).unwrap();
@@ -2745,6 +2759,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_reference_may_come_from_a_transaction_no_input_spends() {
         let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
         let mut ref_inner = match &host {
@@ -2765,6 +2780,7 @@ app_public_inputs: {}
     }
 
     /// Spends output 0 of `prev`, which holds 100 `app` tokens, into one output.
+    #[cfg(feature = "app-runner")]
     fn token_spend(
         app: &App,
         prev: &Tx,
@@ -2786,6 +2802,7 @@ app_public_inputs: {}
 
     /// A v16 Bitcoin transaction, proven under spell VK `[0; 32]`, whose output 0 holds 100
     /// `app` tokens and whose spell has no `versioned_apps`.
+    #[cfg(feature = "app-runner")]
     fn v16_bitcoin_tokens(app: &App) -> Tx {
         let mut carried = NormalizedSpell::default();
         carried.app_public_inputs.insert(app.clone(), Data::empty());
@@ -2801,6 +2818,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn trusted_pins_verify_v16_prev_txs_under_the_pinned_key_without_an_attestation() {
         let input = token_spend(&an_app(), &v16_bitcoin_tokens(&an_app()), None, None);
         let pins = test_falcon::pins();
@@ -2820,6 +2838,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn trusted_pins_still_verify_a_supplied_attestation() {
         let mut input = token_spend(&an_app(), &v16_bitcoin_tokens(&an_app()), None, None);
         let pins = VerificationPins {
@@ -2844,6 +2863,7 @@ app_public_inputs: {}
 
     /// A Wasm module whose `_start` accepts every transaction and whose `__app_version` returns
     /// `version`.
+    #[cfg(feature = "app-runner")]
     fn versioned_wasm(version: u8) -> Vec<u8> {
         assert!(version < 0x40, "one-byte SLEB128 immediate");
         [
@@ -2867,6 +2887,7 @@ app_public_inputs: {}
 
     /// A `TOKEN` app whose `vk` hashes the BIP-340 key with secret `[seed; 32]`, its binary at
     /// `version`, and the `app_input` carrying that binary signed by the key.
+    #[cfg(feature = "app-runner")]
     fn signed_token(seed: u8, version: u8) -> (App, VersionedApp, AppInput) {
         let secp = Secp256k1::new();
         let keypair = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
@@ -2900,6 +2921,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn tokens_from_a_plain_cardano_transfer_take_a_signed_version() {
         let (app, version, app_input) = signed_token(0x33, 3);
         let prev = Tx::Cardano(plain_token_transfer(&app, 100));
@@ -2916,6 +2938,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_version_declared_after_a_plain_cardano_transfer_must_run_its_signed_binary() {
         let (app, version, app_input) = signed_token(0x33, 3);
         let prev = Tx::Cardano(plain_token_transfer(&app, 100));
@@ -2950,6 +2973,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn a_verified_spell_that_kept_the_app_simple_still_rejects_a_version_declaration() {
         let (app, version, app_input) = signed_token(0x33, 3);
         let prev = v16_bitcoin_tokens(&app);
@@ -2998,6 +3022,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn non_beam_prev_txs_must_match_host_chain_and_scroll_chain_cannot_mismatch() {
         let btc = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
         let ltc_inner = match &btc {
@@ -3062,6 +3087,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn cross_chain_v16_proof_is_rejected_as_direct_prev_tx_and_as_beam_source() {
         let app = an_app();
         let pins = test_falcon::pins();
@@ -3166,6 +3192,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn beaming_a_scroll_output_is_rejected_while_beaming_a_separate_token_output_is_allowed() {
         let app = an_app();
         let prev = v16_bitcoin_tokens(&app);
@@ -3242,6 +3269,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn is_correct_with_pins_rejects_missing_v16_pubkey_attestation_even_for_plain_prev_txs() {
         let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
         let mut spell = NormalizedSpell::default();
@@ -3262,6 +3290,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn app_input_none_rejects_non_empty_app_public_inputs() {
         let app = an_app();
         let prev = v16_bitcoin_tokens(&app);
@@ -3284,6 +3313,7 @@ app_public_inputs: {}
     }
 
     #[test]
+    #[cfg(feature = "app-runner")]
     fn zero_in_zero_out_versioned_app_cannot_forge_version_pin_via_fast_path() {
         let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
         let pins = attesting_pins();
