@@ -617,7 +617,10 @@ fn cmp_cbor_value(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
         (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
-        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+        (Value::Float(a), Value::Float(b)) => {
+            let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+            norm(*a).total_cmp(&norm(*b))
+        }
         (Value::Text(a), Value::Text(b)) => a.cmp(b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         (Value::Null, Value::Null) => Ordering::Equal,
@@ -944,14 +947,22 @@ mod tests {
         let pos_nan = Data(Value::Float(f64::NAN));
         let payload_nan = Data(Value::Float(f64::from_bits(0x7ff8_0000_0000_0001)));
 
+        // -0.0 and +0.0 compare equal across Eq, Ord, PartialOrd, and BTreeMap keys.
+        assert_eq!(neg_zero, pos_zero);
+        assert_eq!(neg_zero.cmp(&pos_zero), Ordering::Equal);
+        assert_eq!(pos_zero.cmp(&neg_zero), Ordering::Equal);
+        assert_eq!(neg_zero.partial_cmp(&pos_zero), Some(Ordering::Equal));
+        let mut map = BTreeMap::new();
+        map.insert(&neg_zero, 1usize);
+        assert_eq!(map.get(&pos_zero), Some(&1usize));
+
         let values = vec![
             Data(Value::Integer((-1).into())),
             Data(Value::Integer(0.into())),
             Data(Value::Bytes(vec![1])),
             neg_nan.clone(),
             neg_inf,
-            neg_zero,
-            pos_zero,
+            pos_zero.clone(),
             one,
             pos_inf,
             pos_nan.clone(),
@@ -982,10 +993,15 @@ mod tests {
                 assert_eq!(b.cmp(a), expected.reverse());
             }
         }
+        // Ordering against every element is identical for -0.0 and +0.0.
+        for v in &values {
+            assert_eq!(neg_zero.cmp(v), pos_zero.cmp(v));
+            assert_eq!(v.cmp(&neg_zero), v.cmp(&pos_zero));
+        }
     }
 
     #[test]
-    fn nft_state_preserved_handles_nan_float_data() {
+    fn nft_state_preserved_handles_nan_and_signed_zero_float_data() {
         let app = App {
             tag: NFT,
             identity: B32([1; 32]),
@@ -1020,6 +1036,21 @@ mod tests {
             app_public_inputs: BTreeMap::new(),
         };
         assert!(!nft_state_preserved(&app, &tx_changed));
+
+        // -0.0 input state and +0.0 output state still preserve NFT state for simple transfers.
+        let in_neg_zero = Charms::from([(app.clone(), Data(Value::Float(-0.0)))]);
+        let out_pos_zero = Charms::from([(app.clone(), Data(Value::Float(0.0)))]);
+        let tx_signed_zero = Transaction {
+            ins: vec![(UtxoId(TxId([4; 32]), 0), in_neg_zero)],
+            refs: vec![],
+            outs: vec![out_pos_zero],
+            coin_ins: None,
+            coin_outs: None,
+            prev_txs: BTreeMap::new(),
+            app_public_inputs: BTreeMap::new(),
+        };
+        assert!(nft_state_preserved(&app, &tx_signed_zero));
+        assert!(is_simple_transfer(&app, &tx_signed_zero));
     }
 }
 
