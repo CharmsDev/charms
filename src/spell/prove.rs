@@ -255,19 +255,21 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
         let spell_vk = self.spell_vk()?;
         input.self_spell_vk = spell_vk;
         let pins = self.verification_pins();
-        if input.v16_pubkey_attestation.is_none() {
-            if pins.v16_falcon_pubkey.is_some() {
-                ensure!(
-                    is_correct_with_trusted_pins(&input, &pins)?,
-                    "the spell's Scrolls outputs have no key attestations"
-                );
-            }
+        if input.v16_pubkey_attestation.is_none() && pins.v16_falcon_pubkey.is_some() {
+            ensure!(
+                is_correct_with_trusted_pins(&input, &pins)?,
+                "the spell's Scrolls outputs have no key attestations"
+            );
             input.v16_pubkey_attestation = Some(self.v16_pubkey_attestation().await?);
+        } else {
+            if input.v16_pubkey_attestation.is_none() {
+                input.v16_pubkey_attestation = Some(self.v16_pubkey_attestation().await?);
+            }
+            ensure!(
+                is_correct_with_pins(&input, &pins)?,
+                "the spell's Scrolls outputs have no key attestations"
+            );
         }
-        ensure!(
-            is_correct_with_pins(&input, &pins)?,
-            "the spell's Scrolls outputs have no key attestations"
-        );
         let falcon_pubkey = attested_pins(&pins, &spell_vk, input.v16_pubkey_attestation.as_ref())?
             .v16_falcon_pubkey;
 
@@ -700,6 +702,67 @@ mod tests {
         spell.tx.ins = Some(vec![UtxoId(TxId([7; 32]), 0)]);
         prover.prove(input(spell, vec![prev])).await.unwrap_err();
         assert!(prover.transport.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pinned_preflight_still_rejects_mismatched_or_invalid_attestation_before_run() {
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(funding_tx()));
+
+        let mismatched_pins = V16DeploymentPins {
+            v16_falcon_pubkey: Some(vec![0xaa; falcon_keypair().1.len()]),
+            ..pins()
+        };
+        let mismatched = TeeVmSpellProver::new(
+            FakeTeeVm::new(mismatched_pins.teevm_canister_id()),
+            mismatched_pins,
+        )
+        .with_test_attestation_key(falcon_keypair().1.clone());
+        let err = mismatched
+            .prove(input(plain_spell(&prev), vec![prev.clone()]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("attested V16_FALCON_PUBKEY differs from the pinned key"),
+            "{err}"
+        );
+        assert_eq!(
+            mismatched
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["public_keys"]
+        );
+
+        let wrong_att_key = TeeVmSpellProver::new(
+            FakeTeeVm::new(pins().teevm_canister_id()),
+            pins(),
+        )
+        .with_test_attestation_key(vec![0xbb; falcon_keypair().1.len()]);
+        let err = wrong_att_key
+            .prove(input(plain_spell(&prev), vec![prev]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid V16_FALCON_PUBKEY attestation"),
+            "{err}"
+        );
+        assert_eq!(
+            wrong_att_key
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["public_keys"]
+        );
     }
 
     #[test]
