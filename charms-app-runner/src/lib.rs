@@ -1735,6 +1735,105 @@ mod tests {
     }
 
     #[test]
+    fn fd_write_and_fd_read_fail_before_side_effects_when_out_of_fuel() {
+        let runner = AppRunner::new(true);
+        let sentinel_u32 = 0xDEAD_BEEFu32;
+        let sentinel_bytes = [0x55u8; 32];
+
+        let run_low_fuel = |wasm: &[u8], stdin: Vec<u8>, fuel: u64| {
+            let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let state = HostState {
+                stdin,
+                stdin_pos: 0,
+                stderr: Box::new(SharedBuffer(stderr_buf.clone())),
+                stderr_remaining: MAX_STDERR_BYTES,
+                stream: random_stream([0u8; 32]),
+            };
+            let mut store = Store::new(&runner.engine, state);
+            store.set_fuel(fuel).unwrap();
+            let mut linker = Linker::new(&runner.engine);
+            linker
+                .func_wrap("wasi_snapshot_preview1", "fd_write", fd_write)
+                .unwrap();
+            linker
+                .func_wrap("wasi_snapshot_preview1", "fd_read", fd_read)
+                .unwrap();
+            #[cfg(feature = "validate")]
+            let module = Module::new(&runner.engine, wasm).unwrap();
+            #[cfg(not(feature = "validate"))]
+            let module = unsafe { Module::new_unchecked(&runner.engine, wasm) }.unwrap();
+            let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
+            let main_func = instance.get_func(&store, "_start").unwrap();
+            let err = main_func
+                .typed::<(), ()>(&store)
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap_err()
+                .to_string();
+            let mem = instance
+                .get_memory(&store, "memory")
+                .unwrap()
+                .data(&store)
+                .to_vec();
+            let stdin_pos = store.data().stdin_pos;
+            let captured_stderr = stderr_buf.lock().unwrap().clone();
+            (err, mem, stdin_pos, captured_stderr)
+        };
+
+        let mut iov32 = Vec::new();
+        push_iovec(&mut iov32, 128, 32);
+
+        // fd_write: enough fuel to reach fd_write, not enough for 1 + 32 host fuel.
+        let write_wasm = build_fd_call_module(
+            "fd_write",
+            1,
+            &[
+                (0, &iov32),
+                (64, &sentinel_u32.to_le_bytes()),
+                (128, &[0xABu8; 32]),
+            ],
+            2,
+            0,
+            1,
+            64,
+            None,
+        );
+        let (full_write_cycles, _, _) =
+            run_with_capture(&runner, &write_wasm, &Data::empty(), &Data::empty()).unwrap();
+        let (err, mem, stdin_pos, stderr) =
+            run_low_fuel(&write_wasm, b"unused".to_vec(), full_write_cycles - 1);
+        assert!(err.contains("insufficient fuel"), "{err}");
+        assert!(stderr.is_empty());
+        assert_eq!(read_u32_le(&mem, 64), sentinel_u32);
+        assert_eq!(stdin_pos, 0);
+
+        // fd_read: enough fuel to reach fd_read, not enough for 1 + 32 host fuel.
+        let read_wasm = build_fd_call_module(
+            "fd_read",
+            1,
+            &[
+                (0, &iov32),
+                (64, &sentinel_u32.to_le_bytes()),
+                (128, &sentinel_bytes),
+            ],
+            0,
+            0,
+            1,
+            64,
+            None,
+        );
+        let (full_read_cycles, _, _) =
+            run_with_capture(&runner, &read_wasm, &Data::empty(), &Data::empty()).unwrap();
+        let (err, mem, stdin_pos, stderr) =
+            run_low_fuel(&read_wasm, vec![0xCCu8; 64], full_read_cycles - 1);
+        assert!(err.contains("insufficient fuel"), "{err}");
+        assert!(stderr.is_empty());
+        assert_eq!(read_u32_le(&mem, 64), sentinel_u32);
+        assert_eq!(&mem[128..160], &sentinel_bytes);
+        assert_eq!(stdin_pos, 0);
+    }
+
+    #[test]
     fn environ_sizes_get_and_environ_get_validate_bounds_and_return_zero() {
         let runner = AppRunner::new(false);
         let empty = Data::empty();
