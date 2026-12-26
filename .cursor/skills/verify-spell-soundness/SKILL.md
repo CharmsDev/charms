@@ -13,7 +13,7 @@ description: "Formally verify Charms core ZK spell soundness (`charms_client::is
 
 ## Coverage record
 
-- **Sync commit:** `c0674c80e4a152b7d8b9a0734e73afb69bd707e5`
+- **Sync commit:** `b07ee781fe64b879682b62743436fa4f773da8ba`
 - **Model:** `.cursor/skills/verify-spell-soundness/spec/SpellSoundness.tla`
 - **Config:** `.cursor/skills/verify-spell-soundness/spec/SpellSoundness.cfg`
 - **Runner:** `.cursor/skills/verify-spell-soundness/scripts/check-spell-soundness`
@@ -35,7 +35,7 @@ Covered files and functions:
 Check both the diff since the sync commit and any uncommitted edits:
 
 ```bash
-git diff --name-only c0674c80e4a152b7d8b9a0734e73afb69bd707e5 -- \
+git diff --name-only b07ee781fe64b879682b62743436fa4f773da8ba -- \
   guests/charms-spell-checker/src/lib.rs \
   charms-client/src/lib.rs \
   charms-client/src/bitcoin_tx.rs \
@@ -76,14 +76,14 @@ Use this table to keep `spec/SpellSoundness.tla` faithful to the Rust implementa
 | `ProvenFinal` | `beaming_txs_have_finality_proofs_with_pins` (`by_txid`, last match) in `charms-client/src/lib.rs`; `BitcoinTx::proven_final` (`bitcoin_tx.rs`) and `LitecoinCarried::proven_final` (`litecoin_tx.rs`) |
 | `PrevVersionsConsistent` | `check_prev_versioned_apps_consistency` in `charms-client/src/lib.rs` |
 | `InputVersionContinuity` | `check_app_version_continuity` in `charms-client/src/lib.rs` |
-| `InputVersionChanged` | `collect_version_changed_apps` in `charms-client/src/lib.rs` |
+| `InputPinned` / `InputVersionChanged` / `SingleInputVersionChanged` / `DualInputVersionChanged` | `collect_version_changed_apps_with_plain_cardano` (`collect_version_changed_apps`) in `charms-client/src/lib.rs` |
 | `CanRunValidBinary` | `AppRunner::verify_app_binary` in `charms-app-runner/src/lib.rs` (verifier acceptance/execution only; kept separate from specification-level `WitnessBinaryValid`) |
 | `AppExecutionOutcome` | `authorize_version_changes` and `match app_input` in `charms-client/src/lib.rs`; `AppRunner::run_all` in `charms-app-runner/src/lib.rs`; `is_simple_transfer` in `charms-data/src/lib.rs` |
 | `DirectSpendSpell`, `BeamOutSpell`, `ScrollsSpendSpell`, `BeamClaimSpell`, `DualInputSpendSpell` | `charms_spell_checker::process` -> `charms_client::is_correct_with_pins` (`well_formed`, `ensure_no_orphan_versioned_apps`, `check_input_apps_are_referenced`, `to_tx`, and the guards above) |
 
 ## Properties and baseline
 
-The checker verifies 9 safety invariants plus `TypeOK` and deadlock freedom across all reachable 1- and 2-transaction histories (`MaxSteps = 2`, 11,138 distinct states, 36,698 generated states):
+The checker verifies 9 safety invariants plus `TypeOK` and deadlock freedom across all reachable 1- and 2-transaction histories (`MaxSteps = 2`, 8,017 distinct states, 24,497 generated states):
 
 | Invariant | Plain-language rule | Status |
 | --- | --- | --- |
@@ -95,15 +95,8 @@ The checker verifies 9 safety invariants plus `TypeOK` and deadlock freedom acro
 | `PrevTxResolutionConsistent` | `hosting_tx` (first match) and `prev_spells`/`by_txid` (last match) must resolve the host `TxId` to the same `Tx` variant. | PASS |
 | `BeamingSoundness` | Beamed-out outputs cannot be spent directly on the source chain, can only be claimed once from a `proven_final` source matching its true chain onto a genuinely unenchanted placeholder UTXO. | PASS |
 | `NoBeamedScrollOutput` | An output index cannot appear in both `tx.scrolls` and `tx.beamed_outs`. | PASS |
-| `NoUncheckedPublicInput` | Every accepted spell committing a non-empty `app_public_inputs[app]` payload must have executed that app's contract. | **FAIL (pre-existing finding)** |
-| `NoUnauthenticatedVersionPin` | Every `(vk, version, wasm_hash)` committed in `spell.versioned_apps` must be authenticated by executing a verified binary in this spell or inherited unchanged from an authenticated spent charm. | **FAIL (pre-existing finding)** |
-
-### Remaining known findings
-
-Do **not** weaken any invariant to silence these. Each finding below matches a real acceptance path in `charms_client::is_correct_with_pins`:
-
-1. **`NoUncheckedPublicInput` (`charms-client/src/lib.rs`):** When `app_input` is `None`, `is_correct_inner` checks only `is_simple_transfer(app, &charms_tx)` and omits `x.is_empty()` (unlike `AppRunner::run_all` when `app_input` is `Some`). A prover can commit arbitrary non-empty `app_public_inputs[app]` into a valid proof without running the contract.
-2. **`NoUnauthenticatedVersionPin` (`charms-client/src/lib.rs`, `charms-data/src/lib.rs`):** A 0-in/0-out `TOKEN` (or `NFT`) app listed in `app_public_inputs` passes `ensure_no_orphan_versioned_apps` and satisfies `is_simple_transfer` (`0 == 0`) with no spent charms to constrain it. Under both `app_input = None` and `app_input = Some(empty)`, `is_correct_inner` commits an arbitrary unsigned `(vk, version, wasm_hash)` into `spell.versioned_apps`, recreating the `check_prev_versioned_apps_consistency` poisoning vector `ensure_no_orphan_versioned_apps` was built to block.
+| `NoUncheckedPublicInput` | Every accepted spell committing a non-empty `app_public_inputs[app]` payload must have executed that app's contract. | PASS |
+| `NoUnauthenticatedVersionPin` | Every `(vk, version, wasm_hash)` committed in `spell.versioned_apps` must be authenticated by executing a verified binary in this spell or inherited unchanged from an authenticated spent charm. | PASS |
 
 ## Triage: real bug vs. modeling error
 
@@ -138,5 +131,5 @@ When a code change intentionally alters covered functions (for example, adding a
 
 - Cardano `CardanoTx::virtual_spell`, Plutus policies, and `permutation` indexing (`charms-client/src/cardano_tx.rs`).
 - Ethereum `EthereumTx::accept_native`, `ensure_ethereum_prev_txs_admissible`, `CharmsApply.sol`, and CBOR framing (`CborWellFormed.sol`, `SpellCodec.sol`).
-- `NFT` multiset semantics beyond `TOKEN` simple-transfer symmetry, multi-`vk` shared-app binaries, `tx.refs` txid resolution, `well_formed` off-by-one `utxo_index <= num_tx_outs` panic bound, and `u64` overflow in `sum_token_amount` if compiled without `overflow-checks = true`.
+- `NFT` multiset semantics beyond `TOKEN` simple-transfer symmetry, multi-`vk` shared-app binaries, `tx.refs` txid resolution, and `well_formed` off-by-one `utxo_index <= num_tx_outs` panic bound.
 - Host-side CLI/prover validation (`src/spell/validate.rs`, `src/spell/prove_spell_tx.rs`) and ICP canisters (`scrolls/`).
