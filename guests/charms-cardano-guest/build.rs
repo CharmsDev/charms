@@ -14,9 +14,18 @@ const COMPILED: &[&str] = &[
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    let default_pins = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../charms-verifier/v16-mainnet-pins.json")
+        .into_os_string()
+        .into_string()
+        .expect("default pins path is valid UTF-8");
     let pins = V16DeploymentPins::from_env(|name| {
         println!("cargo:rerun-if-env-changed={name}");
-        let value = env::var(name).ok();
+        let value = match env::var(name) {
+            Ok(v) => Some(v),
+            Err(env::VarError::NotPresent) => (name == PINS_FILE_ENV).then(|| default_pins.clone()),
+            Err(env::VarError::NotUnicode(_)) => panic!("{name} is not valid UTF-8"),
+        };
         if let Some(path) = value.as_ref().filter(|_| name == PINS_FILE_ENV) {
             println!("cargo:rerun-if-changed={path}");
         }

@@ -1,0 +1,120 @@
+{
+  "preamble": {
+    "title": "charms/cardano",
+    "description": "Charms v16 Plutus V3 validators for Cardano CNTs, Scrolls spends, and pre-v16 migration retirement",
+    "version": "16.0.0",
+    "plutusVersion": "v3",
+    "compiler": {
+      "name": "Aiken",
+      "version": "v1.1.24+bacbeb3"
+    },
+    "license": "MIT"
+  },
+  "validators": [
+    {
+      "title": "pre_v16_burn.pre_v16_burn.spend",
+      "datum": {
+        "title": "_datum",
+        "schema": {
+          "$ref": "#/definitions/Data"
+        }
+      },
+      "redeemer": {
+        "title": "_redeemer",
+        "schema": {
+          "$ref": "#/definitions/Data"
+        }
+      },
+      "compiledCode": "587601010029800aba2aba1aab9eaab9dab9a48888966002646465300130053754003300700398038012444b30013370e9001001c4c8cc892818058009805980600098049baa0048acc004cdc3a40000071324a06eb8c028c024dd5002459007200e18031803800980300098019baa0068a4d13656400401",
+      "hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313"
+    },
+    {
+      "title": "pre_v16_burn.pre_v16_burn.mint",
+      "redeemer": {
+        "title": "_redeemer",
+        "schema": {
+          "$ref": "#/definitions/Data"
+        }
+      },
+      "compiledCode": "587601010029800aba2aba1aab9eaab9dab9a48888966002646465300130053754003300700398038012444b30013370e9001001c4c8cc892818058009805980600098049baa0048acc004cdc3a40000071324a06eb8c028c024dd5002459007200e18031803800980300098019baa0068a4d13656400401",
+      "hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313"
+    },
+    {
+      "title": "pre_v16_burn.pre_v16_burn.else",
+      "redeemer": {
+        "schema": {}
+      },
+      "compiledCode": "587601010029800aba2aba1aab9eaab9dab9a48888966002646465300130053754003300700398038012444b30013370e9001001c4c8cc892818058009805980600098049baa0048acc004cdc3a40000071324a06eb8c028c024dd5002459007200e18031803800980300098019baa0068a4d13656400401",
+      "hash": "0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313"
+    },
+    {
+      "title": "v16_charms.v16_charms.mint",
+      "redeemer": {
+        "title": "_redeemer",
+        "schema": {
+          "$ref": "#/definitions/Data"
+        }
+      },
+      "parameters": [
+        {
+          "title": "_app_vk",
+          "schema": {
+            "$ref": "#/definitions/ByteArray"
+          }
+        }
+      ],
+      "compiledCode": "590110010100229800aba2aba1aab9faab9eaab9dab9a9bae00248888889660026464653001300637540032232330010010032259800800c528456600266e3cdd71806800801c528c4cc008008c03800500920189180518059805980598059805980598059805800cc02400e6012004911112cc004cdc3a400000b1323300537586008601a6ea800d2211ce4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa500375c601c60186ea801a2b30013370e9001002c4c8cc88cc01cdd6180318079baa00548811ce4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa500300f001300f3010001300c375400d164028805060106012002601000260086ea802229344d95900201",
+      "hash": "32781b4d739a335d3f511f6d60edb1afacd366ddd412733514e6d86d"
+    },
+    {
+      "title": "v16_charms.v16_charms.spend",
+      "datum": {
+        "title": "_datum",
+        "schema": {
+          "$ref": "#/definitions/Data"
+        }
+      },
+      "redeemer": {
+        "title": "_redeemer",
+        "schema": {
+          "$ref": "#/definitions/Data"
+        }
+      },
+      "parameters": [
+        {
+          "title": "_app_vk",
+          "schema": {
+            "$ref": "#/definitions/ByteArray"
+          }
+        }
+      ],
+      "compiledCode": "590110010100229800aba2aba1aab9faab9eaab9dab9a9bae00248888889660026464653001300637540032232330010010032259800800c528456600266e3cdd71806800801c528c4cc008008c03800500920189180518059805980598059805980598059805800cc02400e6012004911112cc004cdc3a400000b1323300537586008601a6ea800d2211ce4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa500375c601c60186ea801a2b30013370e9001002c4c8cc88cc01cdd6180318079baa00548811ce4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa500300f001300f3010001300c375400d164028805060106012002601000260086ea802229344d95900201",
+      "hash": "32781b4d739a335d3f511f6d60edb1afacd366ddd412733514e6d86d"
+    },
+    {
+      "title": "v16_charms.v16_charms.else",
+      "redeemer": {
+        "schema": {}
+      },
+      "parameters": [
+        {
+          "title": "_app_vk",
+          "schema": {
+            "$ref": "#/definitions/ByteArray"
+          }
+        }
+      ],
+      "compiledCode": "590110010100229800aba2aba1aab9faab9eaab9dab9a9bae00248888889660026464653001300637540032232330010010032259800800c528456600266e3cdd71806800801c528c4cc008008c03800500920189180518059805980598059805980598059805800cc02400e6012004911112cc004cdc3a400000b1323300537586008601a6ea800d2211ce4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa500375c601c60186ea801a2b30013370e9001002c4c8cc88cc01cdd6180318079baa00548811ce4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa500300f001300f3010001300c375400d164028805060106012002601000260086ea802229344d95900201",
+      "hash": "32781b4d739a335d3f511f6d60edb1afacd366ddd412733514e6d86d"
+    }
+  ],
+  "definitions": {
+    "ByteArray": {
+      "dataType": "bytes"
+    },
+    "Data": {
+      "title": "Data",
+      "description": "Any Plutus data."
+    }
+  }
+}

@@ -67,8 +67,37 @@ mod tests {
 
     #[test]
     fn the_compiled_deployment_pins_are_the_pins_the_build_environment_set() {
-        let set = V16DeploymentPins::from_env(|name| std::env::var(name).ok()).unwrap();
+        let default_pins = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("v16-mainnet-pins.json")
+            .into_os_string()
+            .into_string()
+            .expect("default pins path is valid UTF-8");
+        let set = V16DeploymentPins::from_env(|name| match std::env::var(name) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => {
+                (name == charms_client::pins::PINS_FILE_ENV).then(|| default_pins.clone())
+            }
+            Err(std::env::VarError::NotUnicode(_)) => panic!("{name} is not valid UTF-8"),
+        })
+        .unwrap();
         assert_eq!(compiled_deployment_pins(), set);
+    }
+
+    #[test]
+    fn the_default_build_embeds_the_production_mainnet_pins() {
+        if std::env::var_os(charms_client::pins::PINS_FILE_ENV).is_some()
+            || std::env::vars_os().any(|(k, _)| {
+                k.to_string_lossy()
+                    .starts_with(charms_client::pins::PIN_ENV_PREFIX)
+            })
+        {
+            return;
+        }
+        let mainnet = V16DeploymentPins::from_json(include_str!("../v16-mainnet-pins.json"))
+            .expect("committed v16-mainnet-pins.json must be valid");
+        assert_eq!(compiled_deployment_pins(), mainnet);
+        assert_ne!(SPELL_VK, [0; 32]);
+        assert!(V16_FALCON_PUBKEY.is_some());
     }
 
     #[test]
@@ -277,7 +306,8 @@ mod tests {
         let spell_vk = [7; 32];
         let mut rng = ChaCha20Rng::seed_from_u64(16);
         let (secret_key, public_key) = keygen_falcon_1024(&mut rng);
-        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, tx::Chain::Ethereum, &spell);
+        let public_values =
+            to_serialized_pv(CURRENT_VERSION, &spell_vk, tx::Chain::Ethereum, &spell);
         let falcon_proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
         let proof = [vec![0; 64], falcon_proof].concat();
         let record = record_with_proof(&spell, proof, 1, [0x33; 20], spell_vk).unwrap();

@@ -17,3 +17,6 @@ source = "github"
 
 [config.default]
 cardano_vkey_hash = { bytes = "00000000000000000000000000000000000000000000000000000000", encoding = "hex" }
+
+[config.mainnet]
+cardano_vkey_hash = { bytes = "e4adaf9d30d0c641824d9dbb2ae11218b82bdd75447de90f557f1fa5", encoding = "hex" }
