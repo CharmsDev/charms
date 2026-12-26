@@ -5827,9 +5827,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teevm-core"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e343f6af2895cecd1cb7d04078c548056473e9c4b401080c6b543d2cfbeeaab"
+checksum = "2a6b5ce92bc0c6c2fa9f0986c038bff9c838dc35660cb04d718e0cfb91c7d2bf"
 dependencies = [
  "blake3",
  "fn-dsa",
@@ -5840,9 +5840,9 @@ dependencies = [
 
 [[package]]
 name = "teevm-hedge"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee3d30edfc44a3b1f753b2ea9c68d6312589c6803b9ba64953ea676a69ba620d"
+checksum = "b9e772ef37c7ab6a5062931e180676b562fd6449f508a6dcbbe9420429a78bee"
 dependencies = [
  "blake3",
  "candid",

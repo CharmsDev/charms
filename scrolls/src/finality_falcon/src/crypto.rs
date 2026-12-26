@@ -274,7 +274,7 @@ mod tests {
         assert!(manifest.lines().any(|line| {
             let trimmed = line.trim();
             trimmed.starts_with("teevm-hedge ")
-                && trimmed.contains("version = \"0.4.0\"")
+                && trimmed.contains("version = \"0.4.1\"")
                 && !trimmed.contains("git =")
         }));
 
@@ -291,7 +291,7 @@ mod tests {
         assert!(
             hedge_packages[0]
                 .lines()
-                .any(|l| l.trim() == "version = \"0.4.0\"")
+                .any(|l| l.trim() == "version = \"0.4.1\"")
         );
         assert!(
             hedge_packages[0].lines().any(|l| l.trim()
@@ -299,7 +299,7 @@ mod tests {
         );
         assert!(hedge_packages[0].lines().any(|l| {
             l.trim()
-                == "checksum = \"ee3d30edfc44a3b1f753b2ea9c68d6312589c6803b9ba64953ea676a69ba620d\""
+                == "checksum = \"b9e772ef37c7ab6a5062931e180676b562fd6449f508a6dcbbe9420429a78bee\""
         }));
     }
 }
