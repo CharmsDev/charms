@@ -14,7 +14,7 @@ use mithril_common::{
     },
     messages::{CardanoTransactionsProofsMessage, CertificateMessage},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Mithril network name this canister accepts on a certificate.
 pub const MITHRIL_NETWORK: &str = "mainnet";
@@ -23,6 +23,8 @@ pub const MITHRIL_GENESIS_VK: [u8; 32] =
     hex!("bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0");
 /// Blocks a certified transaction must sit below the certificate's latest block.
 pub const MIN_CARDANO_FINALITY_DEPTH: u64 = 180;
+/// Current schema version for persisted [`VerifiedChain`] snapshots.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
 /// Decodes a Mithril `genesis.vkey` file: the hex of a JSON array of the key bytes.
 #[cfg(test)]
@@ -44,11 +46,30 @@ pub fn parse_transactions_proof(json: &str) -> anyhow::Result<CardanoTransaction
 }
 
 /// What a successor or a transaction proof needs from a verified certificate.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VerifiedCertificate {
     epoch: Epoch,
     aggregate_verification_key: ProtocolAggregateVerificationKeyForConcatenation,
     protocol_parameters: ProtocolParameters,
     protocol_message: ProtocolMessage,
+}
+
+#[derive(Serialize)]
+struct VerifiedChainSnapshotRef<'a> {
+    schema_version: u32,
+    genesis_vk: [u8; 32],
+    network: &'a str,
+    certificates: &'a BTreeMap<String, VerifiedCertificate>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifiedChainSnapshot {
+    schema_version: u32,
+    genesis_vk: [u8; 32],
+    network: String,
+    certificates: BTreeMap<String, VerifiedCertificate>,
 }
 
 /// Certificates of one Mithril network verified back to a genesis certificate signed with the
@@ -72,6 +93,78 @@ impl VerifiedChain {
     /// Whether this chain already holds a verified certificate with `certificate_hash`.
     pub fn contains(&self, certificate_hash: &str) -> bool {
         self.certificates.contains_key(certificate_hash)
+    }
+
+    /// Number of verified certificates currently cached across the two-epoch window.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.certificates.len()
+    }
+
+    /// Serializes this two-epoch chain snapshot with its schema version, `genesis_vk`, and `network`.
+    pub fn encode_snapshot_json(&self) -> anyhow::Result<Vec<u8>> {
+        let snapshot = VerifiedChainSnapshotRef {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            genesis_vk: self.genesis_vk,
+            network: &self.network,
+            certificates: &self.certificates,
+        };
+        serde_json::to_vec(&snapshot).context("failed to serialize VerifiedChain snapshot")
+    }
+
+    /// Deserializes and validates a persisted chain snapshot against the compiled `genesis_vk` and
+    /// `network`. Fails closed on schema mismatch, identity mismatch, or invariant violation.
+    pub fn decode_snapshot_json(
+        bytes: &[u8],
+        expected_genesis_vk: [u8; 32],
+        expected_network: &str,
+    ) -> anyhow::Result<Self> {
+        let snapshot: VerifiedChainSnapshot =
+            serde_json::from_slice(bytes).context("invalid VerifiedChain snapshot JSON")?;
+        ensure!(
+            snapshot.schema_version == SNAPSHOT_SCHEMA_VERSION,
+            "unsupported VerifiedChain snapshot schema version {}, expected {SNAPSHOT_SCHEMA_VERSION}",
+            snapshot.schema_version
+        );
+        ensure!(
+            snapshot.genesis_vk == expected_genesis_vk,
+            "VerifiedChain snapshot genesis_vk does not match compiled key"
+        );
+        ensure!(
+            snapshot.network == expected_network,
+            "VerifiedChain snapshot network {} does not match compiled network {expected_network}",
+            snapshot.network
+        );
+        let latest_epoch = snapshot.certificates.values().map(|c| c.epoch).max();
+        for (hash, cert) in &snapshot.certificates {
+            ensure!(
+                !hash.is_empty(),
+                "VerifiedChain snapshot contains an empty certificate hash"
+            );
+            let phi_f = cert.protocol_parameters.phi_f;
+            ensure!(
+                phi_f.is_finite() && (0.0..=1.0).contains(&phi_f),
+                "VerifiedChain snapshot contains invalid phi_f for certificate {hash}"
+            );
+            let signed_epoch = cert
+                .protocol_message
+                .get_message_part(&ProtocolMessagePartKey::CurrentEpoch);
+            ensure!(
+                signed_epoch.is_some_and(|epoch| *epoch == cert.epoch.to_string()),
+                "VerifiedChain snapshot epoch does not match signed protocol message for certificate {hash}"
+            );
+            if let Some(latest) = latest_epoch {
+                ensure!(
+                    !cert.epoch.has_gap_with(&latest),
+                    "VerifiedChain snapshot exceeds two-epoch window for certificate {hash}"
+                );
+            }
+        }
+        Ok(Self {
+            genesis_vk: snapshot.genesis_vk,
+            network: snapshot.network,
+            certificates: snapshot.certificates,
+        })
     }
 
     /// Verifies and keeps `certificates` in order: each must be a genesis certificate or chain to
@@ -582,5 +675,89 @@ pub(crate) mod tests {
         chain
             .verify_transaction(&tx_body_hash(), &f.proof, MIN_CARDANO_FINALITY_DEPTH)
             .unwrap();
+    }
+
+    #[test]
+    fn snapshot_json_roundtrips_and_rejects_invariant_violations() {
+        let f = fixture(MITHRIL_NETWORK, TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH);
+        let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+        chain.extend(&f.certificates).unwrap();
+
+        let bytes = chain.encode_snapshot_json().unwrap();
+        let restored =
+            VerifiedChain::decode_snapshot_json(&bytes, f.genesis_vk, MITHRIL_NETWORK).unwrap();
+        assert_eq!(restored.len(), 3);
+        restored
+            .verify_transaction(&tx_body_hash(), &f.proof, MIN_CARDANO_FINALITY_DEPTH)
+            .unwrap();
+
+        // Unknown top-level field is rejected (`deny_unknown_fields`).
+        let mut with_extra: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        with_extra["unexpected"] = serde_json::json!(true);
+        assert!(
+            VerifiedChain::decode_snapshot_json(
+                &serde_json::to_vec(&with_extra).unwrap(),
+                f.genesis_vk,
+                MITHRIL_NETWORK,
+            )
+            .is_err()
+        );
+
+        // Out-of-range `phi_f` is rejected before any `U8F24::from_num` conversion.
+        let mut bad_phi: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let first_hash = f.certificates[1].hash.clone();
+        bad_phi["certificates"][&first_hash]["protocol_parameters"]["phi_f"] =
+            serde_json::json!(500.0);
+        assert!(
+            VerifiedChain::decode_snapshot_json(
+                &serde_json::to_vec(&bad_phi).unwrap(),
+                f.genesis_vk,
+                MITHRIL_NETWORK,
+            )
+            .is_err()
+        );
+
+        // Certificate spanning >2 epochs is rejected.
+        let mut epoch_gap: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        epoch_gap["certificates"][&first_hash]["epoch"] = serde_json::json!(1);
+        epoch_gap["certificates"][&first_hash]["protocol_message"]["message_parts"]["current_epoch"] =
+            serde_json::json!("1");
+        assert!(
+            VerifiedChain::decode_snapshot_json(
+                &serde_json::to_vec(&epoch_gap).unwrap(),
+                f.genesis_vk,
+                MITHRIL_NETWORK,
+            )
+            .is_err()
+        );
+
+        // Mismatch between `epoch` and `protocol_message.current_epoch` is rejected.
+        let mut epoch_mismatch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        epoch_mismatch["certificates"][&first_hash]["protocol_message"]["message_parts"]["current_epoch"] =
+            serde_json::json!("999");
+        assert!(
+            VerifiedChain::decode_snapshot_json(
+                &serde_json::to_vec(&epoch_mismatch).unwrap(),
+                f.genesis_vk,
+                MITHRIL_NETWORK,
+            )
+            .is_err()
+        );
+
+        // Empty certificate hash key is rejected.
+        let mut empty_key: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = empty_key["certificates"][&first_hash].clone();
+        empty_key["certificates"]
+            .as_object_mut()
+            .unwrap()
+            .insert(String::new(), entry);
+        assert!(
+            VerifiedChain::decode_snapshot_json(
+                &serde_json::to_vec(&empty_key).unwrap(),
+                f.genesis_vk,
+                MITHRIL_NETWORK,
+            )
+            .is_err()
+        );
     }
 }

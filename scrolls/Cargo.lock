@@ -2620,6 +2620,7 @@ dependencies = [
  "hex",
  "hex-literal",
  "ic-cdk",
+ "ic-stable-structures",
  "mithril-common",
  "serde",
  "serde_bytes",
