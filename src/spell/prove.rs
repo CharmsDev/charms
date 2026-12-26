@@ -15,6 +15,7 @@ use charms_data::util;
 #[cfg(any(feature = "teevm", test))]
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-overrides"))]
 use serde_json::Value;
 use serde_with::{Bytes, serde_as};
 use std::{
@@ -115,13 +116,23 @@ pub fn clear_inputs_and_coins(mut norm_spell: NormalizedSpell) -> NormalizedSpel
     norm_spell
 }
 
-/// The pins this build was compiled with, overridden by `CHARMS_V16_PINS_FILE` and
-/// `CHARMS_V16_<FIELD>` at run time.
+/// The pins this build was compiled with.
+///
+/// With the `test-overrides` feature enabled, `CHARMS_V16_PINS_FILE` and
+/// `CHARMS_V16_<FIELD>` override the compiled pins at run time.
 pub fn deployment_pins() -> anyhow::Result<V16DeploymentPins> {
-    deployment_pins_from(|name| std::env::var(name).ok())
+    #[cfg(feature = "test-overrides")]
+    {
+        deployment_pins_from(|name| std::env::var(name).ok())
+    }
+    #[cfg(not(feature = "test-overrides"))]
+    {
+        Ok(charms_verifier::compiled_deployment_pins())
+    }
 }
 
 /// Compiled pins, with every pin `env` sets replaced.
+#[cfg(any(test, feature = "test-overrides"))]
 pub fn deployment_pins_from(
     env: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<V16DeploymentPins> {
@@ -129,6 +140,7 @@ pub fn deployment_pins_from(
 }
 
 /// The compiled pins, with every pin set in `overrides` (`CHARMS_V16_PINS_FILE` JSON) replaced.
+#[cfg(any(test, feature = "test-overrides"))]
 pub fn deployment_pins_overridden_by(overrides: &str) -> anyhow::Result<V16DeploymentPins> {
     merged_pins(
         charms_verifier::compiled_deployment_pins(),
@@ -137,6 +149,7 @@ pub fn deployment_pins_overridden_by(overrides: &str) -> anyhow::Result<V16Deplo
 }
 
 /// `compiled`, with every pin `env` sets replaced.
+#[cfg(any(test, feature = "test-overrides"))]
 fn overridden_pins(
     compiled: V16DeploymentPins,
     env: impl Fn(&str) -> Option<String>,
@@ -145,6 +158,7 @@ fn overridden_pins(
 }
 
 /// `base`, with every pin set in `overrides` replaced.
+#[cfg(any(test, feature = "test-overrides"))]
 fn merged_pins(
     base: V16DeploymentPins,
     overrides: &V16DeploymentPins,
@@ -160,6 +174,7 @@ fn merged_pins(
     )?)
 }
 
+#[cfg(any(test, feature = "test-overrides"))]
 fn json_fields(pins: &V16DeploymentPins) -> anyhow::Result<serde_json::Map<String, Value>> {
     match serde_json::to_value(pins)? {
         Value::Object(fields) => Ok(fields),
@@ -797,6 +812,78 @@ mod tests {
         assert_eq!(
             deployment_pins_from(|_| None).unwrap(),
             charms_verifier::compiled_deployment_pins()
+        );
+    }
+
+    fn run_test_in_child(test_fn: &str, child_env: &str, envs: &[(&str, Option<&str>)]) {
+        let test_name = format!("{}::{test_fn}", module_path!());
+        let test_name = test_name.strip_prefix("charms::").unwrap_or(&test_name);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env(child_env, "1");
+        for (key, value) in envs {
+            match value {
+                Some(v) => cmd.env(key, v),
+                None => cmd.env_remove(key),
+            };
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child did not execute the target test:\n{stdout}"
+        );
+    }
+
+    #[cfg(not(feature = "test-overrides"))]
+    #[test]
+    fn deployment_pins_ignores_ambient_env_without_test_overrides() {
+        const CHILD_ENV: &str = "CHARMS_TEST_DEPLOYMENT_PINS_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            assert_eq!(
+                deployment_pins().unwrap(),
+                charms_verifier::compiled_deployment_pins()
+            );
+            return;
+        }
+        let spell_vk = "44".repeat(32);
+        let cardano_vk = "55".repeat(32);
+        run_test_in_child(
+            "deployment_pins_ignores_ambient_env_without_test_overrides",
+            CHILD_ENV,
+            &[
+                (
+                    "CHARMS_V16_PINS_FILE",
+                    Some("/nonexistent/charms-v16-pins.json"),
+                ),
+                ("CHARMS_V16_SPELL_VK", Some(&spell_vk)),
+                ("CHARMS_V16_CARDANO_VK", Some(&cardano_vk)),
+            ],
+        );
+    }
+
+    #[cfg(feature = "test-overrides")]
+    #[test]
+    fn deployment_pins_applies_ambient_env_with_test_overrides() {
+        const CHILD_ENV: &str = "CHARMS_TEST_DEPLOYMENT_PINS_OVERRIDE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let pins = deployment_pins().unwrap();
+            assert_eq!(pins.cardano_vk, Some([0x44; 32]));
+            return;
+        }
+        let cardano_vk = "44".repeat(32);
+        run_test_in_child(
+            "deployment_pins_applies_ambient_env_with_test_overrides",
+            CHILD_ENV,
+            &[
+                ("CHARMS_V16_PINS_FILE", None),
+                ("CHARMS_V16_CARDANO_VK", Some(&cardano_vk)),
+            ],
         );
     }
 
