@@ -31,7 +31,8 @@ pub fn compiled_pins() -> Pins {
 /// Decodes [`SpellProverInput`] and returns deterministic CBOR
 /// `(self_spell_vk, host_chain, spell)`.
 pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
-    let input: SpellProverInput = util::read(stdin).context("could not decode SpellProverInput")?;
+    let input: SpellProverInput =
+        util::read_exact(stdin).context("could not decode SpellProverInput")?;
     ensure!(
         input.v16_pubkey_attestation.is_some(),
         "missing V16_FALCON_PUBKEY attestation"

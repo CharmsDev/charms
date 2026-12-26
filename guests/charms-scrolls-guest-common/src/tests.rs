@@ -672,3 +672,17 @@ fn dogecoin_malformed_input_is_rejected() {
     });
     assert_dogecoin_rejected(&truncated, "could not decode creating_tx");
 }
+
+#[test]
+fn trailing_stdin_bytes_are_rejected() {
+    let spend = spend();
+    let mut bytes = spend.stdin();
+    assert!(verify_and_sighash(&bytes, &spend.pins, ScrollsChain::Bitcoin).is_ok());
+
+    bytes.push(0x00);
+    let err = format!(
+        "{:#}",
+        verify_and_sighash(&bytes, &spend.pins, ScrollsChain::Bitcoin).unwrap_err()
+    );
+    assert!(err.contains("trailing bytes"), "{err}");
+}

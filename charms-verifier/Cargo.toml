@@ -20,7 +20,7 @@ component = ["dep:wit-bindgen"]
 test-overrides = ["charms-client/test-overrides"]
 
 [dependencies]
-charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate"] }
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false }
 charms-data = { path = "../charms-data", version = "16.0.0" }
 serde_json = { workspace = true }
 
@@ -32,7 +32,7 @@ charms-client = { path = "../charms-client", version = "16.0.0", default-feature
 serde_json = { workspace = true }
 
 [dev-dependencies]
-charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["validate", "test-support"] }
+charms-client = { path = "../charms-client", version = "16.0.0", default-features = false, features = ["test-support"] }
 ciborium = { workspace = true }
 rand_chacha = "0.3.1"
 serde_json = { workspace = true }

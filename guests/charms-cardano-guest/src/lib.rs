@@ -102,7 +102,8 @@ pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
         !pins.v16_cardano_script.is_empty(),
         "V16_CARDANO_SCRIPT is not pinned"
     );
-    let input: CardanoSignInput = util::read(stdin).context("could not decode CardanoSignInput")?;
+    let input: CardanoSignInput =
+        util::read_exact(stdin).context("could not decode CardanoSignInput")?;
     let (tx, tx_body_hash) = decode_tx(&input.tx_cbor).context("invalid tx_cbor")?;
     let spent = spent_outputs(&tx, &input.prev_txs_cbor)?;
     let spell = proven_spell(&tx, pins, falcon_pubkey)?;
@@ -159,7 +160,7 @@ fn proven_spell(
     falcon_pubkey: &[u8],
 ) -> anyhow::Result<NormalizedSpell> {
     let datum = extract_single_bytes_datum(&tx.body.outputs)?;
-    let (_, proof, _): (NormalizedSpell, Proof, Vec<u32>) = util::read(datum.as_slice())
+    let (_, proof, _): (NormalizedSpell, Proof, Vec<u32>) = util::read_exact(datum.as_slice())
         .context("the spell datum must be (spell, proof, input_permutation)")?;
     let spell = CardanoTx::Simple(tx.clone()).spell_for_display()?;
     ensure!(

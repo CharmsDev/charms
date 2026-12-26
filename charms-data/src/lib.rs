@@ -575,16 +575,80 @@ impl<'de> Deserialize<'de> for B32 {
 }
 
 /// Represents a data value that is guaranteed to be serialized/deserialized to/from CBOR.
-#[derive(Clone, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Data(Value);
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
 
 impl Eq for Data {}
 
+impl PartialOrd for Data {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Ord for Data {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .partial_cmp(&other.0)
-            .expect("Value comparison should have succeeded") // PANIC: will panic if CBOR Value comparison returns None (NaN or incomparable). We expect this to never happen (famous last words).
+        cmp_cbor_value(&self.0, &other.0)
+    }
+}
+
+fn value_discriminant_rank(value: &Value) -> u8 {
+    match value {
+        Value::Integer(_) => 0,
+        Value::Bytes(_) => 1,
+        Value::Float(_) => 2,
+        Value::Text(_) => 3,
+        Value::Bool(_) => 4,
+        Value::Null => 5,
+        Value::Tag(_, _) => 6,
+        Value::Array(_) => 7,
+        Value::Map(_) => 8,
+        _ => 9,
+    }
+}
+
+fn cmp_cbor_value(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+        (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
+        (Value::Float(a), Value::Float(b)) => a.total_cmp(b),
+        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Tag(t1, v1), Value::Tag(t2, v2)) => {
+            t1.cmp(t2).then_with(|| cmp_cbor_value(v1, v2))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                match cmp_cbor_value(x, y) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            for ((k1, v1), (k2, v2)) in a.iter().zip(b.iter()) {
+                match cmp_cbor_value(k1, k2).then_with(|| cmp_cbor_value(v1, v2)) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        _ => value_discriminant_rank(a)
+            .cmp(&value_discriminant_rank(b))
+            .then_with(|| {
+                let a_bytes = util::write(a).unwrap_or_default();
+                let b_bytes = util::write(b).unwrap_or_default();
+                a_bytes.cmp(&b_bytes)
+            }),
     }
 }
 
@@ -867,6 +931,95 @@ mod tests {
         ];
         let err = sum_token_amount(&app, charms.iter()).unwrap_err();
         assert!(err.to_string().contains("token amount overflow"), "{err}");
+    }
+
+    #[test]
+    fn data_total_order_handles_nan_floats_without_panicking() {
+        let neg_nan = Data(Value::Float(-f64::NAN));
+        let neg_inf = Data(Value::Float(f64::NEG_INFINITY));
+        let neg_zero = Data(Value::Float(-0.0));
+        let pos_zero = Data(Value::Float(0.0));
+        let one = Data(Value::Float(1.0));
+        let pos_inf = Data(Value::Float(f64::INFINITY));
+        let pos_nan = Data(Value::Float(f64::NAN));
+        let payload_nan = Data(Value::Float(f64::from_bits(0x7ff8_0000_0000_0001)));
+
+        let values = vec![
+            Data(Value::Integer((-1).into())),
+            Data(Value::Integer(0.into())),
+            Data(Value::Bytes(vec![1])),
+            neg_nan.clone(),
+            neg_inf,
+            neg_zero,
+            pos_zero,
+            one,
+            pos_inf,
+            pos_nan.clone(),
+            payload_nan.clone(),
+            Data(Value::Text("a".into())),
+            Data(Value::Bool(false)),
+            Data(Value::Bool(true)),
+            Data(Value::Null),
+            Data(Value::Tag(1, Box::new(Value::Float(f64::NAN)))),
+            Data(Value::Array(vec![Value::Float(f64::NAN)])),
+            Data(Value::Map(vec![(
+                Value::Float(f64::NAN),
+                Value::Float(-f64::NAN),
+            )])),
+        ];
+
+        // Strictly increasing order, reflexive, antisymmetric, transitive, and consistent across
+        // Ord, PartialOrd, PartialEq, and Eq.
+        for (i, a) in values.iter().enumerate() {
+            assert_eq!(a, a);
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            assert_eq!(a.partial_cmp(a), Some(Ordering::Equal));
+            for (j, b) in values.iter().enumerate() {
+                let expected = i.cmp(&j);
+                assert_eq!(a.cmp(b), expected);
+                assert_eq!(a.partial_cmp(b), Some(expected));
+                assert_eq!(a == b, expected == Ordering::Equal);
+                assert_eq!(b.cmp(a), expected.reverse());
+            }
+        }
+    }
+
+    #[test]
+    fn nft_state_preserved_handles_nan_float_data() {
+        let app = App {
+            tag: NFT,
+            identity: B32([1; 32]),
+            vk: B32([2; 32]),
+        };
+        let nan_state = Data(Value::Array(vec![Value::Float(f64::NAN)]));
+        let neg_nan_state = Data(Value::Array(vec![Value::Float(-f64::NAN)]));
+        let mut in_charms = Charms::new();
+        in_charms.insert(app.clone(), nan_state.clone());
+
+        let tx_preserved = Transaction {
+            ins: vec![(UtxoId(TxId([3; 32]), 0), in_charms.clone())],
+            refs: vec![],
+            outs: vec![in_charms.clone()],
+            coin_ins: None,
+            coin_outs: None,
+            prev_txs: BTreeMap::new(),
+            app_public_inputs: BTreeMap::new(),
+        };
+        assert!(nft_state_preserved(&app, &tx_preserved));
+        assert!(is_simple_transfer(&app, &tx_preserved));
+
+        let mut out_different = Charms::new();
+        out_different.insert(app.clone(), neg_nan_state);
+        let tx_changed = Transaction {
+            ins: vec![(UtxoId(TxId([3; 32]), 0), in_charms)],
+            refs: vec![],
+            outs: vec![out_different],
+            coin_ins: None,
+            coin_outs: None,
+            prev_txs: BTreeMap::new(),
+            app_public_inputs: BTreeMap::new(),
+        };
+        assert!(!nft_state_preserved(&app, &tx_changed));
     }
 }
 

@@ -381,7 +381,7 @@ pub fn validate_prove_request(
         &prev_spells,
         tx_ins_beamed_source_utxos,
         prev_txs,
-    );
+    )?;
     let version_changed_apps = collect_version_changed_apps_with_plain_cardano(
         norm_spell,
         &prev_spells,
@@ -921,7 +921,8 @@ app_public_inputs: {}
             &prev_spells,
             &BTreeMap::new(),
             std::slice::from_ref(&tx),
-        );
+        )
+        .unwrap();
         assert!(built.ins[0].1.is_empty());
         assert_eq!(built.coin_ins.unwrap()[0].amount, 10_000);
     }
@@ -1077,7 +1078,8 @@ app_public_inputs: {}
             &prev_spells,
             &BTreeMap::new(),
             std::slice::from_ref(&v12_tx),
-        );
+        )
+        .unwrap();
         let coin_ins = tx.coin_ins.unwrap();
         assert_eq!(coin_ins.len(), 1);
         assert_eq!(coin_ins[0], prev_coins[change_vout as usize]);

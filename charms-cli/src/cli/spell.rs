@@ -529,7 +529,7 @@ impl SpellCli {
             &prev_spells,
             &tx_ins_beamed_source_utxos,
             &prev_txs,
-        );
+        )?;
         let version_changed_apps = collect_version_changed_apps_with_plain_cardano(
             &norm_spell,
             &prev_spells,

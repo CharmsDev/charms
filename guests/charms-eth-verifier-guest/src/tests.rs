@@ -289,3 +289,14 @@ fn public_values_match_the_shared_vectors() {
     assert!(v16_solidity > 0);
     assert!(v15_solidity > 0);
 }
+
+#[test]
+fn trailing_stdin_bytes_are_rejected() {
+    let input = proven(&token_spell(1000));
+    let mut bytes = util::write(&input).unwrap();
+    assert!(process(&bytes, &pins()).is_ok());
+
+    bytes.push(0x00);
+    let err = format!("{:#}", process(&bytes, &pins()).unwrap_err());
+    assert!(err.contains("trailing bytes"), "{err}");
+}

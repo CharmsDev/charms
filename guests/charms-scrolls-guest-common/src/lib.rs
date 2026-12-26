@@ -66,7 +66,7 @@ pub fn verify_and_sighash(
         (pins.v16_falcon_pubkey.clone()).context("V16_FALCON_PUBKEY is not pinned")?;
 
     let input: ScrollsSpendInput =
-        util::read(stdin).context("could not decode ScrollsSpendInput")?;
+        util::read_exact(stdin).context("could not decode ScrollsSpendInput")?;
     let spending_tx: Transaction =
         deserialize(&input.spending_tx).context("could not decode spending_tx")?;
     let creating_tx: Transaction =

@@ -487,3 +487,13 @@ fn a_released_pre_v16_spell_verifies_with_groth16() {
         "the spell does not verify",
     );
 }
+
+#[test]
+fn trailing_stdin_bytes_are_rejected() {
+    let tx = certified(proven(&spell_with(&[Some(&example())])));
+    let mut bytes = stdin(token(), tx);
+    assert!(process(&bytes, &pins()).is_ok());
+
+    bytes.push(0x00);
+    assert_rejected(process(&bytes, &pins()), "trailing bytes");
+}

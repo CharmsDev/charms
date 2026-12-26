@@ -13,14 +13,21 @@
 use crate::{
     attestation::PublicKeyAttestation,
     ethereum_tx::EthereumTx,
-    scrolls::{ScrollsPubkey, is_coinbase_hosted_spell, scrolls_signing_nonce},
+    scrolls::is_coinbase_hosted_spell,
     tx::{Chain, EnchantedTx, Tx, by_txid, extended_normalized_spell},
 };
-use anyhow::{Context, anyhow, bail, ensure};
+#[cfg(any(feature = "app-runner", test))]
+use crate::scrolls::{ScrollsPubkey, scrolls_signing_nonce};
+#[cfg(any(feature = "app-runner", test))]
+use anyhow::Context;
+use anyhow::{anyhow, bail, ensure};
+#[cfg(feature = "app-runner")]
 use charms_app_runner::AppRunner;
+#[cfg(any(feature = "app-runner", test))]
+use charms_data::{SCROLL, is_simple_transfer};
 use charms_data::{
-    App, AppInput, B32, Charms, Data, NativeOutput, SCROLL, TOKEN, Transaction, TxId, UtxoId,
-    VersionedApp, check, is_simple_transfer,
+    App, AppInput, B32, Charms, Data, NativeOutput, TOKEN, Transaction, TxId, UtxoId, VersionedApp,
+    check,
 };
 use hex_literal::hex;
 use serde::{Deserialize, Serialize};
@@ -336,7 +343,7 @@ pub fn well_formed(
 
                 let is_beamed_out = beamed_out_to_hash(n_spell, utxo_index).is_some();
 
-                utxo_index <= *num_tx_outs as u32 && !is_beamed_out
+                (utxo_index as usize) < *num_tx_outs && !is_beamed_out
             })
     };
     check!({
@@ -357,7 +364,9 @@ pub fn well_formed(
     let beamed_source_utxos_point_to_placeholder_dest_utxos = tx_ins_beamed_source_utxos
         .iter()
         .all(|(&i, beaming_source)| {
-            let tx_in_utxo_id = &tx_ins[i];
+            let Some(tx_in_utxo_id) = tx_ins.get(i) else {
+                return false;
+            };
             let prev_txid = tx_in_utxo_id.0;
             let prev_tx = prev_spells.get(&prev_txid);
             let Some((prev_spell, _tx_outs)) = prev_tx else {
@@ -398,64 +407,103 @@ pub fn to_tx(
     prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
     prev_txs: &[Tx],
-) -> Transaction {
-    let Some(tx_ins) = &spell.tx.ins else {
-        unreachable!("self.tx.ins MUST be Some at this point");
-    };
+) -> anyhow::Result<Transaction> {
+    let tx_ins = spell
+        .tx
+        .ins
+        .as_ref()
+        .ok_or_else(|| anyhow!("spell.tx.ins must be present"))?;
     let coinbase_hosted = is_coinbase_hosted_spell(spell);
 
     let tx_ins_beamed_source_utxos: BTreeMap<UtxoId, UtxoId> = tx_ins_beamed_source_utxos
         .iter()
-        .map(|(&i, bs)| (tx_ins[i].clone(), bs.0.clone()))
-        .collect();
+        .map(|(&i, bs)| {
+            let tx_in = tx_ins.get(i).ok_or_else(|| {
+                anyhow!(
+                    "beamed source input index {i} out of range (tx.ins len = {})",
+                    tx_ins.len()
+                )
+            })?;
+            Ok((tx_in.clone(), bs.0.clone()))
+        })
+        .collect::<anyhow::Result<_>>()?;
 
-    let from_utxo_id = |utxo_id: &UtxoId| -> (UtxoId, Charms) {
+    let from_utxo_id = |utxo_id: &UtxoId| -> anyhow::Result<(UtxoId, Charms)> {
         if coinbase_hosted && tx_ins.contains(utxo_id) {
-            return (utxo_id.clone(), Charms::default());
+            return Ok((utxo_id.clone(), Charms::default()));
         }
-        let (prev_spell, _) = &prev_spells[&utxo_id.0];
-        let charms = charms_in_utxo(prev_spell, utxo_id)
-            .or_else(|| {
-                tx_ins_beamed_source_utxos
-                    .get(utxo_id)
-                    .and_then(|beam_source_utxo_id| {
-                        let prev_spell = &prev_spells[&beam_source_utxo_id.0].0;
-                        charms_in_utxo(&prev_spell, beam_source_utxo_id)
-                    })
-            })
-            .unwrap_or_default();
-        (utxo_id.clone(), charms)
+        let (prev_spell, _) = prev_spells
+            .get(&utxo_id.0)
+            .ok_or_else(|| anyhow!("missing prev spell for utxo {utxo_id}"))?;
+        let charms = match charms_in_utxo(prev_spell, utxo_id) {
+            Some(charms) => charms,
+            None => match tx_ins_beamed_source_utxos.get(utxo_id) {
+                Some(beam_source_utxo_id) => {
+                    let (beam_prev_spell, _) =
+                        prev_spells.get(&beam_source_utxo_id.0).ok_or_else(|| {
+                            anyhow!("missing prev spell for beam source utxo {beam_source_utxo_id}")
+                        })?;
+                    charms_in_utxo(beam_prev_spell, beam_source_utxo_id).unwrap_or_default()
+                }
+                None => Charms::default(),
+            },
+        };
+        Ok((utxo_id.clone(), charms))
     };
 
     let from_normalized_charms =
         |n_charms: &NormalizedCharms| -> Charms { charms(spell, n_charms) };
 
-    let coin_from_input = |utxo_id: &UtxoId| -> NativeOutput {
+    let coin_from_input = |utxo_id: &UtxoId| -> anyhow::Result<NativeOutput> {
         if coinbase_hosted {
-            return NativeOutput {
+            return Ok(NativeOutput {
                 amount: 0,
                 dest: vec![],
                 content: None,
-            };
+            });
         }
-        let (prev_spell, _) = &prev_spells[&utxo_id.0];
-        let prev_coins = prev_spell.tx.coins.as_ref().expect(
-            "coins MUST NOT be none: we used `extended_normalized_spell` to get prev_spells",
-        );
-        prev_coins[utxo_id.1 as usize].clone()
+        let (prev_spell, _) = prev_spells
+            .get(&utxo_id.0)
+            .ok_or_else(|| anyhow!("missing prev spell for input utxo {utxo_id}"))?;
+        let prev_coins = prev_spell
+            .tx
+            .coins
+            .as_ref()
+            .ok_or_else(|| anyhow!("prev spell for {} is missing coins", utxo_id.0))?;
+        prev_coins.get(utxo_id.1 as usize).cloned().ok_or_else(|| {
+            anyhow!(
+                "input utxo {utxo_id} output index {} out of range (prev_coins len = {})",
+                utxo_id.1,
+                prev_coins.len()
+            )
+        })
     };
 
     let prev_txs = prev_txs.iter().map(|tx| (tx.tx_id(), tx.into())).collect();
 
-    Transaction {
-        ins: tx_ins.iter().map(from_utxo_id).collect(),
-        refs: spell.tx.refs.iter().flatten().map(from_utxo_id).collect(),
+    Ok(Transaction {
+        ins: tx_ins
+            .iter()
+            .map(from_utxo_id)
+            .collect::<anyhow::Result<_>>()?,
+        refs: spell
+            .tx
+            .refs
+            .iter()
+            .flatten()
+            .map(from_utxo_id)
+            .collect::<anyhow::Result<_>>()?,
         outs: spell.tx.outs.iter().map(from_normalized_charms).collect(),
-        coin_ins: Some(tx_ins.iter().map(coin_from_input).collect()),
+        coin_ins: Some(
+            tx_ins
+                .iter()
+                .map(coin_from_input)
+                .collect::<anyhow::Result<_>>()?,
+        ),
         coin_outs: spell.tx.coins.clone(),
         prev_txs,
         app_public_inputs: spell.app_public_inputs.clone(),
-    }
+    })
 }
 
 /// Charms on `utxo_id` in `prev_spell`, or `None` when that output is missing or empty.
@@ -542,6 +590,7 @@ pub fn attested_pins(
     })
 }
 
+#[cfg(feature = "app-runner")]
 fn ensure_unique_prev_txids(prev_txs: &[Tx]) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
     for tx in prev_txs {
@@ -555,6 +604,7 @@ fn ensure_unique_prev_txids(prev_txs: &[Tx]) -> anyhow::Result<()> {
 ///
 /// Requires `input.v16_pubkey_attestation` to be `Some(...)` and verifies v16 previous proofs
 /// only under that attested `V16_FALCON_PUBKEY`; fails closed if it is `None`.
+#[cfg(feature = "app-runner")]
 pub fn is_correct_with_pins(
     input: &SpellProverInput,
     pins: &VerificationPins,
@@ -565,6 +615,7 @@ pub fn is_correct_with_pins(
 /// [`is_correct_with_pins`] for an offline host check whose `pins` come from its own build:
 /// without `input.v16_pubkey_attestation`, v16 previous proofs verify under
 /// `pins.v16_falcon_pubkey`. An attestation, when present, is still verified.
+#[cfg(feature = "app-runner")]
 pub fn is_correct_with_trusted_pins(
     input: &SpellProverInput,
     pins: &VerificationPins,
@@ -572,6 +623,7 @@ pub fn is_correct_with_trusted_pins(
     is_correct_inner(input, pins, true)
 }
 
+#[cfg(feature = "app-runner")]
 fn is_correct_inner(
     input: &SpellProverInput,
     pins: &VerificationPins,
@@ -637,7 +689,7 @@ fn is_correct_inner(
     )?;
 
     let apps = apps(spell);
-    let charms_tx = to_tx(spell, &prev_spells, tx_ins_beamed_source_utxos, prev_txs);
+    let charms_tx = to_tx(spell, &prev_spells, tx_ins_beamed_source_utxos, prev_txs)?;
 
     check_app_version_continuity_with_plain_cardano(
         spell,
@@ -708,6 +760,7 @@ fn is_correct_inner(
 /// charm's app version differs from the spending spell's, `app_input` MUST supply the new
 /// Wasm binary so `run_all` can execute it and authorize the transition. Without binaries
 /// (the `None` branch of [`is_correct_with_pins`]), no version change is permitted at all.
+#[cfg(any(feature = "app-runner", test))]
 fn authorize_version_changes(
     spell: &NormalizedSpell,
     version_changed_apps: &BTreeSet<App>,
@@ -1131,6 +1184,7 @@ pub fn beaming_txs_have_finality_proofs_with_pins(
     })
 }
 
+#[cfg(feature = "app-runner")]
 fn apps_satisfied(
     app_input: &AppInput,
     versioned_apps: &BTreeMap<B32, VersionedApp>,
@@ -1323,6 +1377,7 @@ pub fn ensure_non_beam_prev_txs_match_host_chain(
     Ok(())
 }
 
+#[cfg(any(feature = "app-runner", test))]
 fn host_scrolls(
     spell: &NormalizedSpell,
     prev_txs: &[Tx],
@@ -1396,6 +1451,7 @@ fn host_scrolls(
 /// Scrolls key lives in the private Scrolls host check. These structural rules apply
 /// regardless of chain. On Cardano the SCROLL app behaves as a regular non-token app, but
 /// the index still has to be declared so the spell shape stays uniform across chains.
+#[cfg(any(feature = "app-runner", test))]
 fn check_scroll_outputs_are_listed(spell: &NormalizedSpell) -> anyhow::Result<()> {
     let outs_len = spell.tx.outs.len() as u32;
     if let Some(scrolls) = spell.tx.scrolls.as_ref() {
@@ -1625,7 +1681,7 @@ app_public_inputs: {}
         spell: &NormalizedSpell,
         prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
     ) -> Transaction {
-        to_tx(spell, prev_spells, &BTreeMap::new(), &[])
+        to_tx(spell, prev_spells, &BTreeMap::new(), &[]).unwrap()
     }
 
     fn an_app() -> App {
@@ -2497,7 +2553,7 @@ app_public_inputs: {}
             );
         }
 
-        let charms_tx = to_tx(&spell, &BTreeMap::new(), &BTreeMap::new(), &[]);
+        let charms_tx = to_tx(&spell, &BTreeMap::new(), &BTreeMap::new(), &[]).unwrap();
         assert!(charms_tx.ins[0].1.is_empty());
         assert_eq!(charms_tx.coin_ins.unwrap()[0].amount, 0);
 
@@ -3293,5 +3349,62 @@ app_public_inputs: {}
             let some_signed = build_input(valid_version.clone(), Some(valid_app_input.clone()));
             assert!(is_correct_with_pins(&some_signed, &pins).unwrap());
         }
+    }
+
+    #[test]
+    fn well_formed_and_to_tx_reject_out_of_range_beam_map_keys() {
+        let app = an_app();
+        let (spell, prev_spells) = build_continuity_fixture(app, None, None, true);
+        let prev_tx_id = *prev_spells.keys().next().unwrap();
+        let beam_source = BeamSource(UtxoId(prev_tx_id, 0), None);
+
+        for bad_idx in [1usize, 99, usize::MAX] {
+            let beamed = BTreeMap::from([(bad_idx, beam_source.clone())]);
+            assert!(
+                !well_formed(&spell, &prev_spells, &beamed),
+                "beam key {bad_idx} must be rejected by well_formed"
+            );
+            let err = to_tx(&spell, &prev_spells, &beamed, &[]).unwrap_err();
+            assert!(
+                err.to_string().contains("out of range"),
+                "unexpected error for beam key {bad_idx}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn well_formed_rejects_utxo_index_equal_to_num_tx_outs() {
+        let app = an_app();
+        let (mut spell, prev_spells) = build_continuity_fixture(app, None, None, true);
+        let prev_tx_id = *prev_spells.keys().next().unwrap();
+        // prev_spells reports num_tx_outs = 1, so index 0 is valid and index 1 is out of range.
+        assert!(well_formed(&spell, &prev_spells, &BTreeMap::new()));
+
+        spell.tx.ins = Some(vec![UtxoId(prev_tx_id, 1)]);
+        assert!(!well_formed(&spell, &prev_spells, &BTreeMap::new()));
+
+        // Also rejected when appearing in tx.refs.
+        spell.tx.ins = Some(vec![UtxoId(prev_tx_id, 0)]);
+        spell.tx.refs = Some(vec![UtxoId(prev_tx_id, 1)]);
+        assert!(!well_formed(&spell, &prev_spells, &BTreeMap::new()));
+    }
+
+    #[test]
+    fn to_tx_rejects_out_of_range_prev_coins_index() {
+        let app = an_app();
+        let (mut spell, mut prev_spells) = build_continuity_fixture(app, None, None, true);
+        let prev_tx_id = *prev_spells.keys().next().unwrap();
+
+        // Output index equals prev_coins.len() (1).
+        spell.tx.ins = Some(vec![UtxoId(prev_tx_id, 1)]);
+        let err = to_tx(&spell, &prev_spells, &BTreeMap::new(), &[]).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
+
+        // Valid num_tx_outs (2) but shorter prev_coins (1).
+        let (prev_spell, num_outs) = prev_spells.get_mut(&prev_tx_id).unwrap();
+        *num_outs = 2;
+        assert_eq!(prev_spell.tx.coins.as_ref().unwrap().len(), 1);
+        let err = to_tx(&spell, &prev_spells, &BTreeMap::new(), &[]).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 }
