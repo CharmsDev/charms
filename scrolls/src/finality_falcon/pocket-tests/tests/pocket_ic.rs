@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 use alloy::{
@@ -33,7 +33,10 @@ use helios_consensus_core::{
         bytes::ByteList,
     },
 };
-use pocket_ic::{PocketIc, PocketIcBuilder, Time, query_candid_as, update_candid_as};
+use pocket_ic::{
+    PocketIc, PocketIcBuilder, Time, common::rest::BlobCompression, query_candid_as,
+    update_candid_as,
+};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
@@ -393,6 +396,13 @@ fn load_or_build_wasm(env_var: &str, pkg: &str) -> Vec<u8> {
 }
 
 fn build_cardano_test_override_wasm(genesis_vk_hex: &str) -> Vec<u8> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Vec<u8>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = cache.lock().expect("cardano test wasm cache lock");
+    if let Some(wasm) = guard.get(genesis_vk_hex) {
+        return wasm.clone();
+    }
+
     if let Ok(raw) = std::env::var("FINALITY_CARDANO_TEST_WASM") {
         let candidate = PathBuf::from(&raw);
         let path = if candidate.is_absolute() || candidate.exists() {
@@ -400,8 +410,10 @@ fn build_cardano_test_override_wasm(genesis_vk_hex: &str) -> Vec<u8> {
         } else {
             repo_root().join(candidate)
         };
-        return std::fs::read(&path)
+        let wasm = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("failed to read FINALITY_CARDANO_TEST_WASM={raw}: {e}"));
+        guard.insert(genesis_vk_hex.to_string(), wasm.clone());
+        return wasm;
     }
 
     let scrolls_dir = repo_root().join("scrolls");
@@ -432,8 +444,10 @@ fn build_cardano_test_override_wasm(genesis_vk_hex: &str) -> Vec<u8> {
         "cargo build for finality_cardano --features test-overrides failed with {status}"
     );
     let wasm_path = target_dir.join("wasm32-unknown-unknown/release/finality_cardano.wasm");
-    std::fs::read(&wasm_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", wasm_path.display()))
+    let wasm = std::fs::read(&wasm_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", wasm_path.display()));
+    guard.insert(genesis_vk_hex.to_string(), wasm.clone());
+    wasm
 }
 
 #[derive(serde::Deserialize)]
@@ -455,6 +469,15 @@ fn cycles_forwarder_wasm() -> &'static [u8] {
     WASM.get_or_init(|| {
         wat::parse_str(CYCLES_FORWARDER_WAT).expect("CYCLES_FORWARDER_WAT compiles")
     })
+}
+
+fn noop_canister_wasm() -> &'static [u8] {
+    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    WASM.get_or_init(|| wat::parse_str("(module)").expect("empty WAT compiles"))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 fn from_hex(s: &str) -> Vec<u8> {
@@ -1887,10 +1910,11 @@ fn finality_cardano_certify_final_signing_and_heap_cache() {
         "[finality_cardano] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
     );
 
-    // Upgrading clears heap state; lazy re-derivation restores the exact same Falcon keypair.
+    // Upgrading clears heap signing cache but preserves the two-epoch VerifiedChain in stable
+    // memory; lazy re-derivation restores the exact same Falcon keypair and certifies with n=0.
     env.upgrade_wasm(id, &wasm, FinalityCanister::Cardano.upgrade_arg());
-    let cert3 = retry_if_deriving(four_cert_fee, || {
-        env.certify_cardano(id, &full_proof, four_cert_fee)
+    let cert3 = retry_if_deriving(CARDANO_BASE_FEE, || {
+        env.certify_cardano(id, &cached_chain_proof, CARDANO_BASE_FEE)
     });
     assert_eq!(cert3.tx_body_hash, expected_hash.to_vec());
     assert!(verify_falcon_finality(
@@ -1898,6 +1922,185 @@ fn finality_cardano_certify_final_signing_and_heap_cache() {
         &expected_msg,
         &cert3.signature
     ));
+}
+
+#[test]
+fn finality_cardano_stable_chain_upgrade_persistence_and_fail_closed() {
+    let fixture = cardano_certify_fixture();
+    let cert_hashes: Vec<String> = fixture
+        .certificates
+        .iter()
+        .map(|raw| {
+            let v: serde_json::Value = serde_json::from_str(raw).expect("valid cert json");
+            v["hash"].as_str().expect("cert hash string").to_string()
+        })
+        .collect();
+    assert_eq!(cert_hashes.len(), 4);
+
+    // Build both Wasms before starting PocketIC so the server never idles out during compilation.
+    let test_wasm = build_cardano_test_override_wasm(&fixture.genesis_vk);
+    let mainnet_wasm = FinalityCanister::Cardano.wasm();
+
+    let env = TestEnv::new();
+    let secret = [0x6b; 32];
+    let expected_cv = ByteBuf::from(check_value(&secret).to_vec());
+    let id = env.install_wasm(
+        &test_wasm,
+        FinalityCanister::Cardano.init_arg(VETKD_KEY_NAME),
+    );
+    env.provision_secret(id, &secret, [0x44; 32]);
+    let pk = env
+        .query_public_key(id, FinalityCanister::Cardano, Principal::anonymous())
+        .expect("vkey succeeds");
+    assert_eq!(pk.len(), PUBLIC_KEY_LEN);
+
+    let assert_hedge_untouched = |env: &TestEnv, id: Principal| {
+        assert_eq!(
+            env.hedge_status(id, env.controller),
+            Ok(HedgeStatus {
+                state: HedgeState::Ready,
+                check_value: Some(expected_cv.clone()),
+            }),
+            "StableHedgeStore hedge secret must stay untouched across upgrade"
+        );
+        assert_eq!(
+            env.query_public_key(id, FinalityCanister::Cardano, Principal::anonymous())
+                .expect("cached vkey survives upgrade"),
+            pk,
+            "StableHedgeStore cached public key must stay untouched across upgrade"
+        );
+    };
+
+    // Reinstall a no-op module (no pre_upgrade), inject raw stable memory, then upgrade to `wasm`
+    // so `wasm`'s `post_upgrade` executes directly against `stable_bytes`.
+    let upgrade_from_raw_stable =
+        |env: &TestEnv, id: Principal, stable_bytes: Vec<u8>, wasm: &[u8]| {
+            env.pic
+                .reinstall_canister(
+                    id,
+                    noop_canister_wasm().to_vec(),
+                    Vec::new(),
+                    Some(env.controller),
+                )
+                .expect("reinstall noop canister succeeds");
+            env.pic
+                .set_stable_memory(id, stable_bytes, BlobCompression::NoCompression);
+            env.upgrade_wasm(id, wasm, FinalityCanister::Cardano.upgrade_arg());
+        };
+
+    // 1. Existing canister with no persisted chain (MemoryId(3) unallocated) upgrades cleanly.
+    let legacy_stable = env.pic.get_stable_memory(id);
+    assert!(
+        find_subslice(&legacy_stable, b"FCMC").is_none(),
+        "freshly provisioned canister must not have a persisted chain snapshot yet"
+    );
+    upgrade_from_raw_stable(&env, id, legacy_stable, &test_wasm);
+    for hash in &cert_hashes {
+        assert!(!env.cardano_is_verified(id, hash));
+    }
+    assert_hedge_untouched(&env, id);
+
+    // 2. Certificates added before upgrade survive upgrade_canister without replaying from genesis.
+    let four_cert_fee = CARDANO_BASE_FEE + 4 * CARDANO_PER_CERT_FEE;
+    let (add_res, add_refund) =
+        env.add_cardano_certificates(id, fixture.certificates.clone(), four_cert_fee);
+    add_res.expect("add 4-certificate Mithril chain");
+    assert_eq!(add_refund, 0);
+    assert!(!env.cardano_is_verified(id, &cert_hashes[0]));
+    assert!(env.cardano_is_verified(id, &cert_hashes[1]));
+    assert!(env.cardano_is_verified(id, &cert_hashes[2]));
+    assert!(env.cardano_is_verified(id, &cert_hashes[3]));
+
+    env.upgrade_wasm(id, &test_wasm, FinalityCanister::Cardano.upgrade_arg());
+    assert!(!env.cardano_is_verified(id, &cert_hashes[0]));
+    assert!(env.cardano_is_verified(id, &cert_hashes[1]));
+    assert!(env.cardano_is_verified(id, &cert_hashes[2]));
+    assert!(env.cardano_is_verified(id, &cert_hashes[3]));
+    assert_hedge_untouched(&env, id);
+
+    let expected_hash: [u8; 32] = from_hex(&fixture.tx_body_hash)
+        .try_into()
+        .expect("32-byte tx_body_hash");
+    let expected_msg = cardano_finality_message(&expected_hash);
+    let cached_chain_proof = CardanoFinalityProof {
+        tx: from_hex(&fixture.tx_hex),
+        certificates: Vec::new(),
+        transactions_proof: fixture.transactions_proof.clone(),
+    };
+    let cert = retry_if_deriving(CARDANO_BASE_FEE, || {
+        env.certify_cardano(id, &cached_chain_proof, CARDANO_BASE_FEE)
+    });
+    assert_eq!(cert.tx_body_hash, expected_hash.to_vec());
+    assert!(verify_falcon_finality(
+        Some(&pk),
+        &expected_msg,
+        &cert.signature
+    ));
+
+    let stable_with_chain = env.pic.get_stable_memory(id);
+    let magic_offset = find_subslice(&stable_with_chain, b"FCMC")
+        .expect("persisted VerifiedChain snapshot must exist in stable memory");
+
+    // 3a. Corrupt JSON payload in MemoryId(3) fails closed to an empty chain without trapping.
+    let mut corrupt_payload = stable_with_chain.clone();
+    corrupt_payload[magic_offset + 12..magic_offset + 20].copy_from_slice(b"corrupt!");
+    upgrade_from_raw_stable(&env, id, corrupt_payload, &test_wasm);
+    for hash in &cert_hashes {
+        assert!(!env.cardano_is_verified(id, hash));
+    }
+    assert_hedge_untouched(&env, id);
+
+    // 3b. Mismatched schema version in header fails closed to an empty chain without trapping.
+    let mut bad_version = stable_with_chain.clone();
+    bad_version[magic_offset + 4..magic_offset + 8].copy_from_slice(&99u32.to_be_bytes());
+    upgrade_from_raw_stable(&env, id, bad_version, &test_wasm);
+    for hash in &cert_hashes {
+        assert!(!env.cardano_is_verified(id, hash));
+    }
+    assert_hedge_untouched(&env, id);
+
+    // 3c. Wrong-network snapshot fails closed to an empty chain without trapping.
+    let mut wrong_network = stable_with_chain.clone();
+    let net_needle = b"\"network\":\"mainnet\"";
+    let net_rel = find_subslice(&wrong_network[magic_offset..], net_needle)
+        .expect("snapshot JSON contains network field");
+    let net_pos = magic_offset + net_rel;
+    wrong_network[net_pos..net_pos + net_needle.len()].copy_from_slice(b"\"network\":\"preprod\"");
+    upgrade_from_raw_stable(&env, id, wrong_network, &test_wasm);
+    for hash in &cert_hashes {
+        assert!(!env.cardano_is_verified(id, hash));
+    }
+    assert_hedge_untouched(&env, id);
+
+    // 3d. Wrong-genesis upgrade (test genesis_vk -> mainnet MITHRIL_GENESIS_VK) fails closed
+    // without trapping, preserves StableHedgeStore, and accepts the mainnet genesis certificate.
+    upgrade_from_raw_stable(&env, id, stable_with_chain, &test_wasm);
+    assert!(env.cardano_is_verified(id, &cert_hashes[3]));
+    for _ in 0..10 {
+        env.pic.tick();
+    }
+    env.upgrade_wasm(id, mainnet_wasm, FinalityCanister::Cardano.upgrade_arg());
+    for hash in &cert_hashes {
+        assert!(!env.cardano_is_verified(id, hash));
+    }
+    assert_hedge_untouched(&env, id);
+
+    let one_cert_fee = CARDANO_BASE_FEE + CARDANO_PER_CERT_FEE;
+    let (res, refunded) = env.add_cardano_certificates(
+        id,
+        vec![CARDANO_GENESIS_CERTIFICATE.to_string()],
+        one_cert_fee,
+    );
+    res.expect("mainnet genesis verifies after fail-closed reset");
+    assert_eq!(refunded, 0);
+    assert!(env.cardano_is_verified(id, CARDANO_GENESIS_HASH));
+
+    for _ in 0..10 {
+        env.pic.tick();
+    }
+    env.upgrade_wasm(id, mainnet_wasm, FinalityCanister::Cardano.upgrade_arg());
+    assert!(env.cardano_is_verified(id, CARDANO_GENESIS_HASH));
+    assert_hedge_untouched(&env, id);
 }
 
 #[test]

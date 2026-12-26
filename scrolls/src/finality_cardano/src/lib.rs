@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 mod mithril_verify;
+mod stable;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -82,6 +83,42 @@ const VERIFY_CYCLES_PER_CERT: u128 = 5_000_000_000;
 #[cfg(not(test))]
 const VERIFY_CYCLES_BASE: u128 = 5_000_000_000;
 
+fn log_upgrade(msg: &str) {
+    #[cfg(target_arch = "wasm32")]
+    ic_cdk::println!("{msg}");
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{msg}");
+}
+
+fn save_chain_to_stable() {
+    let mem = stable::chain_memory();
+    CHAIN.with_borrow(|chain| {
+        if let Err(err) = stable::save(&mem, chain) {
+            stable::clear(&mem);
+            log_upgrade(&format!(
+                "finality_cardano: failed to persist Mithril chain in pre_upgrade: {err:#}"
+            ));
+        }
+    });
+}
+
+fn restore_chain_from_stable() {
+    let mem = stable::chain_memory();
+    let expected_vk = genesis_vk();
+    let restored = match stable::load(&mem, expected_vk, MITHRIL_NETWORK) {
+        Ok(Some(chain)) => chain,
+        Ok(None) => VerifiedChain::new(expected_vk, MITHRIL_NETWORK),
+        Err(err) => {
+            stable::clear(&mem);
+            log_upgrade(&format!(
+                "finality_cardano: ignoring incompatible or corrupt Mithril chain in post_upgrade: {err:#}"
+            ));
+            VerifiedChain::new(expected_vk, MITHRIL_NETWORK)
+        }
+    };
+    CHAIN.with_borrow_mut(|chain| *chain = restored);
+}
+
 #[ic_cdk::init]
 fn init(args: Option<InitArgs>) {
     StableHedgeStore
@@ -89,11 +126,17 @@ fn init(args: Option<InitArgs>) {
         .unwrap_or_else(|e| ic_cdk::trap(&e));
 }
 
+#[ic_cdk::pre_upgrade]
+fn pre_upgrade() {
+    save_chain_to_stable();
+}
+
 #[ic_cdk::post_upgrade]
 fn post_upgrade(args: Option<InitArgs>) {
     StableHedgeStore
         .post_upgrade(args)
         .unwrap_or_else(|e| ic_cdk::trap(&e));
+    restore_chain_from_stable();
     if FinalitySigner::is_ready(&StableHedgeStore) {
         schedule_warmup(Duration::ZERO, || async {
             if !FinalitySigner::is_ready(&StableHedgeStore) {
@@ -306,6 +349,7 @@ mod tests {
         CachedPublicKey, FinalityHedgeStore, HedgeSlot, PROVISIONED_TAG, PUBLIC_KEY_LEN,
         RecordBytes, SECRET_LEN, SIGNATURE_LEN, check_value, keypair_from_parts, sign_from_parts,
     };
+    use ic_stable_structures::Memory;
     use mithril_common::messages::CertificateMessage;
     use mithril_verify::tests::{Fixture, TX, TX_BLOCK, fixture, tx_body_hash};
     use std::task::{Context, Poll, Waker};
@@ -460,5 +504,70 @@ mod tests {
             include_str!("../finality_cardano.did").trim(),
             __export_service().trim()
         );
+    }
+
+    #[test]
+    fn upgrade_roundtrip_persists_chain_and_preserves_stable_hedge_store() {
+        std::thread::spawn(|| {
+            setup_test_hedge();
+            let expected_record = StableHedgeStore.read();
+            let expected_key_name = StableHedgeStore.vetkd_key_name();
+            let expected_pk = StableHedgeStore.load_cached_public_key().unwrap();
+
+            // 1. Existing canister with no persisted chain (MemoryId(3) unallocated) upgrades cleanly.
+            assert_eq!(stable::chain_memory().size(), 0);
+            restore_chain_from_stable();
+            let genesis_hash = parse_certificate(GENESIS_CERTIFICATE).unwrap().hash;
+            assert!(!is_verified(genesis_hash.clone()));
+
+            // 2. Certificates added before upgrade survive pre_upgrade -> heap wipe -> post_upgrade.
+            add_certificates(vec![GENESIS_CERTIFICATE.to_string()]).unwrap();
+            assert!(is_verified(genesis_hash.clone()));
+            save_chain_to_stable();
+
+            // Simulate heap wipe on upgrade.
+            CHAIN.with_borrow_mut(|chain| {
+                *chain = VerifiedChain::new(genesis_vk(), MITHRIL_NETWORK)
+            });
+            assert!(!is_verified(genesis_hash.clone()));
+
+            restore_chain_from_stable();
+            assert!(is_verified(genesis_hash.clone()));
+
+            // 3. Corrupt stable bytes fail closed to an empty chain without trapping.
+            stable::chain_memory().write(0, b"CORRUPT_DATA");
+            restore_chain_from_stable();
+            assert!(!is_verified(genesis_hash.clone()));
+
+            // 4. Wrong genesis_vk / wrong network snapshots fail closed without trapping.
+            let mut wrong_vk = genesis_vk();
+            wrong_vk[0] ^= 0xff;
+            let wrong_vk_chain = VerifiedChain::new(wrong_vk, MITHRIL_NETWORK);
+            stable::save(&stable::chain_memory(), &wrong_vk_chain).unwrap();
+            add_certificates(vec![GENESIS_CERTIFICATE.to_string()]).unwrap();
+            assert!(is_verified(genesis_hash.clone()));
+            restore_chain_from_stable();
+            assert!(!is_verified(genesis_hash.clone()));
+
+            let wrong_net_chain = VerifiedChain::new(genesis_vk(), "preprod");
+            stable::save(&stable::chain_memory(), &wrong_net_chain).unwrap();
+            add_certificates(vec![GENESIS_CERTIFICATE.to_string()]).unwrap();
+            assert!(is_verified(genesis_hash.clone()));
+            restore_chain_from_stable();
+            assert!(!is_verified(genesis_hash));
+
+            // 5. StableHedgeStore slots (MemoryId 0..=2) are completely untouched.
+            assert_eq!(
+                StableHedgeStore.read().as_slice(),
+                expected_record.as_slice()
+            );
+            assert_eq!(StableHedgeStore.vetkd_key_name(), expected_key_name);
+            assert_eq!(
+                StableHedgeStore.load_cached_public_key().unwrap(),
+                expected_pk
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

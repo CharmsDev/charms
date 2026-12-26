@@ -28,7 +28,7 @@ Before signing, a canister controller provisions `S` using the `hedge-provision`
 - `provision : (blob) -> (Result_2)`: opens the sealed secret, commits `S` write-once in stable memory, derives and caches `(sk, pk)`, and stores the public key in stable memory.
 - `hedge_status : () -> (Result_2)`: certified update reporting provisioning state (`WaitingForProvisioningKey`, `AwaitingSecret`, or `Ready`) and `check_value(S)`.
 
-After an upgrade, `post_upgrade` schedules a background warmup timer with exponential backoff to re-derive `(sk, pk)` into heap memory automatically.
+After an upgrade, `pre_upgrade` persists the two-epoch Mithril certificate cache into `MemoryId(3)` (outside `StableHedgeStore`'s reserved `MemoryId(0..=2)`) with a versioned snapshot tagged with the genesis key and network. `post_upgrade` restores the cache and fails closed to an empty chain on missing, corrupt, or mismatched snapshots without trapping, then schedules a background warmup timer with exponential backoff to re-derive `(sk, pk)` into heap memory automatically.
 
 ## Querying and Cycle Pricing
 
