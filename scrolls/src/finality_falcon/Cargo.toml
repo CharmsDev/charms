@@ -15,7 +15,7 @@ ic-cdk-timers = "1.0"
 ic-stable-structures = "0.7.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11"
-teevm-hedge = { version = "0.3.0", features = ["falcon", "canister"] }
+teevm-hedge = { version = "0.4.0", features = ["falcon", "canister"] }
 zeroize = { version = "1.9.2", features = ["alloc", "derive"] }
 
 [dev-dependencies]
