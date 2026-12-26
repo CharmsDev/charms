@@ -383,7 +383,12 @@ mod tests {
 
     impl Released {
         fn public_values(&self) -> Vec<u8> {
-            to_serialized_pv(self.spell.version, &self.program_vk, &self.spell)
+            to_serialized_pv(
+                self.spell.version,
+                &self.program_vk,
+                crate::tx::Chain::Bitcoin,
+                &self.spell,
+            )
         }
     }
 
@@ -494,9 +499,14 @@ mod tests {
             extra_output.tx.outs.push(Default::default());
             for public_values in [
                 flipped,
-                to_serialized_pv(version, &r.program_vk, &extra_output),
-                to_serialized_pv(V0, &r.program_vk, &r.spell),
-                to_serialized_pv(V15, &r.program_vk, &r.spell),
+                to_serialized_pv(
+                    version,
+                    &r.program_vk,
+                    crate::tx::Chain::Bitcoin,
+                    &extra_output,
+                ),
+                to_serialized_pv(V0, &r.program_vk, crate::tx::Chain::Bitcoin, &r.spell),
+                to_serialized_pv(V15, &r.program_vk, crate::tx::Chain::Bitcoin, &r.spell),
             ] {
                 let err = verify_snark_proof(&r.proof, &public_values, &r.program_vk, version)
                     .unwrap_err();
@@ -601,7 +611,12 @@ mod tests {
     }
 
     fn v0_public_values() -> Vec<u8> {
-        to_serialized_pv(V0, &V0_SPELL_VK, &NormalizedSpell::default())
+        to_serialized_pv(
+            V0,
+            &V0_SPELL_VK,
+            crate::tx::Chain::Bitcoin,
+            &NormalizedSpell::default(),
+        )
     }
 
     #[test]

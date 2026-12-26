@@ -119,33 +119,46 @@ fn the_released_v15_proof_verifies_under_v15_spell_vk() {
 
 #[test]
 fn a_commitment_op_return_prev_tx_verifies_and_rejects_missing_or_mismatched_spell() {
+    let wrap = |chain: Chain, tx: &Transaction, spell_cbor: Option<Vec<u8>>| match chain {
+        Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::extended(tx.clone(), spell_cbor, None)),
+        Chain::Litecoin => Tx::Litecoin(LitecoinTx::extended(tx.clone(), spell_cbor, None)),
+        Chain::Dogecoin => Tx::Dogecoin(DogecoinTx::extended(tx.clone(), spell_cbor, None)),
+        _ => unreachable!(),
+    };
+    let chains = [Chain::Bitcoin, Chain::Litecoin, Chain::Dogecoin];
+    for chain in chains {
+        let (source, spell_cbor) = proven_commitment(
+            bitcoin_tx(vec![spending(&utxo(&funding(0xaa), 0))], vec![plain(5_000)]),
+            &token_spell(&[1000]),
+            &SELF_VK,
+            chain,
+        );
+        assert_eq!(source.output.last().unwrap().script_pubkey.len(), 39);
+        let spell = hosted(&[utxo(&source, 0)], &token_spell(&[1000]));
+        check(&prover_input(
+            spell.clone(),
+            vec![wrap(chain, &source, Some(spell_cbor.clone()))],
+        ))
+        .unwrap();
+
+        for other in chains.into_iter().filter(|&c| c != chain) {
+            assert_rejected(
+                &prover_input(
+                    spell.clone(),
+                    vec![wrap(other, &source, Some(spell_cbor.clone()))],
+                ),
+                "not a simple transfer",
+            );
+        }
+    }
+
     let (source, spell_cbor) = proven_commitment(
         bitcoin_tx(vec![spending(&utxo(&funding(0xaa), 0))], vec![plain(5_000)]),
         &token_spell(&[1000]),
         &SELF_VK,
+        Chain::Bitcoin,
     );
-    assert_eq!(source.output.last().unwrap().script_pubkey.len(), 39);
     let spell = hosted(&[utxo(&source, 0)], &token_spell(&[1000]));
-
-    for prev_tx in [
-        Tx::Bitcoin(BitcoinTx::extended(
-            source.clone(),
-            Some(spell_cbor.clone()),
-            None,
-        )),
-        Tx::Litecoin(LitecoinTx::extended(
-            source.clone(),
-            Some(spell_cbor.clone()),
-            None,
-        )),
-        Tx::Dogecoin(DogecoinTx::extended(
-            source.clone(),
-            Some(spell_cbor.clone()),
-            None,
-        )),
-    ] {
-        check(&prover_input(spell.clone(), vec![prev_tx])).unwrap();
-    }
 
     // Missing Extended.spell (both Simple and Extended { spell: None }) must fail closed.
     for missing in [

@@ -28,7 +28,7 @@ use charms_client::{
         scrolls_p2pkh_script_sig, scrolls_p2tr_script_pubkey, scrolls_signing_nonce,
         scrolls_signing_nonce_from_creating_tx, scrolls_witness,
     },
-    tx::{EnchantedTx, Tx, to_serialized_pv},
+    tx::{Chain, EnchantedTx, Tx, to_serialized_pv},
     utxo_id_hash,
 };
 use charms_data::{App, Data, NativeOutput, UtxoId, util};
@@ -735,7 +735,7 @@ impl Recorder<'_> {
             spell_cbor: util::write(&spell).unwrap(),
             falcon_proof: proof.clone(),
         };
-        let public_values = to_serialized_pv(16, &w.spell_vk, &spell);
+        let public_values = to_serialized_pv(16, &w.spell_vk, Chain::Ethereum, &spell);
         let digest = eth_verifier_digest(ETH_CHAIN_ID, &ETH_CHARMS_PROXY, &public_values, &proof);
         let run = self.teevm.run(
             w.user,

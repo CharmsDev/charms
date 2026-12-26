@@ -171,32 +171,38 @@ mod tests {
         let spell_vk = [0x16; 32];
         let mut rng = ChaCha20Rng::seed_from_u64(42);
         let (secret_key, public_key) = keygen_falcon_1024(&mut rng);
-        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, &committed);
-        let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
-        let spell_cbor = charms_data::util::write(&(&carried, proof)).unwrap();
 
-        let commitment_script = utxo_tx::spell_commitment_op_return(&spell_cbor);
-        assert_eq!(commitment_script.len(), 39);
+        let build_tx = |chain: tx::Chain, rng: &mut ChaCha20Rng| -> (String, Vec<u8>) {
+            let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, chain, &committed);
+            let proof = sign_falcon_1024(&secret_key, &public_values, rng).unwrap();
+            let spell_cbor = charms_data::util::write(&(&carried, proof)).unwrap();
 
-        let mut raw_tx = Vec::new();
-        raw_tx.extend_from_slice(&2u32.to_le_bytes()); // version 2
-        raw_tx.push(1); // 1 input
-        raw_tx.extend_from_slice(&prev_txid);
-        raw_tx.extend_from_slice(&0u32.to_le_bytes()); // vout 0
-        raw_tx.push(0); // empty script_sig
-        raw_tx.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
-        raw_tx.push(2); // 2 outputs
-        raw_tx.extend_from_slice(&coin_amount.to_le_bytes());
-        raw_tx.push(coin_script.len() as u8);
-        raw_tx.extend_from_slice(&coin_script);
-        raw_tx.extend_from_slice(&0u64.to_le_bytes());
-        raw_tx.push(commitment_script.len() as u8);
-        raw_tx.extend_from_slice(commitment_script.as_bytes());
-        raw_tx.extend_from_slice(&0u32.to_le_bytes()); // locktime
+            let commitment_script = utxo_tx::spell_commitment_op_return(&spell_cbor);
+            assert_eq!(commitment_script.len(), 39);
 
-        let tx_hex = encode_hex(&raw_tx);
-        let bitcoin_inner = utxo_tx::BitcoinTx::from_hex(&tx_hex).unwrap();
-        let dogecoin_inner = utxo_tx::DogecoinTx::from_hex(&tx_hex).unwrap();
+            let mut raw_tx = Vec::new();
+            raw_tx.extend_from_slice(&2u32.to_le_bytes()); // version 2
+            raw_tx.push(1); // 1 input
+            raw_tx.extend_from_slice(&prev_txid);
+            raw_tx.extend_from_slice(&0u32.to_le_bytes()); // vout 0
+            raw_tx.push(0); // empty script_sig
+            raw_tx.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+            raw_tx.push(2); // 2 outputs
+            raw_tx.extend_from_slice(&coin_amount.to_le_bytes());
+            raw_tx.push(coin_script.len() as u8);
+            raw_tx.extend_from_slice(&coin_script);
+            raw_tx.extend_from_slice(&0u64.to_le_bytes());
+            raw_tx.push(commitment_script.len() as u8);
+            raw_tx.extend_from_slice(commitment_script.as_bytes());
+            raw_tx.extend_from_slice(&0u32.to_le_bytes()); // locktime
+
+            (encode_hex(&raw_tx), spell_cbor)
+        };
+
+        let (btc_hex, btc_spell_cbor) = build_tx(tx::Chain::Bitcoin, &mut rng);
+        let (doge_hex, doge_spell_cbor) = build_tx(tx::Chain::Dogecoin, &mut rng);
+        let bitcoin_inner = utxo_tx::BitcoinTx::from_hex(&btc_hex).unwrap();
+        let dogecoin_inner = utxo_tx::DogecoinTx::from_hex(&doge_hex).unwrap();
 
         let pins = VerificationPins {
             v16_falcon_pubkey: Some(public_key),
@@ -206,12 +212,12 @@ mod tests {
         for tx in [
             Tx::Bitcoin(utxo_tx::BitcoinTx::extended(
                 bitcoin_inner.inner().clone(),
-                Some(spell_cbor.clone()),
+                Some(btc_spell_cbor.clone()),
                 None,
             )),
             Tx::Dogecoin(utxo_tx::DogecoinTx::extended(
                 dogecoin_inner.inner().clone(),
-                Some(spell_cbor.clone()),
+                Some(doge_spell_cbor.clone()),
                 None,
             )),
         ] {
@@ -231,6 +237,28 @@ mod tests {
                 .expect_err("no V16_FALCON_PUBKEY");
         }
 
+        // Cross-chain replay of a v16 proof must fail.
+        extract_and_verify_spell_with_pins(
+            &Tx::Dogecoin(utxo_tx::DogecoinTx::extended(
+                bitcoin_inner.inner().clone(),
+                Some(btc_spell_cbor),
+                None,
+            )),
+            &spell_vk,
+            &pins,
+        )
+        .expect_err("Bitcoin proof replayed on Dogecoin");
+        extract_and_verify_spell_with_pins(
+            &Tx::Bitcoin(utxo_tx::BitcoinTx::extended(
+                dogecoin_inner.inner().clone(),
+                Some(doge_spell_cbor),
+                None,
+            )),
+            &spell_vk,
+            &pins,
+        )
+        .expect_err("Dogecoin proof replayed on Bitcoin");
+
         // Missing off-chain spell bytes for a 32-byte commitment must fail.
         extract_and_verify_spell_with_pins(&Tx::Dogecoin(dogecoin_inner), &spell_vk, &pins)
             .expect_err("missing off-chain spell bytes");
@@ -249,7 +277,7 @@ mod tests {
         let spell_vk = [7; 32];
         let mut rng = ChaCha20Rng::seed_from_u64(16);
         let (secret_key, public_key) = keygen_falcon_1024(&mut rng);
-        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, &spell);
+        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, tx::Chain::Ethereum, &spell);
         let falcon_proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
         let proof = [vec![0; 64], falcon_proof].concat();
         let record = record_with_proof(&spell, proof, 1, [0x33; 20], spell_vk).unwrap();

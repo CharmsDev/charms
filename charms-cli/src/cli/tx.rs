@@ -21,12 +21,10 @@ use charms_client::{
 const PRE_V16_GROTH16_DISABLED: &str = "pre-v16-groth16";
 
 trait TaggedUtxoChain: UtxoChain {
-    const CHAIN: Chain;
     fn from_tagged_tx(tx: Tx) -> Option<UtxoTx<Self>>;
 }
 
 impl TaggedUtxoChain for Bitcoin {
-    const CHAIN: Chain = Chain::Bitcoin;
     fn from_tagged_tx(tx: Tx) -> Option<UtxoTx<Self>> {
         match tx {
             Tx::Bitcoin(tx) => Some(tx),
@@ -36,7 +34,6 @@ impl TaggedUtxoChain for Bitcoin {
 }
 
 impl TaggedUtxoChain for Litecoin {
-    const CHAIN: Chain = Chain::Litecoin;
     fn from_tagged_tx(tx: Tx) -> Option<UtxoTx<Self>> {
         match tx {
             Tx::Litecoin(tx) => Some(tx),
@@ -46,7 +43,6 @@ impl TaggedUtxoChain for Litecoin {
 }
 
 impl TaggedUtxoChain for Dogecoin {
-    const CHAIN: Chain = Chain::Dogecoin;
     fn from_tagged_tx(tx: Tx) -> Option<UtxoTx<Self>> {
         match tx {
             Tx::Dogecoin(tx) => Some(tx),
@@ -279,7 +275,7 @@ mod tests {
         }
     }
 
-    fn prove_fixtures() -> (
+    fn prove_fixtures(host_chain: charms_client::tx::Chain) -> (
         Transaction,
         Transaction,
         Vec<u8>,
@@ -293,7 +289,7 @@ mod tests {
         let dummy_inline =
             base_tx(spell_op_return(&util::write(&(&carried, Vec::<u8>::new())).unwrap()).unwrap());
         let committed = BitcoinTx::Simple(dummy_inline).spell_for_display().unwrap();
-        let pv = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+        let pv = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, host_chain, &committed);
         let proof = sign_falcon_1024(&sk, &pv, &mut rng).unwrap();
         let spell_cbor = util::write(&(&carried, proof)).unwrap();
 
@@ -389,37 +385,42 @@ mod tests {
 
     #[test]
     fn parse_utxo_tx_supports_inline_hex_and_extended_commitments_on_all_utxo_chains() {
-        let (inline_tx, commitment_tx, spell_cbor, committed, pins) = prove_fixtures();
-
+        let (btc_inline, btc_commit, btc_cbor, btc_committed, btc_pins) =
+            prove_fixtures(charms_client::tx::Chain::Bitcoin);
         assert_chain_formats::<Bitcoin>(
             Tx::Bitcoin,
-            &inline_tx,
-            &commitment_tx,
-            &spell_cbor,
-            &committed,
-            &pins,
+            &btc_inline,
+            &btc_commit,
+            &btc_cbor,
+            &btc_committed,
+            &btc_pins,
         );
+        let (ltc_inline, ltc_commit, ltc_cbor, ltc_committed, ltc_pins) =
+            prove_fixtures(charms_client::tx::Chain::Litecoin);
         assert_chain_formats::<Litecoin>(
             Tx::Litecoin,
-            &inline_tx,
-            &commitment_tx,
-            &spell_cbor,
-            &committed,
-            &pins,
+            &ltc_inline,
+            &ltc_commit,
+            &ltc_cbor,
+            &ltc_committed,
+            &ltc_pins,
         );
+        let (doge_inline, doge_commit, doge_cbor, doge_committed, doge_pins) =
+            prove_fixtures(charms_client::tx::Chain::Dogecoin);
         assert_chain_formats::<Dogecoin>(
             Tx::Dogecoin,
-            &inline_tx,
-            &commitment_tx,
-            &spell_cbor,
-            &committed,
-            &pins,
+            &doge_inline,
+            &doge_commit,
+            &doge_cbor,
+            &doge_committed,
+            &doge_pins,
         );
     }
 
     #[test]
     fn parse_utxo_tx_rejects_mismatched_chain_tags_and_invalid_inputs() {
-        let (_, commitment_tx, spell_cbor, _, _) = prove_fixtures();
+        let (_, commitment_tx, spell_cbor, _, _) =
+            prove_fixtures(charms_client::tx::Chain::Bitcoin);
 
         let ltc_tagged = Tx::Litecoin(LitecoinTx::extended(
             commitment_tx.clone(),
@@ -454,10 +455,6 @@ mod tests {
 
     #[tokio::test]
     async fn show_spell_with_blobs_hydrates_commitment_backed_tx_on_all_three_utxo_chains() {
-        let (_, commitment_tx, spell_cbor, committed, pins) = prove_fixtures();
-        let hash = *blake3::hash(&spell_cbor).as_bytes();
-        let raw_hex = serialize_hex(&commitment_tx);
-
         struct SingleBlobTransport {
             expected: [u8; 32],
             blob: Vec<u8>,
@@ -488,17 +485,21 @@ mod tests {
             }
         }
 
-        let transport = SingleBlobTransport {
-            expected: hash,
-            blob: spell_cbor.clone(),
-        };
         let canister = candid::Principal::from_slice(&[0x55; 10]);
-        let client = BlobsClient::new(
-            &transport,
-            charms::blobs::BlobsConfig::default().with_canister_id(Some(canister)),
-        );
 
         for chain in [Chain::Bitcoin, Chain::Litecoin, Chain::Dogecoin] {
+            let (_, commitment_tx, spell_cbor, committed, pins) = prove_fixtures(chain);
+            let hash = *blake3::hash(&spell_cbor).as_bytes();
+            let raw_hex = serialize_hex(&commitment_tx);
+            let transport = SingleBlobTransport {
+                expected: hash,
+                blob: spell_cbor,
+            };
+            let client = BlobsClient::new(
+                &transport,
+                charms::blobs::BlobsConfig::default().with_canister_id(Some(canister)),
+            );
+
             let bare = parse_tx_for_chain(chain, &raw_hex).unwrap();
             assert!(needs_offchain_spell(&bare));
             let hydrated = client.fetch_utxo_spell(bare).await.unwrap();

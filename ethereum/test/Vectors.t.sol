@@ -41,6 +41,7 @@ contract VectorsTest is Test {
     }
 
     struct SharedPublicValuesVector {
+        string hostChain;
         string name;
         bytes publicValues;
         bytes spellCbor;
@@ -67,19 +68,20 @@ contract VectorsTest is Test {
             SpellVector memory v = vectors[i];
             bytes memory cbor = SpellCodec.encode(v.spell);
             assertEq(cbor, v.spellCbor, v.name);
-            assertEq(SpellCodec.publicValues(v.programVKey, cbor), v.publicValues, v.name);
-            assertEq(
-                SpellCodec.publicValuesLength(v.programVKey, cbor.length),
-                v.publicValues.length,
-                v.name
-            );
+            if (v.spell.version == 16) {
+                assertEq(SpellCodec.publicValues(v.programVKey, cbor), v.publicValues, v.name);
+                assertEq(
+                    SpellCodec.publicValuesLength(v.programVKey, cbor.length),
+                    v.publicValues.length,
+                    v.name
+                );
+            }
             assertEq(CharmsIds.ethTxId(v.chainId, v.charms, v.anchor, cbor), v.ethTxId, v.name);
         }
     }
 
-    /// @notice v15 and v16 commit the same CBOR pair: `programVKey` as an array of 32 uints, then
-    /// the spell CBOR byte for byte.
-    function test_publicValuesFrameTheSpellCborTheSameForV15AndV16() public view {
+    /// @notice v15 commits `(programVKey, spell)`; v16 commits `(programVKey, "ethereum", spell)`.
+    function test_publicValuesFrameTheSpellCborForV15AndV16() public view {
         SpellVector[] memory vectors = _spells();
         uint256[2] memory perVersion;
         for (uint256 i; i < vectors.length; ++i) {
@@ -91,7 +93,15 @@ contract VectorsTest is Test {
                 uint8 x = uint8(v.programVKey[b]);
                 key = x < 24 ? abi.encodePacked(key, x) : abi.encodePacked(key, uint8(0x18), x);
             }
-            assertEq(v.publicValues, abi.encodePacked(hex"82", key, v.spellCbor), v.name);
+            if (v.spell.version == 15) {
+                assertEq(v.publicValues, abi.encodePacked(hex"82", key, v.spellCbor), v.name);
+            } else {
+                assertEq(
+                    v.publicValues,
+                    abi.encodePacked(hex"83", key, hex"68657468657265756d", v.spellCbor),
+                    v.name
+                );
+            }
             assertTrue(CborWellFormed.isSingleItem(v.spellCbor), v.name);
             assertTrue(CborWellFormed.isSingleItem(v.publicValues), v.name);
         }
@@ -105,23 +115,38 @@ contract VectorsTest is Test {
             vm.parseJsonTypeArray(
                 shared,
                 "$.cases",
-                "SharedPublicValuesVector(string name,bytes publicValues,bytes spellCbor,"
-                "bytes32 spellVk)"
+                "SharedPublicValuesVector(string hostChain,string name,bytes publicValues,"
+                "bytes spellCbor,bytes32 spellVk)"
             ),
             (SharedPublicValuesVector[])
         );
         assertEq(cases.length, 5);
+        uint256 ethCount;
+        uint256 otherCount;
         for (uint256 i; i < cases.length; ++i) {
             SharedPublicValuesVector memory v = cases[i];
-            assertEq(SpellCodec.publicValues(v.spellVk, v.spellCbor), v.publicValues, v.name);
-            assertEq(
-                SpellCodec.publicValuesLength(v.spellVk, v.spellCbor.length),
-                v.publicValues.length,
-                v.name
-            );
+            bool isEthereum = keccak256(bytes(v.hostChain)) == keccak256("ethereum");
+            if (isEthereum) {
+                assertEq(SpellCodec.publicValues(v.spellVk, v.spellCbor), v.publicValues, v.name);
+                assertEq(
+                    SpellCodec.publicValuesLength(v.spellVk, v.spellCbor.length),
+                    v.publicValues.length,
+                    v.name
+                );
+                ++ethCount;
+            } else {
+                assertNotEq(
+                    keccak256(SpellCodec.publicValues(v.spellVk, v.spellCbor)),
+                    keccak256(v.publicValues),
+                    v.name
+                );
+                ++otherCount;
+            }
             assertTrue(CborWellFormed.isSingleItem(v.spellCbor), v.name);
             assertTrue(CborWellFormed.isSingleItem(v.publicValues), v.name);
         }
+        assertGt(ethCount, 0);
+        assertGt(otherCount, 0);
     }
 
     function test_everyRustBlobIsOneWellFormedItem() public view {

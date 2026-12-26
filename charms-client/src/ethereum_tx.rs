@@ -776,7 +776,7 @@ impl EthereumTx {
             }
             _ => &self.proof,
         };
-        let public_values = tx::to_serialized_pv(spell.version, spell_vk, spell);
+        let public_values = tx::to_serialized_pv(spell.version, spell_vk, tx::Chain::Ethereum, spell);
         tx::verify_spell_proof(
             proof,
             &public_values,
@@ -2177,7 +2177,11 @@ app_public_inputs: {}
 
     /// Stand-in `r || s`, then the test-key Falcon proof under spell VK `[0; 32]`.
     fn v16_proof(spell: &NormalizedSpell) -> Vec<u8> {
-        [vec![0x5a; 64], test_falcon::prove(&[0; 32], spell)].concat()
+        [
+            vec![0x5a; 64],
+            test_falcon::prove(&[0; 32], tx::Chain::Ethereum, spell),
+        ]
+        .concat()
     }
 
     fn proved_record(spell: &NormalizedSpell, proof: Vec<u8>) -> EthereumTx {

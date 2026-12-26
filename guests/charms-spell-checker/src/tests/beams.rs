@@ -52,17 +52,18 @@ fn finality_signature(canister: u64, message: &[u8; 32]) -> Vec<u8> {
     .unwrap()
 }
 
-fn bitcoin_source() -> Transaction {
-    proven(
+fn utxo_source(host_chain: Chain) -> Transaction {
+    proven_for(
         bitcoin_tx(vec![spending(&utxo(&funding(0xcc), 0))], vec![plain(1_000)]),
         &beaming_spell(),
         &SELF_VK,
+        host_chain,
     )
 }
 
 #[test]
 fn a_bitcoin_beam_source_needs_a_bitcoin_finality_cert() {
-    let tx = bitcoin_source();
+    let tx = utxo_source(Chain::Bitcoin);
     let txid = tx.compute_txid().to_byte_array();
     let certified = |canister, signed_height| {
         let message = bitcoin_finality_message(&txid, signed_height);
@@ -83,7 +84,7 @@ fn a_bitcoin_beam_source_needs_a_bitcoin_finality_cert() {
 
 #[test]
 fn a_litecoin_beam_source_needs_a_litecoin_finality_cert() {
-    let tx = bitcoin_source();
+    let tx = utxo_source(Chain::Litecoin);
     let txid = tx.compute_txid().to_byte_array();
     let certified = |canister, message: [u8; 32]| {
         Tx::Litecoin(LitecoinTx::extended(
@@ -101,11 +102,27 @@ fn a_litecoin_beam_source_needs_a_litecoin_finality_cert() {
     assert_rejected(&claim(certified(BITCOIN_CANISTER, litecoin)), NOT_FINAL);
     let bitcoin = bitcoin_finality_message(&txid, 3_000_000);
     assert_rejected(&claim(certified(LITECOIN_CANISTER, bitcoin)), NOT_FINAL);
+
+    // Replaying a Bitcoin-proven tx with a valid Litecoin finality cert is rejected.
+    let btc_tx = utxo_source(Chain::Bitcoin);
+    let btc_txid = btc_tx.compute_txid().to_byte_array();
+    let replayed = Tx::Litecoin(LitecoinTx::extended(
+        btc_tx,
+        None,
+        Some(FinalityCert {
+            block_height: 3_000_000,
+            signature: finality_signature(
+                LITECOIN_CANISTER,
+                &litecoin_finality_message(&btc_txid, 3_000_000),
+            ),
+        }),
+    ));
+    assert_rejected(&claim(replayed), "well_formed");
 }
 
 #[test]
 fn a_dogecoin_beam_source_needs_a_dogecoin_finality_cert() {
-    let tx = bitcoin_source();
+    let tx = utxo_source(Chain::Dogecoin);
     let txid = tx.compute_txid().to_byte_array();
     let certified = |canister, message: [u8; 32]| {
         Tx::Dogecoin(DogecoinTx::extended(
@@ -168,7 +185,7 @@ fn ethereum_source(chain_id: u64) -> EthereumTx {
         dest: vec![0x77; 20],
         content: None,
     }]);
-    let proof = [vec![0; 64], prove(&SELF_VK, &spell)].concat();
+    let proof = [vec![0; 64], prove(&SELF_VK, Chain::Ethereum, &spell)].concat();
     record_with_proof(&spell, proof, chain_id, ETH_CHARMS, SELF_VK).unwrap()
 }
 

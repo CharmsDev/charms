@@ -17,17 +17,20 @@ use charms_client::{
         scrolls_p2pkh_script_pubkey, scrolls_p2pkh_script_sig, scrolls_p2pkh_sighash,
         scrolls_tapscript_sighash, scrolls_witness, verify_ecdsa_low_s,
     },
-    tx::EnchantedTx,
+    tx::{Chain, EnchantedTx},
 };
 
-const CHAINS: [ScrollsChain; 2] = [ScrollsChain::Bitcoin, ScrollsChain::Litecoin];
+const CHAINS: [(ScrollsChain, Chain); 2] = [
+    (ScrollsChain::Bitcoin, Chain::Bitcoin),
+    (ScrollsChain::Litecoin, Chain::Litecoin),
+];
 
 fn run(spend: &Spend, chain: ScrollsChain) -> anyhow::Result<[u8; 32]> {
     verify_and_sighash(&spend.stdin(), &spend.pins, chain)
 }
 
 fn assert_rejected(spend: &Spend, expected: &str) {
-    for chain in CHAINS {
+    for (chain, _) in CHAINS {
         let err = run(spend, chain).unwrap_err();
         assert!(
             format!("{err:#}").contains(expected),
@@ -77,14 +80,26 @@ fn consensus_verify(tx: &[u8], prevouts: &[bitcoin::TxOut]) -> Result<(), bitcoi
 
 #[test]
 fn a_proven_spend_yields_the_sighash_that_unlocks_the_scrolls_output() {
-    let spend = spend();
     let pubkey = scrolls_key(0x42).x_only_public_key().0;
-    let expected =
-        scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
-    for chain in CHAINS {
-        assert_eq!(run(&spend, chain).unwrap(), expected);
+    for (scrolls_chain, host_chain) in CHAINS {
+        let spend = spend_for(host_chain);
+        let expected =
+            scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
+        assert_eq!(run(&spend, scrolls_chain).unwrap(), expected);
+
+        let other = match scrolls_chain {
+            ScrollsChain::Bitcoin => ScrollsChain::Litecoin,
+            ScrollsChain::Litecoin => ScrollsChain::Bitcoin,
+            ScrollsChain::Dogecoin => unreachable!(),
+        };
+        let err = run(&spend, other).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the spending spell does not verify"),
+            "proof for {host_chain:?} must be rejected on {other:?}: `{err:#}`"
+        );
     }
 
+    let spend = spend_for(Chain::Bitcoin);
     let sighash = run(&spend, ScrollsChain::Bitcoin).unwrap();
     consensus_verify(
         &signed(&spend, sighash, &scrolls_key(0x42)),
@@ -223,14 +238,26 @@ fn witness_hosted_spell_without_op_return_is_rejected_on_bitcoin() {
 
 #[test]
 fn commitment_backed_spends_verify_when_offchain_spell_matches_and_fail_otherwise() {
-    let spend = spend_commitment();
-    assert_eq!(spend.spending_tx.output.last().unwrap().script_pubkey.len(), 39);
     let pubkey = scrolls_key(0x42).x_only_public_key().0;
-    let expected =
-        scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
-    for chain in CHAINS {
-        assert_eq!(run(&spend, chain).unwrap(), expected);
+    for (scrolls_chain, host_chain) in CHAINS {
+        let spend = spend_commitment_for(host_chain);
+        assert_eq!(
+            spend.spending_tx.output.last().unwrap().script_pubkey.len(),
+            39
+        );
+        let expected =
+            scrolls_tapscript_sighash(&spend.spending_tx, 0, &spend.prevouts, &pubkey).unwrap();
+        assert_eq!(run(&spend, scrolls_chain).unwrap(), expected);
+
+        let other = match scrolls_chain {
+            ScrollsChain::Bitcoin => ScrollsChain::Litecoin,
+            ScrollsChain::Litecoin => ScrollsChain::Bitcoin,
+            ScrollsChain::Dogecoin => unreachable!(),
+        };
+        assert!(run(&spend, other).is_err());
     }
+
+    let spend = spend_commitment_for(Chain::Bitcoin);
     let sighash = run(&spend, ScrollsChain::Bitcoin).unwrap();
     consensus_verify(
         &signed(&spend, sighash, &scrolls_key(0x42)),
@@ -315,9 +342,9 @@ fn the_scrolls_input_must_spend_the_attested_output() {
 #[test]
 fn a_coinbase_creator_needs_a_bip34_height() {
     let at_840000 = creating_tx(vec![coinbase(&[0x03, 0x40, 0xd1, 0x0c])]);
-    let spend = spend_with(at_840000, &empty_spell());
-    for chain in CHAINS {
-        run(&spend, chain).unwrap();
+    for (scrolls_chain, host_chain) in CHAINS {
+        let spend = spend_with_chain(host_chain, at_840000.clone(), &empty_spell());
+        run(&spend, scrolls_chain).unwrap();
     }
 
     let pre_bip34 = creating_tx(vec![coinbase(&[0x4f])]);
@@ -336,7 +363,7 @@ fn a_coinbase_creator_needs_a_bip34_height() {
 #[test]
 fn malformed_input_is_rejected() {
     let spend = spend();
-    for chain in CHAINS {
+    for (chain, _) in CHAINS {
         let err = verify_and_sighash(&[0xff, 0x00], &spend.pins, chain).unwrap_err();
         assert!(format!("{err:#}").contains("could not decode ScrollsSpendInput"));
     }

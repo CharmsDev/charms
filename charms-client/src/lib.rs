@@ -626,6 +626,10 @@ fn is_correct_inner(
     check_input_apps_are_referenced(spell, &prev_spells, tx_ins_beamed_source_utxos)?;
     check_prev_versioned_apps_consistency(&prev_spells)?;
     check_scroll_outputs_are_listed(spell)?;
+    check_scroll_outputs_not_beamed(spell)?;
+
+    let host = host_chain(spell, prev_txs, *scroll_chain)?;
+    ensure_non_beam_prev_txs_match_host_chain(spell, prev_txs, host)?;
 
     let scrolls_ok = host_scrolls(
         spell,
@@ -1230,6 +1234,68 @@ fn hosting_tx<'a>(spell: &NormalizedSpell, prev_txs: &'a [Tx]) -> Option<&'a Tx>
     prev_txs.iter().find(|tx| tx.tx_id() == first.0)
 }
 
+/// The chain hosting `spell`, resolved from its first input's previous transaction (or
+/// `scroll_chain` for a coinbase-hosted spell). Rejects any mismatch between `scroll_chain`
+/// and the hosting chain, and rejects coinbase-hosted spells without a UTXO `scroll_chain`.
+pub fn host_chain(
+    spell: &NormalizedSpell,
+    prev_txs: &[Tx],
+    scroll_chain: Option<Chain>,
+) -> anyhow::Result<Chain> {
+    if is_coinbase_hosted_spell(spell) {
+        let Some(declared) = scroll_chain else {
+            bail!("cannot determine the chain hosting a coinbase-hosted spell");
+        };
+        ensure!(
+            matches!(declared, Chain::Bitcoin | Chain::Litecoin | Chain::Dogecoin),
+            "coinbase-hosted spells are only valid on UTXO chains, not {}",
+            declared.as_ref()
+        );
+        return Ok(declared);
+    }
+    let host = hosting_tx(spell, prev_txs)
+        .map(Chain::from)
+        .ok_or_else(|| anyhow!("cannot determine the chain hosting the spell"))?;
+    if let Some(declared) = scroll_chain {
+        ensure!(
+            host == declared,
+            "Scrolls chain {} differs from the hosting chain {}",
+            declared.as_ref(),
+            host.as_ref()
+        );
+    }
+    Ok(host)
+}
+
+/// Reject any direct input or reference whose previous transaction is on a different chain
+/// than `host_chain`. Beam sources remain allowed on other chains.
+pub fn ensure_non_beam_prev_txs_match_host_chain(
+    spell: &NormalizedSpell,
+    prev_txs: &[Tx],
+    host_chain: Chain,
+) -> anyhow::Result<()> {
+    let by_id = crate::tx::by_txid(prev_txs);
+    let direct_inputs = (!is_coinbase_hosted_spell(spell))
+        .then_some(spell.tx.ins.as_deref())
+        .flatten()
+        .into_iter()
+        .flatten();
+    for utxo in direct_inputs.chain(spell.tx.refs.iter().flatten()) {
+        let tx = by_id
+            .get(&utxo.0)
+            .ok_or_else(|| anyhow!("missing previous transaction {} for non-beam UTXO", utxo.0))?;
+        let tx_chain = Chain::from(tx);
+        ensure!(
+            tx_chain == host_chain,
+            "non-beam previous transaction {} is on {}, but the spell is hosted on {}",
+            utxo.0,
+            tx_chain.as_ref(),
+            host_chain.as_ref()
+        );
+    }
+    Ok(())
+}
+
 fn host_scrolls(
     spell: &NormalizedSpell,
     prev_txs: &[Tx],
@@ -1240,20 +1306,7 @@ fn host_scrolls(
     let Some(scrolls) = spell.tx.scrolls.as_ref().filter(|s| !s.is_empty()) else {
         return Ok(true);
     };
-    let chain = match (hosting_tx(spell, prev_txs).map(Chain::from), scroll_chain) {
-        (Some(host), Some(declared)) => {
-            ensure!(
-                host == declared,
-                "Scrolls chain {} differs from the hosting chain {}",
-                declared.as_ref(),
-                host.as_ref()
-            );
-            host
-        }
-        (Some(host), None) => host,
-        (None, Some(declared)) if is_coinbase_hosted_spell(spell) => declared,
-        _ => bail!("cannot determine the chain hosting the Scrolls outputs"),
-    };
+    let chain = host_chain(spell, prev_txs, scroll_chain)?;
     let (scrolls_vk, scheme) = match chain {
         Chain::Bitcoin => (&pins.scrolls_bitcoin_vk, SignatureScheme::Schnorr_Secp256k1),
         Chain::Litecoin => (
@@ -1349,6 +1402,22 @@ fn check_scroll_outputs_are_listed(spell: &NormalizedSpell) -> anyhow::Result<()
     Ok(())
 }
 
+/// Reject any spell where an output index appears in both `tx.scrolls` and `tx.beamed_outs`.
+///
+/// `beamed_outs` is not exposed to app `Transaction`, so listing a Scrolls output as beamed
+/// would permanently strand its locked native coins while minted tokens continue circulating.
+pub fn check_scroll_outputs_not_beamed(spell: &NormalizedSpell) -> anyhow::Result<()> {
+    if let (Some(scrolls), Some(beamed_outs)) = (&spell.tx.scrolls, &spell.tx.beamed_outs) {
+        for &i in scrolls {
+            ensure!(
+                !beamed_outs.contains_key(&i),
+                "output #{i} cannot appear in both `tx.scrolls` and `tx.beamed_outs`"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Reject a token charm whose output amount is zero.
 pub fn ensure_no_zero_amounts(norm_spell: &NormalizedSpell) -> anyhow::Result<()> {
     let apps = apps(norm_spell);
@@ -1394,9 +1463,11 @@ mod test {
     use crate::{BeamSource, NormalizedSpell};
     use bitcoin::{
         CompressedPublicKey,
+        hashes::Hash,
         secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey},
     };
     use charms_data::{App, AppSignature, Data, NativeOutput, TxId, UtxoId, VersionedApp, util};
+    use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
     use std::str::FromStr;
     use test_strategy::proptest;
 
@@ -2377,7 +2448,24 @@ app_public_inputs: {}
         spell.tx.ins = Some(vec![coinbase_utxo_id(840_000)]);
         spell.tx.outs = vec![NormalizedCharms::new()];
         let pins = VerificationPins::default();
-        assert!(is_correct_with_pins(&prover_input(spell.clone(), vec![]), &pins).unwrap());
+
+        // Missing scroll_chain must be rejected for coinbase-hosted spells.
+        let err = is_correct_with_pins(&prover_input(spell.clone(), vec![]), &pins).unwrap_err();
+        assert!(err.to_string().contains("cannot determine"), "{err}");
+
+        let mut input = prover_input(spell.clone(), vec![]);
+        input.scroll_chain = Some(Chain::Bitcoin);
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
+
+        for non_utxo in [Chain::Cardano, Chain::Ethereum] {
+            let mut bad = prover_input(spell.clone(), vec![]);
+            bad.scroll_chain = Some(non_utxo);
+            let err = is_correct_with_pins(&bad, &pins).unwrap_err();
+            assert!(
+                err.to_string().contains("only valid on UTXO chains"),
+                "{err}"
+            );
+        }
 
         let charms_tx = to_tx(&spell, &BTreeMap::new(), &BTreeMap::new(), &[]);
         assert!(charms_tx.ins[0].1.is_empty());
@@ -2537,20 +2625,30 @@ app_public_inputs: {}
         spell.tx.refs = Some(vec![UtxoId(ref_tx.tx_id(), 0)]);
         spell.tx.outs = vec![NormalizedCharms::new()];
         let pins = VerificationPins::default();
-        let check = |spell: &NormalizedSpell, prev_txs: &[&Tx]| {
+        let check = |spell: &NormalizedSpell, prev_txs: &[&Tx], chain: Option<Chain>| {
             let prev_txs = prev_txs.iter().map(|&tx| tx.clone()).collect();
-            is_correct_with_pins(&prover_input(spell.clone(), prev_txs), &pins)
+            let mut input = prover_input(spell.clone(), prev_txs);
+            input.scroll_chain = chain;
+            is_correct_with_pins(&input, &pins)
         };
 
-        assert!(check(&spell, &[&ref_tx]).unwrap());
-        assert!(check(&spell, &[]).is_err());
+        assert!(check(&spell, &[&ref_tx], Some(Chain::Bitcoin)).unwrap());
+        assert!(check(&spell, &[&ref_tx], None).is_err());
+        let wrong_chain_ref = check(&spell, &[&ref_tx], Some(Chain::Litecoin)).unwrap_err();
+        assert!(
+            wrong_chain_ref
+                .to_string()
+                .contains("is on bitcoin, but the spell is hosted on litecoin"),
+            "{wrong_chain_ref}"
+        );
+        assert!(check(&spell, &[], Some(Chain::Bitcoin)).is_err());
         let mut without_refs = spell.clone();
         without_refs.tx.refs = None;
         for (spell, prev_txs) in [
             (&spell, vec![&ref_tx, &unrelated]),
             (&without_refs, vec![&ref_tx]),
         ] {
-            let err = check(spell, &prev_txs).unwrap_err();
+            let err = check(spell, &prev_txs, Some(Chain::Bitcoin)).unwrap_err();
             assert!(
                 err.to_string().contains("prev_txs must be exactly"),
                 "{err}"
@@ -2561,7 +2659,12 @@ app_public_inputs: {}
     #[test]
     fn a_reference_may_come_from_a_transaction_no_input_spends() {
         let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
-        let ref_tx = Tx::try_from(SAMPLE_CARDANO_TX_HEX).unwrap();
+        let mut ref_inner = match &host {
+            Tx::Bitcoin(b) => b.inner().clone(),
+            _ => unreachable!(),
+        };
+        ref_inner.lock_time = bitcoin::absolute::LockTime::from_height(1).unwrap();
+        let ref_tx = Tx::Bitcoin(BitcoinTx::Simple(ref_inner));
         let mut spell = NormalizedSpell::default();
         spell.tx.ins = Some(vec![UtxoId(host.tx_id(), 0)]);
         spell.tx.refs = Some(vec![UtxoId(ref_tx.tx_id(), 0)]);
@@ -2599,7 +2702,13 @@ app_public_inputs: {}
         let mut carried = NormalizedSpell::default();
         carried.app_public_inputs.insert(app.clone(), Data::empty());
         carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
-        let (tx, _) = proven_v16_tx(vec![spending([1; 32], 0)], 1, &[0; 32], &carried);
+        let (tx, _) = proven_v16_tx(
+            vec![spending([1; 32], 0)],
+            1,
+            &[0; 32],
+            Chain::Bitcoin,
+            &carried,
+        );
         Tx::Bitcoin(BitcoinTx::Simple(tx))
     }
 
@@ -2787,5 +2896,249 @@ app_public_inputs: {}
         );
         assert!(check_app_version_continuity(&spell, &prev_spells, &no_beams).is_err());
         assert!(collect_version_changed_apps(&spell, &prev_spells, &no_beams).is_empty());
+    }
+
+    #[test]
+    fn non_beam_prev_txs_must_match_host_chain_and_scroll_chain_cannot_mismatch() {
+        let btc = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let ltc_inner = match &btc {
+            Tx::Bitcoin(b) => {
+                let mut t = b.inner().clone();
+                t.lock_time = bitcoin::absolute::LockTime::from_height(2).unwrap();
+                t
+            }
+            _ => unreachable!(),
+        };
+        let ltc = Tx::Litecoin(LitecoinTx::Simple(ltc_inner));
+        let cardano = Tx::try_from(SAMPLE_CARDANO_TX_HEX).unwrap();
+        let pins = VerificationPins::default();
+
+        // Direct inputs from two different chains are rejected.
+        let mut mixed_ins = NormalizedSpell::default();
+        mixed_ins.tx.ins = Some(vec![UtxoId(btc.tx_id(), 0), UtxoId(ltc.tx_id(), 0)]);
+        mixed_ins.tx.outs = vec![NormalizedCharms::new()];
+        let err = is_correct_with_pins(
+            &prover_input(mixed_ins, vec![btc.clone(), ltc.clone()]),
+            &pins,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is on litecoin, but the spell is hosted on bitcoin"),
+            "{err}"
+        );
+
+        // A reference from a different chain is rejected.
+        let mut cross_ref = NormalizedSpell::default();
+        cross_ref.tx.ins = Some(vec![UtxoId(btc.tx_id(), 0)]);
+        cross_ref.tx.refs = Some(vec![UtxoId(cardano.tx_id(), 0)]);
+        cross_ref.tx.outs = vec![NormalizedCharms::new()];
+        let err = is_correct_with_pins(
+            &prover_input(cross_ref, vec![btc.clone(), cardano]),
+            &pins,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is on cardano, but the spell is hosted on bitcoin"),
+            "{err}"
+        );
+
+        // A mismatched scroll_chain is rejected even when the spell has no Scrolls outputs.
+        let mut plain = NormalizedSpell::default();
+        plain.tx.ins = Some(vec![UtxoId(btc.tx_id(), 0)]);
+        plain.tx.outs = vec![NormalizedCharms::new()];
+        let mut mismatched = prover_input(plain.clone(), vec![btc.clone()]);
+        mismatched.scroll_chain = Some(Chain::Litecoin);
+        let err = is_correct_with_pins(&mismatched, &pins).unwrap_err();
+        assert!(
+            err.to_string().contains("differs from the hosting chain"),
+            "{err}"
+        );
+
+        // Matching scroll_chain on a non-coinbase spell is accepted.
+        let mut matched = prover_input(plain, vec![btc]);
+        matched.scroll_chain = Some(Chain::Bitcoin);
+        assert!(is_correct_with_pins(&matched, &pins).unwrap());
+    }
+
+    #[test]
+    fn cross_chain_v16_proof_is_rejected_as_direct_prev_tx_and_as_beam_source() {
+        let app = an_app();
+        let pins = test_falcon::pins();
+
+        // Direct prev_tx: a spell proven for Litecoin replayed as a Bitcoin prev_tx must yield an
+        // empty virtual spell, so spending its tokens fails the simple-transfer check.
+        let mut carried = NormalizedSpell::default();
+        carried.app_public_inputs.insert(app.clone(), Data::empty());
+        carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
+        let (ltc_proven_tx, _) = proven_v16_tx(
+            vec![spending([0x55; 32], 0)],
+            1,
+            &[0; 32],
+            Chain::Litecoin,
+            &carried,
+        );
+        let replayed_as_btc = Tx::Bitcoin(BitcoinTx::Simple(ltc_proven_tx.clone()));
+        let err = is_correct_with_trusted_pins(
+            &token_spend(&app, &replayed_as_btc, None, None),
+            &pins,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a simple transfer"), "{err}");
+
+        // Same transaction wrapped under its true chain (Litecoin) succeeds.
+        let honest_ltc = Tx::Litecoin(LitecoinTx::Simple(ltc_proven_tx));
+        assert!(
+            is_correct_with_trusted_pins(&token_spend(&app, &honest_ltc, None, None), &pins)
+                .unwrap()
+        );
+
+        // Beam source: a Bitcoin placeholder claiming a beam from a Litecoin-proven tx replayed
+        // with a Bitcoin finality cert (wrapped as Tx::Bitcoin) must be rejected.
+        let btc_host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let dest_utxo = UtxoId(btc_host.tx_id(), 0);
+        let mut beam_carried = NormalizedSpell::default();
+        beam_carried
+            .app_public_inputs
+            .insert(app.clone(), Data::empty());
+        beam_carried.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
+        beam_carried.tx.beamed_outs = Some(BTreeMap::from([(0, utxo_id_hash(&dest_utxo))]));
+
+        let (beam_tx_ltc_proof, _) = proven_v16_tx(
+            vec![spending([0x66; 32], 0)],
+            1,
+            &[0; 32],
+            Chain::Litecoin,
+            &beam_carried,
+        );
+        let mut rng = ChaCha20Rng::seed_from_u64(99);
+        let (fin_sk, fin_pk) = attestation::test_support::keygen_falcon_1024(&mut rng);
+        let txid = *beam_tx_ltc_proof.compute_txid().as_byte_array();
+        let btc_fin = finality::FinalityCert {
+            block_height: 900_000,
+            signature: attestation::test_support::sign_falcon_1024(
+                &fin_sk,
+                &finality::bitcoin_finality_message(&txid, 900_000),
+                &mut rng,
+            )
+            .unwrap(),
+        };
+        let ltc_fin = finality::FinalityCert {
+            block_height: 2_800_000,
+            signature: attestation::test_support::sign_falcon_1024(
+                &fin_sk,
+                &finality::litecoin_finality_message(&txid, 2_800_000),
+                &mut rng,
+            )
+            .unwrap(),
+        };
+        let mut beam_pins = test_falcon::pins();
+        beam_pins.finality_vkeys.bitcoin = Some(fin_pk.clone());
+        beam_pins.finality_vkeys.litecoin = Some(fin_pk);
+
+        let mut claim = NormalizedSpell::default();
+        claim.app_public_inputs.insert(app.clone(), Data::empty());
+        claim.tx.ins = Some(vec![dest_utxo]);
+        claim.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
+
+        let replayed_beam_src = Tx::Bitcoin(BitcoinTx::extended(
+            beam_tx_ltc_proof.clone(),
+            None,
+            Some(btc_fin),
+        ));
+        let mut bad_claim = prover_input(claim.clone(), vec![btc_host.clone(), replayed_beam_src]);
+        bad_claim
+            .tx_ins_beamed_source_utxos
+            .insert(0, BeamSource(UtxoId(TxId(txid), 0), None));
+        assert!(is_correct_with_trusted_pins(&bad_claim, &beam_pins).is_err());
+
+        // Under its true chain (Litecoin) with Litecoin finality, beaming into Bitcoin succeeds.
+        let honest_beam_src = Tx::Litecoin(LitecoinTx::extended(
+            beam_tx_ltc_proof,
+            None,
+            Some(ltc_fin),
+        ));
+        let mut good_claim = prover_input(claim, vec![btc_host, honest_beam_src]);
+        good_claim
+            .tx_ins_beamed_source_utxos
+            .insert(0, BeamSource(UtxoId(TxId(txid), 0), None));
+        assert!(is_correct_with_trusted_pins(&good_claim, &beam_pins).unwrap());
+    }
+
+    #[test]
+    fn beaming_a_scroll_output_is_rejected_while_beaming_a_separate_token_output_is_allowed() {
+        let app = an_app();
+        let prev = v16_bitcoin_tokens(&app);
+        let first_input = UtxoId(prev.tx_id(), 0);
+        let key = scrolls_key(0x42);
+        let dest_hash = B32([0xab; 32]);
+        let pins = VerificationPins {
+            v16_falcon_pubkey: Some(test_falcon::keypair().1.clone()),
+            ..attesting_pins()
+        };
+
+        // Rejected: output 0 appears in both `tx.scrolls` and `tx.beamed_outs`.
+        let mut beamed_scroll = NormalizedSpell::default();
+        beamed_scroll
+            .app_public_inputs
+            .insert(app.clone(), Data::empty());
+        beamed_scroll.tx.ins = Some(vec![first_input.clone()]);
+        beamed_scroll.tx.outs = vec![NormalizedCharms::from([(0, Data::from(&100u64))])];
+        beamed_scroll.tx.scrolls = Some(BTreeSet::from([0]));
+        beamed_scroll.tx.beamed_outs = Some(BTreeMap::from([(0, dest_hash.clone())]));
+        beamed_scroll.tx.coins = Some(vec![NativeOutput {
+            amount: 10_000,
+            dest: p2tr(&key),
+            content: None,
+        }]);
+        let err = check_scroll_outputs_not_beamed(&beamed_scroll).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot appear in both `tx.scrolls` and `tx.beamed_outs`"),
+            "{err}"
+        );
+        let mut bad_input = prover_input(beamed_scroll, vec![prev.clone()]);
+        bad_input.scroll_attestations = Some(BTreeMap::from([(
+            0,
+            attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 0, &key),
+        )]));
+        let err = is_correct_with_trusted_pins(&bad_input, &pins).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot appear in both `tx.scrolls` and `tx.beamed_outs`"),
+            "{err}"
+        );
+
+        // Allowed: output 0 is a Scrolls output and output 1 is a separate beamed token output.
+        let mut separate_beam = NormalizedSpell::default();
+        separate_beam
+            .app_public_inputs
+            .insert(app, Data::empty());
+        separate_beam.tx.ins = Some(vec![first_input.clone()]);
+        separate_beam.tx.outs = vec![
+            NormalizedCharms::new(),
+            NormalizedCharms::from([(0, Data::from(&100u64))]),
+        ];
+        separate_beam.tx.scrolls = Some(BTreeSet::from([0]));
+        separate_beam.tx.beamed_outs = Some(BTreeMap::from([(1, dest_hash)]));
+        separate_beam.tx.coins = Some(vec![
+            NativeOutput {
+                amount: 10_000,
+                dest: p2tr(&key),
+                content: None,
+            },
+            NativeOutput {
+                amount: 546,
+                dest: vec![0x51, 0x20],
+                content: None,
+            },
+        ]);
+        let mut good_input = prover_input(separate_beam, vec![prev]);
+        good_input.scroll_attestations = Some(BTreeMap::from([(
+            0,
+            attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 0, &key),
+        )]));
+        assert!(is_correct_with_trusted_pins(&good_input, &pins).unwrap());
     }
 }

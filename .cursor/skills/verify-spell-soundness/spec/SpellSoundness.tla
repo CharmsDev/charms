@@ -1,15 +1,18 @@
 --------------------------- MODULE SpellSoundness ---------------------------
 (*
  * Formal model of Charms V16 core ZK spell verification:
- *   - guests/charms-spell-checker/src/lib.rs :: run
- *   - charms-client/src/lib.rs :: is_correct, prev_spells, well_formed, to_tx,
+ *   - guests/charms-spell-checker/src/lib.rs :: process
+ *   - charms-client/src/lib.rs :: is_correct_with_pins, ensure_unique_prev_txids,
+ *       prev_spells, well_formed, to_tx,
  *       ensure_no_orphan_versioned_apps, check_input_apps_are_referenced,
  *       check_prev_versioned_apps_consistency, check_app_version_continuity,
  *       collect_version_changed_apps, authorize_version_changes,
- *       beaming_txs_have_finality_proofs, host_scrolls, hosting_tx,
- *       scrolls_addrs_pubkey
+ *       check_scroll_outputs_not_beamed, host_chain,
+ *       ensure_non_beam_prev_txs_match_host_chain,
+ *       beaming_txs_have_finality_proofs_with_pins, host_scrolls, hosting_tx
  *   - charms-app-runner/src/lib.rs :: AppRunner::run_all, verify_app_binary
  *   - charms-data/src/lib.rs :: is_simple_transfer, token_amounts_balanced
+ *   - charms-client/src/utxo_tx.rs :: verify_committed_spell
  *   - charms-client/src/bitcoin_tx.rs :: BitcoinTx::virtual_spell,
  *       LitecoinTx::virtual_spell
  *   - charms-client/src/litecoin_tx.rs :: LitecoinCarried::proven_final
@@ -212,11 +215,33 @@ IndependentContinuityCheck(srcVs, curVer, appRan, ranSigValid) ==
         /\ (VerNum(curVer) = VerNum(srcVs.verMode) => VerHash(curVer) = VerHash(srcVs.verMode))
         /\ (VerNum(curVer) /= VerNum(srcVs.verMode) => (appRan /\ ranSigValid))
 
-(* `host_scrolls` (charms-client/src/lib.rs:1036-1068):
- * Selects Scrolls Schnorr pubkey from `hosting_tx` (FIRST match for `tx_ins[0]`). *)
+(* `host_scrolls` (charms-client/src/lib.rs):
+ * Selects Scrolls Schnorr pubkey from `host_chain` (resolved from `tx_ins[0]`). *)
 HostScrollsOk(hasScroll, scrollKey, hostTagMode) ==
     IF ~hasScroll THEN TRUE
     ELSE scrollKey = FirstTag(hostTagMode)
+
+(* `ensure_unique_prev_txids` (charms-client/src/lib.rs):
+ * Rejects duplicate TxIds in `prev_txs`. *)
+UniquePrevTxId(tagMode) ==
+    tagMode /= "btc_then_ltc"
+
+(* `charms_spell_checker::process` + `verify_committed_spell` (charms-client/src/utxo_tx.rs):
+ * v16 public values commit `(spell_vk, host_chain, spell)`, and each chain's
+ * verifier checks the proof against its own `Chain`, so an on-chain spell
+ * hosted on `realHostChain` only verifies when `committedHost = realHostChain`. *)
+HostChainVerified(committedHost, realHostChain) ==
+    committedHost = realHostChain
+
+(* `ensure_non_beam_prev_txs_match_host_chain` (charms-client/src/lib.rs):
+ * Every direct input and reference prev_tx must have the same chain tag as `host_chain`. *)
+DirectPrevTxMatchesHost(committedHost, tagMode) ==
+    FirstTag(tagMode) = committedHost
+
+(* `check_scroll_outputs_not_beamed` (charms-client/src/lib.rs):
+ * An output index cannot appear in both `tx.scrolls` and `tx.beamed_outs`. *)
+ScrollNotBeamedOk(hasScroll, isBeamed) ==
+    ~(hasScroll /\ isBeamed)
 
 (* -------------------------------------------------------------------------- *)
 (* Genesis ledger transactions (pre-existing confirmed UTXOs, output index 0) *)
@@ -280,6 +305,7 @@ CleanAudit ==
       outAmount |-> 0,
       hostChainReal |-> "btc",
       hasScroll |-> FALSE,
+      isBeamedOut |-> FALSE,
       scrollsUsedKey |-> "none",
       prevTxHostTag |-> "btc",
       prevTxSpellTag |-> "btc",
@@ -324,6 +350,9 @@ DirectSpendSpell ==
           appInputMode \in AppInputModes :
         LET inTx            == txs[inId]
             inVs            == VirtualSpell(inTx, inTagMode)
+            uniqueOk        == UniquePrevTxId(inTagMode)
+            committedHost   == FirstTag(inTagMode)
+            hostOk          == HostChainVerified(committedHost, inTx.chain)
             wfOk            == /\ inVs.beamedTo = 0
                                /\ (outAmount > 0 => appListed)
             noOrphan        == (curVer /= "none" => appListed)
@@ -359,12 +388,15 @@ DirectSpendSpell ==
                                  outAmount |-> outAmount,
                                  hostChainReal |-> inTx.chain,
                                  hasScroll |-> FALSE,
+                                 isBeamedOut |-> FALSE,
                                  scrollsUsedKey |-> "none",
                                  prevTxHostTag |-> FirstTag(inTagMode),
                                  prevTxSpellTag |-> LastTag(inTagMode),
                                  continuityOk |-> specCont,
                                  beamingOk |-> specBeam ]
         IN
+        /\ uniqueOk
+        /\ hostOk
         /\ wfOk
         /\ noOrphan
         /\ inRefOk
@@ -384,11 +416,13 @@ BeamOutSpell ==
     /\ step < MaxSteps
     /\ \E destTarget \in BeamDestTargets \ spent :
        \E inId \in ((1..txCount) \ spent) \ {destTarget},
+          hasScroll \in BOOLEAN,
           curVer \in VerModes,
           appInputMode \in AppInputModes :
         LET inTx            == txs[inId]
             inVs            == VirtualSpell(inTx, inTx.chain)
             wfOk            == (inVs.beamedTo = 0)
+            scrollBeamOk    == ScrollNotBeamedOk(hasScroll, TRUE)
             contOk          == InputVersionContinuity(inVs, curVer, TRUE)
             verChg          == InputVersionChanged(inVs, curVer)
             exec            == AppExecutionOutcome(TRUE, "empty", inVs.amount, 1,
@@ -419,14 +453,16 @@ BeamOutSpell ==
                                  inAmountSeen |-> inVs.amount,
                                  outAmount |-> 1,
                                  hostChainReal |-> inTx.chain,
-                                 hasScroll |-> FALSE,
-                                 scrollsUsedKey |-> "none",
+                                 hasScroll |-> hasScroll,
+                                 isBeamedOut |-> TRUE,
+                                 scrollsUsedKey |-> IF hasScroll THEN inTx.chain ELSE "none",
                                  prevTxHostTag |-> inTx.chain,
                                  prevTxSpellTag |-> inTx.chain,
                                  continuityOk |-> specCont,
                                  beamingOk |-> specBeam ]
         IN
         /\ wfOk
+        /\ scrollBeamOk
         /\ contOk
         /\ exec.ok
         /\ txs' = [ id \in 1..newId |-> IF id = newId THEN newTx ELSE txs[id] ]
@@ -445,6 +481,9 @@ ScrollsSpendSpell ==
           scrollKey \in Chains :
         LET inTx            == txs[inId]
             inVs            == VirtualSpell(inTx, inTagMode)
+            uniqueOk        == UniquePrevTxId(inTagMode)
+            committedHost   == FirstTag(inTagMode)
+            hostOk          == HostChainVerified(committedHost, inTx.chain)
             appList         == (inVs.amount > 0)
             outAmt          == inVs.amount
             wfOk            == (inVs.beamedTo = 0)
@@ -473,12 +512,15 @@ ScrollsSpendSpell ==
                                  outAmount |-> outAmt,
                                  hostChainReal |-> inTx.chain,
                                  hasScroll |-> TRUE,
+                                 isBeamedOut |-> FALSE,
                                  scrollsUsedKey |-> scrollKey,
                                  prevTxHostTag |-> FirstTag(inTagMode),
                                  prevTxSpellTag |-> LastTag(inTagMode),
                                  continuityOk |-> TRUE,
                                  beamingOk |-> (inTx.beamedTo = 0) ]
         IN
+        /\ uniqueOk
+        /\ hostOk
         /\ wfOk
         /\ scrollOk
         /\ exec.ok
@@ -507,6 +549,9 @@ BeamClaimSpell ==
                srcTx           == txs[beamSrcId]
                destVs          == VirtualSpell(destTx, destTagMode)
                srcVs           == VirtualSpell(srcTx, srcTagMode)
+               uniqueOk        == UniquePrevTxId(destTagMode) /\ UniquePrevTxId(srcTagMode)
+               committedHost   == FirstTag(destTagMode)
+               hostOk          == HostChainVerified(committedHost, destTx.chain)
                finalOk         == ProvenFinal(srcTx, srcTagMode)
                wfOk            == /\ destVs.beamedTo = 0
                                   /\ destVs.amount = 0
@@ -551,12 +596,15 @@ BeamClaimSpell ==
                                     outAmount |-> outAmount,
                                     hostChainReal |-> destTx.chain,
                                     hasScroll |-> FALSE,
+                                    isBeamedOut |-> FALSE,
                                     scrollsUsedKey |-> "none",
                                     prevTxHostTag |-> FirstTag(destTagMode),
                                     prevTxSpellTag |-> LastTag(destTagMode),
                                     continuityOk |-> specCont,
                                     beamingOk |-> specBeam ]
            IN
+           /\ uniqueOk
+           /\ hostOk
            /\ finalOk
            /\ wfOk
            /\ noOrphan
@@ -579,6 +627,7 @@ DualInputSpendSpell ==
     /\ step < MaxSteps
     /\ \E in1 \in (1..txCount) \ spent,
           in2 \in (1..txCount) \ spent,
+          in2TagMode \in PrevTxTags,
           appListed \in BOOLEAN,
           outAmount \in {0, 1, 2},
           curVer \in VerModes,
@@ -587,8 +636,11 @@ DualInputSpendSpell ==
         /\ txs[in1].chain = txs[in2].chain
         /\ LET tx1             == txs[in1]
                tx2             == txs[in2]
+               uniqueOk        == UniquePrevTxId(in2TagMode)
+               committedHost   == tx1.chain
+               matchHostOk     == DirectPrevTxMatchesHost(committedHost, in2TagMode)
                vs1             == VirtualSpell(tx1, tx1.chain)
-               vs2             == VirtualSpell(tx2, tx2.chain)
+               vs2             == VirtualSpell(tx2, in2TagMode)
                inTotal         == vs1.amount + vs2.amount
                wfOk            == /\ vs1.beamedTo = 0
                                   /\ vs2.beamedTo = 0
@@ -631,12 +683,15 @@ DualInputSpendSpell ==
                                     outAmount |-> outAmount,
                                     hostChainReal |-> tx1.chain,
                                     hasScroll |-> FALSE,
+                                    isBeamedOut |-> FALSE,
                                     scrollsUsedKey |-> "none",
                                     prevTxHostTag |-> tx1.chain,
-                                    prevTxSpellTag |-> tx1.chain,
+                                    prevTxSpellTag |-> LastTag(in2TagMode),
                                     continuityOk |-> specCont,
                                     beamingOk |-> specBeam ]
            IN
+           /\ uniqueOk
+           /\ matchHostOk
            /\ wfOk
            /\ noOrphan
            /\ inRefOk
@@ -728,5 +783,9 @@ VersionContinuityPreserved ==
  *    unenchanted placeholder UTXO, and can be claimed at most once. *)
 BeamingSoundness ==
     audit.active => audit.beamingOk
+
+(* 9. An output cannot be both a Scrolls-controlled output and beamed out. *)
+NoBeamedScrollOutput ==
+    audit.active => ~(audit.hasScroll /\ audit.isBeamedOut)
 
 =============================================================================

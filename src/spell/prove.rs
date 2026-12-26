@@ -7,9 +7,9 @@ use charms_client::{
     CURRENT_VERSION, NormalizedSpell, SpellProverInput, VerificationPins, attested_pins,
     attestation::PublicKeyAttestation,
     ethereum_tx::eth_verifier_digest,
-    is_correct_with_pins,
+    host_chain, is_correct_with_pins,
     pins::V16DeploymentPins,
-    tx::{Tx, extract_spell_for_display, to_serialized_pv},
+    tx::{Chain, Tx, extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::util;
 #[cfg(any(feature = "teevm", test))]
@@ -191,8 +191,9 @@ struct EthVerifierInput {
 
 /// `SpellCodec.publicValues(spellVk, spellCbor)`.
 fn eth_public_values(spell_vk: &[u8; 32], spell_cbor: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut public_values = vec![0x82];
+    let mut public_values = vec![0x83];
     public_values.extend(util::write(spell_vk)?);
+    public_values.extend(util::write(&Chain::Ethereum)?);
     public_values.extend_from_slice(spell_cbor);
     Ok(public_values)
 }
@@ -277,7 +278,8 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
             .v16_falcon_pubkey
             .or(pins.v16_falcon_pubkey);
 
-        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, &input.spell);
+        let chain = host_chain(&input.spell, &input.prev_txs, input.scroll_chain)?;
+        let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, chain, &input.spell);
         let run = (self.transport)
             .run_sealed(
                 &spell_vk,
@@ -289,7 +291,7 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
             .await?;
         ensure!(
             run.committed == public_values,
-            "SPELL_VK committed other public values than (SPELL_VK, spell)"
+            "SPELL_VK committed other public values than (SPELL_VK, host_chain, spell)"
         );
         let proof = run.signature(SignatureScheme::Fn_Dsa_1024_V0_4_0)?.to_vec();
         if let Some(pubkey) = falcon_pubkey {
@@ -536,7 +538,8 @@ pub mod test_transport {
                 .push(("run".into(), *vk, *signing_nonce, committed.clone()));
             let checked_spell = || {
                 let input: SpellProverInput = util::read(private_input).ok()?;
-                Some(to_serialized_pv(CURRENT_VERSION, vk, &input.spell))
+                let chain = host_chain(&input.spell, &input.prev_txs, input.scroll_chain).ok()?;
+                Some(to_serialized_pv(CURRENT_VERSION, vk, chain, &input.spell))
             };
             let output = (self.outputs.lock().unwrap().get(vk).cloned())
                 .or(committed)
@@ -647,7 +650,7 @@ mod tests {
         let prover = prover();
         let prev = Tx::Bitcoin(BitcoinTx::Simple(funding_tx()));
         let spell = plain_spell(&prev);
-        let public_values = to_serialized_pv(CURRENT_VERSION, &[0x51; 32], &spell);
+        let public_values = to_serialized_pv(CURRENT_VERSION, &[0x51; 32], Chain::Bitcoin, &spell);
         prover
             .transport
             .outputs
@@ -777,7 +780,7 @@ mod tests {
             .sign_eth_proof(1, [0x33; 20], &spell, &falcon_proof)
             .await
             .unwrap();
-        let public_values = to_serialized_pv(CURRENT_VERSION, &[0x51; 32], &spell);
+        let public_values = to_serialized_pv(CURRENT_VERSION, &[0x51; 32], Chain::Ethereum, &spell);
         let digest = eth_verifier_digest(1, &[0x33; 20], &public_values, &falcon_proof);
         let pubkey = FakeTeeVm::schnorr_keypair(&[0x55; 32], &[0; 32])
             .x_only_public_key()

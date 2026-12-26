@@ -737,7 +737,7 @@ mod tests {
     fn proof(spell: &NormalizedSpell) -> Vec<u8> {
         sign_falcon_1024(
             &falcon_keypair().0,
-            &to_serialized_pv(CURRENT_VERSION, &SPELL_VK, spell),
+            &to_serialized_pv(CURRENT_VERSION, &SPELL_VK, charms_client::tx::Chain::Cardano, spell),
             &mut StdRng::seed_from_u64(3),
         )
         .unwrap()

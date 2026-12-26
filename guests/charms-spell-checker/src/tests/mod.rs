@@ -18,7 +18,7 @@ use charms_client::{
     bitcoin_tx::{BitcoinTx, DogecoinTx, LitecoinTx, SPELL_MARKER, spell_commitment_op_return},
     ethereum_tx::EthereumFinality,
     finality::FinalityVkeys,
-    tx::{Tx, extract_spell_for_display},
+    tx::{Chain, Tx, extract_spell_for_display},
 };
 use charms_data::{App, AppInput, B32, Data, SCROLL, TOKEN, TxId, UtxoId};
 use ed25519_dalek::SigningKey;
@@ -56,8 +56,8 @@ fn sign(stdout: &[u8]) -> Vec<u8> {
     sign_falcon_1024(&falcon().0, stdout, &mut ChaCha20Rng::seed_from_u64(1)).unwrap()
 }
 
-fn prove(spell_vk: &[u8; 32], spell: &NormalizedSpell) -> Vec<u8> {
-    sign(&to_serialized_pv(CURRENT_VERSION, spell_vk, spell))
+fn prove(spell_vk: &[u8; 32], host_chain: Chain, spell: &NormalizedSpell) -> Vec<u8> {
+    sign(&to_serialized_pv(CURRENT_VERSION, spell_vk, host_chain, spell))
 }
 
 fn attest_with(
@@ -295,20 +295,32 @@ fn committed(tx: &Transaction) -> NormalizedSpell {
     extract_spell_for_display(&btc(tx.clone())).unwrap()
 }
 
-/// `tx` carrying `carried` and its v16 proof under `spell_vk`.
-fn proven(tx: Transaction, carried: &NormalizedSpell, spell_vk: &[u8; 32]) -> Transaction {
+/// `tx` carrying `carried` and its v16 proof under `spell_vk` for `host_chain`.
+fn proven_for(
+    tx: Transaction,
+    carried: &NormalizedSpell,
+    spell_vk: &[u8; 32],
+    host_chain: Chain,
+) -> Transaction {
     let committed = committed(&with_spell(tx.clone(), carried, &[]));
-    with_spell(tx, carried, &prove(spell_vk, &committed))
+    with_spell(tx, carried, &prove(spell_vk, host_chain, &committed))
 }
 
-/// `(tx, spell_cbor)` where `tx` carries a 39-byte BLAKE3 commitment to `spell_cbor`.
+/// `tx` carrying `carried` and its v16 Bitcoin proof under `spell_vk`.
+fn proven(tx: Transaction, carried: &NormalizedSpell, spell_vk: &[u8; 32]) -> Transaction {
+    proven_for(tx, carried, spell_vk, Chain::Bitcoin)
+}
+
+/// `(tx, spell_cbor)` where `tx` carries a 39-byte BLAKE3 commitment to `spell_cbor` proven
+/// for `host_chain`.
 fn proven_commitment(
     tx: Transaction,
     carried: &NormalizedSpell,
     spell_vk: &[u8; 32],
+    host_chain: Chain,
 ) -> (Transaction, Vec<u8>) {
     let committed = committed(&with_spell(tx.clone(), carried, &[]));
-    let spell_cbor = util::write(&(carried, prove(spell_vk, &committed))).unwrap();
+    let spell_cbor = util::write(&(carried, prove(spell_vk, host_chain, &committed))).unwrap();
     (with_commitment(tx, &spell_cbor), spell_cbor)
 }
 

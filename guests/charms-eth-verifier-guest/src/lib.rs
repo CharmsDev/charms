@@ -6,6 +6,7 @@
 use anyhow::{Context, ensure};
 use charms_client::{
     attestation::FALCON_1024_SIG_LEN, ethereum_tx::eth_verifier_digest, pins::V16DeploymentPins,
+    tx::Chain,
 };
 use charms_data::util;
 use serde::{Deserialize, Serialize};
@@ -98,11 +99,12 @@ pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
     .to_vec())
 }
 
-/// `SpellCodec.publicValues(spellVk, spellCbor)`: the CBOR pair `(spell_vk, spell)` with
-/// `spell_cbor` spliced in unchanged.
+/// `SpellCodec.publicValues(spellVk, spellCbor)`: the CBOR triple
+/// `(spell_vk, Chain::Ethereum, spell)` with `spell_cbor` spliced in unchanged.
 fn public_values(spell_vk: &[u8; 32], spell_cbor: &[u8]) -> Vec<u8> {
-    let mut public_values = vec![0x82];
+    let mut public_values = vec![0x83];
     public_values.extend(util::write(spell_vk).expect("a byte array encodes"));
+    public_values.extend(util::write(&Chain::Ethereum).expect("Chain::Ethereum encodes"));
     public_values.extend_from_slice(spell_cbor);
     public_values
 }
