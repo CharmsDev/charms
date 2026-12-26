@@ -17,7 +17,7 @@
  *       LitecoinTx::virtual_spell
  *   - charms-client/src/litecoin_tx.rs :: LitecoinCarried::proven_final
  *
- * Sync commit: c0674c80e4a152b7d8b9a0734e73afb69bd707e5
+ * Sync commit: b07ee781fe64b879682b62743436fa4f773da8ba
  *
  * Each step models one spell transaction submitted to
  * `charms_client::is_correct` (as asserted inside the SP1 zkVM guest
@@ -151,12 +151,28 @@ InputVersionContinuity(srcVs, curVer, appListed) ==
            ELSE (VerNum(curVer) = 0 \/ VerNum(curVer) >= VerNum(srcVs.verMode))
         /\ (VerNum(curVer) = VerNum(srcVs.verMode) => VerHash(curVer) = VerHash(srcVs.verMode))
 
-(* `collect_version_changed_apps` (charms-client/src/lib.rs:595-626). *)
+(* A spent charm from a verified spell already pins `vk1` to the exact `(version, wasm_hash)`. *)
+InputPinned(srcVs, curVer) ==
+    /\ srcVs.amount > 0
+    /\ curVer /= "none"
+    /\ srcVs.verMode = curVer
+
+(* `collect_version_changed_apps_with_plain_cardano` (charms-client/src/lib.rs):
+ * flags any spent charm whose pin does not match `curVer`, and any listed
+ * versioned app not already pinned by at least one spent charm. *)
 InputVersionChanged(srcVs, curVer) ==
     /\ srcVs.amount > 0
-    /\ srcVs.verMode /= "none"
     /\ curVer /= "none"
-    /\ VerNum(srcVs.verMode) /= VerNum(curVer)
+    /\ srcVs.verMode /= curVer
+
+SingleInputVersionChanged(srcVs, curVer, appListed) ==
+    \/ InputVersionChanged(srcVs, curVer)
+    \/ (appListed /\ curVer /= "none" /\ ~InputPinned(srcVs, curVer))
+
+DualInputVersionChanged(vs1, vs2, curVer, appListed) ==
+    \/ InputVersionChanged(vs1, curVer)
+    \/ InputVersionChanged(vs2, curVer)
+    \/ (appListed /\ curVer /= "none" /\ ~InputPinned(vs1, curVer) /\ ~InputPinned(vs2, curVer))
 
 (* Specification-level ground truth for whether the prover-supplied binary
  * witness (`appInputMode`) is cryptographically valid for `curVer`:
@@ -191,9 +207,8 @@ AppExecutionOutcome(appListed, appX, inAmount, outAmount, curVer, versionChanged
        ELSE IF versionChanged /\ appInputMode = "none" THEN
            [ ok |-> FALSE, ran |-> FALSE ]
        ELSE IF appInputMode = "none" THEN
-           (* charms-client/src/lib.rs:516-531: checks ONLY is_simple_transfer;
-            * does NOT check appX = "empty". *)
-           [ ok |-> isSimple, ran |-> FALSE ]
+           (* charms-client/src/lib.rs: checks both is_simple_transfer and x.is_empty(). *)
+           [ ok |-> isSimple /\ appX = "empty", ran |-> FALSE ]
        ELSE IF ~versionChanged /\ appX = "empty" /\ isSimple THEN
            (* charms-app-runner/src/lib.rs:571-576: simple-transfer fast path. *)
            [ ok |-> TRUE, ran |-> FALSE ]
@@ -358,7 +373,7 @@ DirectSpendSpell ==
             noOrphan        == (curVer /= "none" => appListed)
             inRefOk         == (inVs.amount > 0 => appListed)
             contOk          == InputVersionContinuity(inVs, curVer, appListed)
-            verChg          == InputVersionChanged(inVs, curVer)
+            verChg          == SingleInputVersionChanged(inVs, curVer, appListed)
             exec            == AppExecutionOutcome(appListed, appX, inVs.amount, outAmount,
                                                    curVer, verChg, appInputMode)
             witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
@@ -424,7 +439,7 @@ BeamOutSpell ==
             wfOk            == (inVs.beamedTo = 0)
             scrollBeamOk    == ScrollNotBeamedOk(hasScroll, TRUE)
             contOk          == InputVersionContinuity(inVs, curVer, TRUE)
-            verChg          == InputVersionChanged(inVs, curVer)
+            verChg          == SingleInputVersionChanged(inVs, curVer, TRUE)
             exec            == AppExecutionOutcome(TRUE, "empty", inVs.amount, 1,
                                                    curVer, verChg, appInputMode)
             witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
@@ -488,8 +503,9 @@ ScrollsSpendSpell ==
             outAmt          == inVs.amount
             wfOk            == (inVs.beamedTo = 0)
             scrollOk        == HostScrollsOk(TRUE, scrollKey, inTagMode)
+            verChg          == SingleInputVersionChanged(inVs, inVs.verMode, appList)
             exec            == AppExecutionOutcome(appList, "empty", inVs.amount, outAmt,
-                                                   inVs.verMode, FALSE, "none")
+                                                   inVs.verMode, verChg, "none")
             witnessSigValid == WitnessBinaryValid(inVs.verMode, "none")
             newId           == txCount + 1
             newTx           == [ chain |-> inTx.chain,
@@ -561,7 +577,7 @@ BeamClaimSpell ==
                inRefOk         == (srcVs.amount > 0 => appListed)
                prevCons        == PrevVersionsConsistent(destVs, srcVs)
                contOk          == InputVersionContinuity(srcVs, curVer, appListed)
-               verChg          == InputVersionChanged(srcVs, curVer)
+               verChg          == SingleInputVersionChanged(srcVs, curVer, appListed)
                exec            == AppExecutionOutcome(appListed, "empty", srcVs.amount, outAmount,
                                                       curVer, verChg, appInputMode)
                witnessSigValid == WitnessBinaryValid(curVer, appInputMode)
@@ -650,8 +666,7 @@ DualInputSpendSpell ==
                prevCons        == PrevVersionsConsistent(vs1, vs2)
                contOk          == /\ InputVersionContinuity(vs1, curVer, appListed)
                                   /\ InputVersionContinuity(vs2, curVer, appListed)
-               verChg          == \/ InputVersionChanged(vs1, curVer)
-                                  \/ InputVersionChanged(vs2, curVer)
+               verChg          == DualInputVersionChanged(vs1, vs2, curVer, appListed)
                exec            == AppExecutionOutcome(appListed, "empty", inTotal, outAmount,
                                                       curVer, verChg, appInputMode)
                witnessSigValid == WitnessBinaryValid(curVer, appInputMode)

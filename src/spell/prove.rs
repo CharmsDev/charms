@@ -7,9 +7,9 @@ use charms_client::{
     CURRENT_VERSION, NormalizedSpell, SpellProverInput, VerificationPins, attested_pins,
     attestation::PublicKeyAttestation,
     ethereum_tx::eth_verifier_digest,
-    host_chain, is_correct_with_pins,
+    host_chain, is_correct_with_pins, is_correct_with_trusted_pins,
     pins::V16DeploymentPins,
-    tx::{Chain, Tx, extract_spell_for_display, to_serialized_pv},
+    tx::{Chain, to_serialized_pv},
 };
 use charms_data::util;
 #[cfg(any(feature = "teevm", test))]
@@ -172,10 +172,6 @@ pub fn pinned<T: Copy>(pin: Option<T>, name: &str) -> anyhow::Result<T> {
     pin.ok_or_else(|| anyhow!("{name} is not pinned"))
 }
 
-fn carries_v16_spell(tx: &Tx) -> bool {
-    extract_spell_for_display(tx).is_ok_and(|spell| spell.version >= CURRENT_VERSION)
-}
-
 /// `ETH_VERIFIER_VK` input: the spell's public values and Falcon proof for `CharmsApply`.
 #[serde_as]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -242,23 +238,15 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
         pins
     }
 
-    /// teeVM `public_keys(SPELL_VK, [0; 32], {Fn_Dsa_1024_V0_4_0})` when a previous
-    /// transaction carries a v16 spell, whose proof only verifies under the attested key.
-    pub async fn v16_pubkey_attestation(
-        &self,
-        prev_txs: &[Tx],
-    ) -> anyhow::Result<Option<PublicKeyAttestation>> {
-        if !prev_txs.iter().any(carries_v16_spell) {
-            return Ok(None);
-        }
-        let attestation = (self.transport)
+    /// teeVM `public_keys(SPELL_VK, [0; 32], {Fn_Dsa_1024_V0_4_0})` carrying `V16_FALCON_PUBKEY`.
+    pub async fn v16_pubkey_attestation(&self) -> anyhow::Result<PublicKeyAttestation> {
+        self.transport
             .public_keys(
                 &self.spell_vk()?,
                 &NO_SIGNING_NONCE,
                 BTreeSet::from([SignatureScheme::Fn_Dsa_1024_V0_4_0]),
             )
-            .await?;
-        Ok(Some(attestation))
+            .await
     }
 
     /// The 1280-B Falcon-1024 proof of `input.spell` under `SPELL_VK`. Checks the spell
@@ -266,17 +254,24 @@ impl<T: TeeVmTransport> TeeVmSpellProver<T> {
     pub async fn prove(&self, mut input: SpellProverInput) -> anyhow::Result<Vec<u8>> {
         let spell_vk = self.spell_vk()?;
         input.self_spell_vk = spell_vk;
-        if input.v16_pubkey_attestation.is_none() {
-            input.v16_pubkey_attestation = self.v16_pubkey_attestation(&input.prev_txs).await?;
-        }
         let pins = self.verification_pins();
-        ensure!(
-            is_correct_with_pins(&input, &pins)?,
-            "the spell's Scrolls outputs have no key attestations"
-        );
+        if input.v16_pubkey_attestation.is_none() && pins.v16_falcon_pubkey.is_some() {
+            ensure!(
+                is_correct_with_trusted_pins(&input, &pins)?,
+                "the spell's Scrolls outputs have no key attestations"
+            );
+            input.v16_pubkey_attestation = Some(self.v16_pubkey_attestation().await?);
+        } else {
+            if input.v16_pubkey_attestation.is_none() {
+                input.v16_pubkey_attestation = Some(self.v16_pubkey_attestation().await?);
+            }
+            ensure!(
+                is_correct_with_pins(&input, &pins)?,
+                "the spell's Scrolls outputs have no key attestations"
+            );
+        }
         let falcon_pubkey = attested_pins(&pins, &spell_vk, input.v16_pubkey_attestation.as_ref())?
-            .v16_falcon_pubkey
-            .or(pins.v16_falcon_pubkey);
+            .v16_falcon_pubkey;
 
         let chain = host_chain(&input.spell, &input.prev_txs, input.scroll_chain)?;
         let public_values = to_serialized_pv(CURRENT_VERSION, &spell_vk, chain, &input.spell);
@@ -603,6 +598,8 @@ pub mod test_transport {
 
 #[cfg(test)]
 mod tests {
+    use charms_client::tx::Tx;
+
     use super::{test_transport::*, *};
     use charms_client::{NormalizedCharms, bitcoin_tx::BitcoinTx, tx::EnchantedTx};
     use charms_data::{NativeOutput, TxId, UtxoId};
@@ -669,12 +666,15 @@ mod tests {
         let calls = prover.transport.calls.lock().unwrap();
         assert_eq!(
             calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
-            vec!["run"],
-            "no v16 previous transaction, so no public_keys call"
+            vec!["public_keys", "run"],
+            "v16_pubkey_attestation is always fetched for SPELL_VK before run"
         );
         assert_eq!(calls[0].1, [0x51; 32]);
         assert_eq!(calls[0].2, [0; 32]);
         assert_eq!(calls[0].3, None);
+        assert_eq!(calls[1].1, [0x51; 32]);
+        assert_eq!(calls[1].2, [0; 32]);
+        assert_eq!(calls[1].3, None);
     }
 
     #[tokio::test]
@@ -702,6 +702,67 @@ mod tests {
         spell.tx.ins = Some(vec![UtxoId(TxId([7; 32]), 0)]);
         prover.prove(input(spell, vec![prev])).await.unwrap_err();
         assert!(prover.transport.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pinned_preflight_still_rejects_mismatched_or_invalid_attestation_before_run() {
+        let prev = Tx::Bitcoin(BitcoinTx::Simple(funding_tx()));
+
+        let mismatched_pins = V16DeploymentPins {
+            v16_falcon_pubkey: Some(vec![0xaa; falcon_keypair().1.len()]),
+            ..pins()
+        };
+        let mismatched = TeeVmSpellProver::new(
+            FakeTeeVm::new(mismatched_pins.teevm_canister_id()),
+            mismatched_pins,
+        )
+        .with_test_attestation_key(falcon_keypair().1.clone());
+        let err = mismatched
+            .prove(input(plain_spell(&prev), vec![prev.clone()]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("attested V16_FALCON_PUBKEY differs from the pinned key"),
+            "{err}"
+        );
+        assert_eq!(
+            mismatched
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["public_keys"]
+        );
+
+        let wrong_att_key = TeeVmSpellProver::new(
+            FakeTeeVm::new(pins().teevm_canister_id()),
+            pins(),
+        )
+        .with_test_attestation_key(vec![0xbb; falcon_keypair().1.len()]);
+        let err = wrong_att_key
+            .prove(input(plain_spell(&prev), vec![prev]))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid V16_FALCON_PUBKEY attestation"),
+            "{err}"
+        );
+        assert_eq!(
+            wrong_att_key
+                .transport
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["public_keys"]
+        );
     }
 
     #[test]

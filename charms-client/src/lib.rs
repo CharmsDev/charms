@@ -489,7 +489,8 @@ pub struct SpellProverInput {
     /// App binaries, signatures, and private inputs. `None` allows only simple transfers.
     pub app_input: Option<AppInput>,
     /// teeVM `public_keys(self_spell_vk, [0; 32], {Fn_Dsa_1024_V0_4_0})` response carrying
-    /// `V16_FALCON_PUBKEY`. Without it no v16 previous proof verifies.
+    /// `V16_FALCON_PUBKEY`. Required by [`is_correct_with_pins`]; optional only for offline
+    /// [`is_correct_with_trusted_pins`] checks.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub v16_pubkey_attestation: Option<PublicKeyAttestation>,
     /// For each output in [`NormalizedTransaction::scrolls`]: teeVM
@@ -513,34 +514,30 @@ pub fn bind_prev_txs(
     Ok(ethereum_tx::bind_native_sources(&direct, prev_txs)?)
 }
 
-/// `pins` with `v16_falcon_pubkey` replaced by the key attested for `self_spell_vk`, or `None`
-/// without an attestation.
+/// `pins` with `v16_falcon_pubkey` replaced by the key attested for `self_spell_vk`.
+/// Fails closed if `attestation` is `None`.
 pub fn attested_pins(
     pins: &VerificationPins,
     self_spell_vk: &[u8; 32],
     attestation: Option<&PublicKeyAttestation>,
 ) -> anyhow::Result<VerificationPins> {
-    let v16_falcon_pubkey = match attestation {
-        None => None,
-        Some(attestation) => {
-            ensure!(
-                pins.verify_attestation(attestation, self_spell_vk, &[0; 32]),
-                "invalid V16_FALCON_PUBKEY attestation"
-            );
-            let key = attestation
-                .key(SignatureScheme::Fn_Dsa_1024_V0_4_0)
-                .ok_or_else(|| anyhow!("attestation has no Fn_Dsa_1024_V0_4_0 key"))?;
-            if let Some(pinned) = &pins.v16_falcon_pubkey {
-                ensure!(
-                    pinned.as_slice() == key,
-                    "attested V16_FALCON_PUBKEY differs from the pinned key"
-                );
-            }
-            Some(key.to_vec())
-        }
-    };
+    let attestation =
+        attestation.ok_or_else(|| anyhow!("missing V16_FALCON_PUBKEY attestation"))?;
+    ensure!(
+        pins.verify_attestation(attestation, self_spell_vk, &[0; 32]),
+        "invalid V16_FALCON_PUBKEY attestation"
+    );
+    let key = attestation
+        .key(SignatureScheme::Fn_Dsa_1024_V0_4_0)
+        .ok_or_else(|| anyhow!("attestation has no Fn_Dsa_1024_V0_4_0 key"))?;
+    if let Some(pinned) = &pins.v16_falcon_pubkey {
+        ensure!(
+            pinned.as_slice() == key,
+            "attested V16_FALCON_PUBKEY differs from the pinned key"
+        );
+    }
     Ok(VerificationPins {
-        v16_falcon_pubkey,
+        v16_falcon_pubkey: Some(key.to_vec()),
         ..pins.clone()
     })
 }
@@ -556,8 +553,8 @@ fn ensure_unique_prev_txids(prev_txs: &[Tx]) -> anyhow::Result<()> {
 
 /// Check if the spell is correct. `Ok(false)` means the Scrolls outputs are not bound yet.
 ///
-/// v16 previous proofs verify only under the `V16_FALCON_PUBKEY` attested in
-/// `input.v16_pubkey_attestation`: without an attestation, `pins.v16_falcon_pubkey` is ignored.
+/// Requires `input.v16_pubkey_attestation` to be `Some(...)` and verifies v16 previous proofs
+/// only under that attested `V16_FALCON_PUBKEY`; fails closed if it is `None`.
 pub fn is_correct_with_pins(
     input: &SpellProverInput,
     pins: &VerificationPins,
@@ -663,8 +660,9 @@ fn is_correct_inner(
 
     match app_input {
         None => {
-            // Every app must be a simple transfer; the previous spell's authentication of
-            // `(vk, version, wasm_hash)` is the only authorization available.
+            // Every app must be a simple transfer with an empty public input; the previous
+            // spell's authentication of `(vk, version, wasm_hash)` is the only authorization
+            // available.
             let non_simple_transfer_apps: Vec<_> = apps
                 .iter()
                 .filter(|app| !is_simple_transfer(app, &charms_tx))
@@ -676,6 +674,17 @@ fn is_correct_inner(
                  Provide the app binaries so the contracts can run, or restructure the spell \
                  to preserve balances/state.",
                 non_simple_transfer_apps
+            );
+            let apps_with_public_inputs: Vec<_> = apps
+                .iter()
+                .filter(|app| !spell.app_public_inputs.get(*app).is_some_and(Data::is_empty))
+                .map(|app| app.to_string())
+                .collect();
+            ensure!(
+                apps_with_public_inputs.is_empty(),
+                "no app binaries provided, but non-empty app_public_inputs were supplied for: {:?}. \
+                 Provide the app binaries so the contracts can run.",
+                apps_with_public_inputs
             );
         }
         Some(app_input) => {
@@ -757,39 +766,55 @@ pub fn collect_version_changed_apps(
 
 /// [`collect_version_changed_apps`], where a charm spent from a [`plain_cardano_prev_txids`]
 /// transaction has no version to continue: declaring one in `spell.versioned_apps` counts as a
-/// change, so the signed binary must run to authorize it.
+/// change, so the signed binary must run to authorize it. Likewise, any app in
+/// `spell.app_public_inputs` whose `app.vk` is in `spell.versioned_apps` without at least one
+/// spent charm from a verified non-plain-Cardano spell already pinning `app.vk` to the exact same
+/// `(version, wasm_hash)` is included so its signed binary must execute.
 pub fn collect_version_changed_apps_with_plain_cardano(
     spell: &NormalizedSpell,
     prev_spells: &BTreeMap<TxId, (NormalizedSpell, usize)>,
     tx_ins_beamed_source_utxos: &BTreeMap<usize, BeamSource>,
     plain_cardano_txids: &BTreeSet<TxId>,
 ) -> BTreeSet<App> {
-    let Some(tx_ins) = &spell.tx.ins else {
-        return BTreeSet::new();
-    };
     let mut changed = BTreeSet::new();
-    for (i, input_utxo_id) in tx_ins.iter().enumerate() {
-        let source_utxo_id = tx_ins_beamed_source_utxos
-            .get(&i)
-            .map(|bs| &bs.0)
-            .unwrap_or(input_utxo_id);
-        let Some((source_spell, _)) = prev_spells.get(&source_utxo_id.0) else {
-            continue;
-        };
-        let Some(prev_charms) = charms_in_utxo(source_spell, source_utxo_id) else {
-            continue;
-        };
-        for app in prev_charms.keys() {
-            let Some(cur_va) = spell.versioned_apps.get(&app.vk) else {
+    let mut pinned_vks = BTreeSet::new();
+    if !is_coinbase_hosted_spell(spell)
+        && let Some(tx_ins) = &spell.tx.ins
+    {
+        for (i, input_utxo_id) in tx_ins.iter().enumerate() {
+            let source_utxo_id = tx_ins_beamed_source_utxos
+                .get(&i)
+                .map(|bs| &bs.0)
+                .unwrap_or(input_utxo_id);
+            let Some((source_spell, _)) = prev_spells.get(&source_utxo_id.0) else {
                 continue;
             };
-            let version_changed = match source_spell.versioned_apps.get(&app.vk) {
-                Some(prev_va) => prev_va.version != cur_va.version,
-                None => plain_cardano_txids.contains(&source_utxo_id.0),
+            let Some(prev_charms) = charms_in_utxo(source_spell, source_utxo_id) else {
+                continue;
             };
-            if version_changed {
-                changed.insert(app.clone());
+            let is_plain_cardano = plain_cardano_txids.contains(&source_utxo_id.0);
+            for app in prev_charms.keys() {
+                let Some((vk, cur_va)) = spell.versioned_apps.get_key_value(&app.vk) else {
+                    continue;
+                };
+                match source_spell.versioned_apps.get(vk) {
+                    Some(prev_va) if !is_plain_cardano => {
+                        if prev_va == cur_va {
+                            pinned_vks.insert(vk);
+                        } else {
+                            changed.insert(app.clone());
+                        }
+                    }
+                    _ => {
+                        changed.insert(app.clone());
+                    }
+                }
             }
+        }
+    }
+    for app in spell.app_public_inputs.keys() {
+        if spell.versioned_apps.contains_key(&app.vk) && !pinned_vks.contains(&app.vk) {
+            changed.insert(app.clone());
         }
     }
     changed
@@ -1520,7 +1545,7 @@ app_public_inputs: {}
         plan.record.extract_and_verify_spell(&[0; 32]).unwrap();
         let tx_id = plan.record.tx_id();
         let input = prover_input(carried, vec![crate::tx::Tx::Ethereum(plan.record)]);
-        let err = is_correct_with_pins(&input, &VerificationPins::default()).unwrap_err();
+        let err = is_correct_with_trusted_pins(&input, &VerificationPins::default()).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
@@ -2415,6 +2440,7 @@ app_public_inputs: {}
         assert!(host_scrolls(&spell, &[], Some(&attested), Some(Chain::Bitcoin), &pins).is_err());
 
         let mut input = prover_input(spell, vec![]);
+        input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0; 32]));
         input.scroll_chain = Some(Chain::Dogecoin);
         assert!(!is_correct_with_pins(&input, &pins).unwrap());
         input.scroll_attestations = Some(attested);
@@ -2438,6 +2464,7 @@ app_public_inputs: {}
         assert!(host_scrolls(&spell, &[], Some(&attested), Some(Chain::Litecoin), &pins).is_err());
 
         let mut input = prover_input(spell, vec![]);
+        input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0; 32]));
         input.scroll_chain = Some(Chain::Bitcoin);
         assert!(!is_correct_with_pins(&input, &pins).unwrap());
         input.scroll_attestations = Some(attested);
@@ -2452,17 +2479,18 @@ app_public_inputs: {}
         let pins = VerificationPins::default();
 
         // Missing scroll_chain must be rejected for coinbase-hosted spells.
-        let err = is_correct_with_pins(&prover_input(spell.clone(), vec![]), &pins).unwrap_err();
+        let err =
+            is_correct_with_trusted_pins(&prover_input(spell.clone(), vec![]), &pins).unwrap_err();
         assert!(err.to_string().contains("cannot determine"), "{err}");
 
         let mut input = prover_input(spell.clone(), vec![]);
         input.scroll_chain = Some(Chain::Bitcoin);
-        assert!(is_correct_with_pins(&input, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
 
         for non_utxo in [Chain::Cardano, Chain::Ethereum] {
             let mut bad = prover_input(spell.clone(), vec![]);
             bad.scroll_chain = Some(non_utxo);
-            let err = is_correct_with_pins(&bad, &pins).unwrap_err();
+            let err = is_correct_with_trusted_pins(&bad, &pins).unwrap_err();
             assert!(
                 err.to_string().contains("only valid on UTXO chains"),
                 "{err}"
@@ -2475,7 +2503,7 @@ app_public_inputs: {}
 
         let mut not_coinbase = spell;
         not_coinbase.tx.ins = Some(vec![UtxoId(coinbase_utxo_id(840_000).0, 0)]);
-        assert!(is_correct_with_pins(&prover_input(not_coinbase, vec![]), &pins).is_err());
+        assert!(is_correct_with_trusted_pins(&prover_input(not_coinbase, vec![]), &pins).is_err());
     }
 
     #[test]
@@ -2503,19 +2531,21 @@ app_public_inputs: {}
             ..attesting_pins()
         };
 
-        assert_eq!(
-            attested_pins(&pins, &spell_vk, None)
-                .unwrap()
-                .v16_falcon_pubkey,
-            None
+        let err = attested_pins(&pins, &spell_vk, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing V16_FALCON_PUBKEY attestation"),
+            "{err}"
         );
         let pinned_but_unattested = VerificationPins {
             v16_falcon_pubkey: Some(falcon_key.clone()),
             ..pins.clone()
         };
-        assert_eq!(
-            (attested_pins(&pinned_but_unattested, &spell_vk, None).unwrap()).v16_falcon_pubkey,
-            None
+        let err = attested_pins(&pinned_but_unattested, &spell_vk, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing V16_FALCON_PUBKEY attestation"),
+            "{err}"
         );
 
         let good = attest(&spell_vk, &[0; 32], &canister, keys.clone());
@@ -2631,7 +2661,7 @@ app_public_inputs: {}
             let prev_txs = prev_txs.iter().map(|&tx| tx.clone()).collect();
             let mut input = prover_input(spell.clone(), prev_txs);
             input.scroll_chain = chain;
-            is_correct_with_pins(&input, &pins)
+            is_correct_with_trusted_pins(&input, &pins)
         };
 
         assert!(check(&spell, &[&ref_tx], Some(Chain::Bitcoin)).unwrap());
@@ -2674,8 +2704,8 @@ app_public_inputs: {}
         let pins = VerificationPins::default();
 
         let input = prover_input(spell.clone(), vec![host.clone(), ref_tx]);
-        assert!(is_correct_with_pins(&input, &pins).unwrap());
-        assert!(is_correct_with_pins(&prover_input(spell, vec![host]), &pins).is_err());
+        assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&prover_input(spell, vec![host]), &pins).is_err());
     }
 
     /// Spends output 0 of `prev`, which holds 100 `app` tokens, into one output.
@@ -2721,8 +2751,16 @@ app_public_inputs: {}
 
         assert!(is_correct_with_trusted_pins(&input, &pins).unwrap());
         let err = is_correct_with_pins(&input, &pins).unwrap_err();
-        assert!(err.to_string().contains("not a simple transfer"), "{err}");
-        assert!(is_correct_with_trusted_pins(&input, &VerificationPins::default()).is_err());
+        assert!(
+            err.to_string()
+                .contains("missing V16_FALCON_PUBKEY attestation"),
+            "{err}"
+        );
+        let err = is_correct_with_trusted_pins(&input, &VerificationPins::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("no v16 Falcon public key"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2816,9 +2854,9 @@ app_public_inputs: {}
         );
 
         let declared = token_spend(&app, &prev, Some(version), Some(app_input));
-        assert!(is_correct_with_pins(&declared, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&declared, &pins).unwrap());
         let simple = token_spend(&app, &prev, None, None);
-        assert!(is_correct_with_pins(&simple, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&simple, &pins).unwrap());
     }
 
     #[test]
@@ -2828,7 +2866,7 @@ app_public_inputs: {}
         let pins = VerificationPins::default();
         let check = |app_input: Option<AppInput>| {
             let input = token_spend(&app, &prev, Some(version.clone()), app_input);
-            is_correct_with_pins(&input, &pins).map_err(|e| format!("{e:#}"))
+            is_correct_with_trusted_pins(&input, &pins).map_err(|e| format!("{e:#}"))
         };
 
         let err = check(None).unwrap_err();
@@ -2897,7 +2935,10 @@ app_public_inputs: {}
             BTreeSet::from([app])
         );
         assert!(check_app_version_continuity(&spell, &prev_spells, &no_beams).is_err());
-        assert!(collect_version_changed_apps(&spell, &prev_spells, &no_beams).is_empty());
+        assert_eq!(
+            collect_version_changed_apps(&spell, &prev_spells, &no_beams),
+            BTreeSet::from([an_app()])
+        );
     }
 
     #[test]
@@ -2919,7 +2960,7 @@ app_public_inputs: {}
         let mut mixed_ins = NormalizedSpell::default();
         mixed_ins.tx.ins = Some(vec![UtxoId(btc.tx_id(), 0), UtxoId(ltc.tx_id(), 0)]);
         mixed_ins.tx.outs = vec![NormalizedCharms::new()];
-        let err = is_correct_with_pins(
+        let err = is_correct_with_trusted_pins(
             &prover_input(mixed_ins, vec![btc.clone(), ltc.clone()]),
             &pins,
         )
@@ -2935,7 +2976,7 @@ app_public_inputs: {}
         cross_ref.tx.ins = Some(vec![UtxoId(btc.tx_id(), 0)]);
         cross_ref.tx.refs = Some(vec![UtxoId(cardano.tx_id(), 0)]);
         cross_ref.tx.outs = vec![NormalizedCharms::new()];
-        let err = is_correct_with_pins(
+        let err = is_correct_with_trusted_pins(
             &prover_input(cross_ref, vec![btc.clone(), cardano]),
             &pins,
         )
@@ -2952,7 +2993,7 @@ app_public_inputs: {}
         plain.tx.outs = vec![NormalizedCharms::new()];
         let mut mismatched = prover_input(plain.clone(), vec![btc.clone()]);
         mismatched.scroll_chain = Some(Chain::Litecoin);
-        let err = is_correct_with_pins(&mismatched, &pins).unwrap_err();
+        let err = is_correct_with_trusted_pins(&mismatched, &pins).unwrap_err();
         assert!(
             err.to_string().contains("differs from the hosting chain"),
             "{err}"
@@ -2961,7 +3002,7 @@ app_public_inputs: {}
         // Matching scroll_chain on a non-coinbase spell is accepted.
         let mut matched = prover_input(plain, vec![btc]);
         matched.scroll_chain = Some(Chain::Bitcoin);
-        assert!(is_correct_with_pins(&matched, &pins).unwrap());
+        assert!(is_correct_with_trusted_pins(&matched, &pins).unwrap());
     }
 
     #[test]
@@ -3142,5 +3183,115 @@ app_public_inputs: {}
             attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 0, &key),
         )]));
         assert!(is_correct_with_trusted_pins(&good_input, &pins).unwrap());
+    }
+
+    #[test]
+    fn is_correct_with_pins_rejects_missing_v16_pubkey_attestation_even_for_plain_prev_txs() {
+        let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let mut spell = NormalizedSpell::default();
+        spell.tx.ins = Some(vec![UtxoId(host.tx_id(), 0)]);
+        spell.tx.outs = vec![NormalizedCharms::new()];
+
+        let pins = attesting_pins();
+        let mut input = prover_input(spell, vec![host]);
+        let err = is_correct_with_pins(&input, &pins).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing V16_FALCON_PUBKEY attestation"),
+            "{err}"
+        );
+
+        input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0; 32]));
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
+    }
+
+    #[test]
+    fn app_input_none_rejects_non_empty_app_public_inputs() {
+        let app = an_app();
+        let prev = v16_bitcoin_tokens(&app);
+        let pins = attesting_pins();
+
+        let mut input = token_spend(&app, &prev, None, None);
+        input.v16_pubkey_attestation = Some(test_falcon::v16_key_attestation(&[0; 32]));
+        assert!(is_correct_with_pins(&input, &pins).unwrap());
+
+        input
+            .spell
+            .app_public_inputs
+            .insert(app, Data::from(&"unauthenticated"));
+        let err = is_correct_with_pins(&input, &pins).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("non-empty app_public_inputs were supplied"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn zero_in_zero_out_versioned_app_cannot_forge_version_pin_via_fast_path() {
+        let host = Tx::try_from(SAMPLE_BTC_TX_HEX).unwrap();
+        let pins = attesting_pins();
+        let (token_app, valid_version, valid_app_input) = signed_token(0x44, 2);
+        let nft_app = App {
+            tag: charms_data::NFT,
+            ..token_app.clone()
+        };
+        let forged_version = VersionedApp {
+            version: 2,
+            wasm_hash: B32([0xde; 32]),
+        };
+
+        for app in [token_app, nft_app] {
+            let build_input = |version: VersionedApp, app_input: Option<AppInput>| {
+                let mut spell = NormalizedSpell::default();
+                spell.tx.ins = Some(vec![UtxoId(host.tx_id(), 0)]);
+                spell.tx.outs = vec![NormalizedCharms::new()];
+                spell.app_public_inputs.insert(app.clone(), Data::empty());
+                spell.versioned_apps.insert(app.vk.clone(), version);
+                SpellProverInput {
+                    app_input,
+                    v16_pubkey_attestation: Some(test_falcon::v16_key_attestation(&[0; 32])),
+                    ..prover_input(spell, vec![host.clone()])
+                }
+            };
+
+            // Forged pin under app_input: None must be rejected.
+            let none_input = build_input(forged_version.clone(), None);
+            let err = is_correct_with_pins(&none_input, &pins).unwrap_err();
+            assert!(
+                err.to_string().contains("version changes were declared"),
+                "{app}: {err}"
+            );
+
+            // Forged pin under app_input: Some(empty) must be rejected (binary required).
+            let empty_app_input = AppInput {
+                app_binaries: BTreeMap::new(),
+                app_private_inputs: BTreeMap::new(),
+                app_signatures: BTreeMap::new(),
+            };
+            let some_empty = build_input(forged_version.clone(), Some(empty_app_input));
+            let err = is_correct_with_pins(&some_empty, &pins).unwrap_err();
+            assert!(
+                err.to_string().contains("must be supplied"),
+                "{app}: {err}"
+            );
+
+            // Unsigned binary under app_input: Some must be forced through version_changed_apps
+            // and fail signature verification rather than hitting the simple-transfer fast path.
+            let unsigned_app_input = AppInput {
+                app_signatures: BTreeMap::new(),
+                ..valid_app_input.clone()
+            };
+            let some_unsigned = build_input(valid_version.clone(), Some(unsigned_app_input));
+            let err = is_correct_with_pins(&some_unsigned, &pins).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("missing signature for versioned app"),
+                "{app}: {err:#}"
+            );
+
+            // Validly signed Wasm binary executes and authenticates the pin.
+            let some_signed = build_input(valid_version.clone(), Some(valid_app_input.clone()));
+            assert!(is_correct_with_pins(&some_signed, &pins).unwrap());
+        }
     }
 }

@@ -914,7 +914,8 @@ mod tests {
         };
         let err = check("v16-bitcoin", &transfer, &prev, Chain::Bitcoin, &unpinned).unwrap_err();
         assert!(
-            err.to_string().contains("binaries must contain exactly"),
+            err.to_string()
+                .contains("no v16 Falcon public key is pinned or attested"),
             "{err}"
         );
     }

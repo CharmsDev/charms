@@ -331,17 +331,19 @@ impl<C: UtxoChain> EnchantedTx for UtxoTx<C> {
     ) -> anyhow::Result<NormalizedSpell> {
         let offchain_spell = self.validate_spell_attachment()?;
         let tx = self.inner();
-        let verified = self
+        let verified = match self
             .parse_spell_and_proof_validated(offchain_spell, C::ALLOW_WITNESS_FALLBACK)
-            .and_then(|(spell, proof)| {
-                verify_committed_spell(
-                    committed_spell(tx, spell)?,
-                    &proof,
-                    spell_vk,
-                    C::CHAIN,
-                    pins,
-                )
-            });
+        {
+            Ok((spell, proof)) => {
+                if spell.version == V16 && pins.v16_falcon_pubkey.is_none() {
+                    bail!("no v16 Falcon public key is pinned or attested");
+                }
+                committed_spell(tx, spell).and_then(|committed| {
+                    verify_committed_spell(committed, &proof, spell_vk, C::CHAIN, pins)
+                })
+            }
+            Err(err) => Err(err),
+        };
         Ok(virtual_spell(tx, verified))
     }
 
@@ -1151,6 +1153,40 @@ mod tests {
             .unwrap();
         assert!(vspell.tx.outs.is_empty());
         assert!(vspell.app_public_inputs.is_empty());
+    }
+
+    #[test]
+    fn v16_virtual_spell_fails_closed_when_falcon_pubkey_is_missing() {
+        let carried = token_spell(5);
+        let input = vec![spending([1; 32], 0)];
+        let (inline_tx, _) =
+            proven_v16_tx(input.clone(), 1, &SPELL_VK, Chain::Bitcoin, &carried);
+        let (commit_tx, spell_cbor, _) =
+            proven_v16_commitment_tx(input, 1, &SPELL_VK, Chain::Litecoin, &carried);
+        let no_key = VerificationPins::default();
+        let next = NormalizedSpell::default();
+
+        let err = BitcoinTx::Simple(inline_tx)
+            .virtual_spell_with_pins(&SPELL_VK, &next, &no_key)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no v16 Falcon public key"),
+            "{err}"
+        );
+
+        let err = LitecoinTx::extended(commit_tx, Some(spell_cbor), None)
+            .virtual_spell_with_pins(&SPELL_VK, &next, &no_key)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no v16 Falcon public key"),
+            "{err}"
+        );
+
+        // Plain UTXO transactions still yield an empty virtual spell when no v16 key is set.
+        let plain_vspell = BitcoinTx::Simple(plain_tx(7))
+            .virtual_spell_with_pins(&SPELL_VK, &next, &no_key)
+            .unwrap();
+        assert!(plain_vspell.tx.outs.is_empty());
     }
 
     #[test]

@@ -38,7 +38,7 @@ fn a_v16_prev_tx_verifies_under_the_key_attested_for_self_spell_vk() {
         v16_pubkey_attestation: None,
         ..input.clone()
     };
-    assert_rejected(&unattested, "not a simple transfer");
+    assert_rejected(&unattested, "missing V16_FALCON_PUBKEY attestation");
 
     let other_vk = [0x17; 32];
     let forged = [
@@ -79,11 +79,14 @@ fn a_v16_prev_tx_committing_another_spell_vk_is_not_verified() {
 #[test]
 fn a_released_v12_prev_tx_verifies_with_groth16() {
     let source = v12_source();
-    let input = SpellProverInput {
-        v16_pubkey_attestation: None,
-        ..prover_input(transfer_of_output_0(&source), vec![btc(source.clone())])
-    };
+    let input = prover_input(transfer_of_output_0(&source), vec![btc(source.clone())]);
     check(&input).unwrap();
+
+    let missing_attestation = SpellProverInput {
+        v16_pubkey_attestation: None,
+        ..input
+    };
+    assert_rejected(&missing_attestation, "missing V16_FALCON_PUBKEY attestation");
 
     let (carried, mut proof) = parse_spell_and_proof_from_op_return(&source).unwrap();
     proof[100] ^= 1;
@@ -94,10 +97,7 @@ fn a_released_v12_prev_tx_verifies_with_groth16() {
     tampered.output[spell_output] = with_spell(bitcoin_tx(vec![], vec![]), &carried, &proof)
         .output
         .remove(0);
-    let input = SpellProverInput {
-        v16_pubkey_attestation: None,
-        ..prover_input(transfer_of_output_0(&tampered), vec![btc(tampered)])
-    };
+    let input = prover_input(transfer_of_output_0(&tampered), vec![btc(tampered)]);
     assert_rejected(&input, "not a simple transfer");
 }
 
