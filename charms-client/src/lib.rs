@@ -1274,17 +1274,19 @@ pub fn ensure_non_beam_prev_txs_match_host_chain(
     prev_txs: &[Tx],
     host_chain: Chain,
 ) -> anyhow::Result<()> {
-    let by_id = crate::tx::by_txid(prev_txs);
+    let chain_by_txid: BTreeMap<TxId, Chain> = prev_txs
+        .iter()
+        .map(|tx| (tx.tx_id(), Chain::from(tx)))
+        .collect();
     let direct_inputs = (!is_coinbase_hosted_spell(spell))
         .then_some(spell.tx.ins.as_deref())
         .flatten()
         .into_iter()
         .flatten();
     for utxo in direct_inputs.chain(spell.tx.refs.iter().flatten()) {
-        let tx = by_id
+        let &tx_chain = chain_by_txid
             .get(&utxo.0)
             .ok_or_else(|| anyhow!("missing previous transaction {} for non-beam UTXO", utxo.0))?;
-        let tx_chain = Chain::from(tx);
         ensure!(
             tx_chain == host_chain,
             "non-beam previous transaction {} is on {}, but the spell is hosted on {}",
