@@ -345,3 +345,22 @@ fn a_spell_less_pre_bip34_coinbase_is_an_empty_prev_tx() {
     let spell = hosted(&[utxo(&source, 0)], &empty);
     check(&prover_input(spell, vec![btc(source)])).unwrap();
 }
+
+#[test]
+fn scroll_output_cannot_be_beamed_but_a_separate_token_output_can() {
+    let key = scrolls_key(0x42);
+    let mut beamed_scroll = scroll_input(&key, btc);
+    let first_input = beamed_scroll.spell.tx.ins.as_ref().unwrap()[0].clone();
+    let attested = attest_scrolls_key(&SCROLLS_BITCOIN_VK, &first_input, 1, &key);
+    beamed_scroll.scroll_attestations = Some(BTreeMap::from([(1, attested.clone())]));
+    beamed_scroll.spell.tx.beamed_outs = Some(BTreeMap::from([(1, B32([0x99; 32]))]));
+    assert_rejected(
+        &beamed_scroll,
+        "cannot appear in both `tx.scrolls` and `tx.beamed_outs`",
+    );
+
+    // Beaming a separate output (output 0) while output 1 is a Scrolls output is allowed.
+    let mut separate = beamed_scroll;
+    separate.spell.tx.beamed_outs = Some(BTreeMap::from([(0, B32([0x99; 32]))]));
+    check(&separate).unwrap();
+}

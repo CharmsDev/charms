@@ -8,7 +8,7 @@ use crate::{
         litecoin_finality_message, verify_falcon_finality,
     },
     scrolls::{coinbase_utxo_id, extract_coinbase_height},
-    tx::{self, EnchantedTx, VerificationPins},
+    tx::{self, Chain, EnchantedTx, VerificationPins},
 };
 use anyhow::{anyhow, bail, ensure};
 use bitcoin::{
@@ -32,6 +32,9 @@ serde_with::serde_conv!(
 
 /// Chain-specific behavior for a Bitcoin-wire-compatible UTXO transaction.
 pub trait UtxoChain: Clone + Debug + PartialEq + Eq {
+    /// Hosting chain committed in v16 spell proof public values.
+    const CHAIN: Chain;
+
     /// Whether spell extraction falls back to the last input's Taproot witness when no spell
     /// `OP_RETURN` output is present.
     const ALLOW_WITNESS_FALLBACK: bool;
@@ -48,6 +51,7 @@ pub trait UtxoChain: Clone + Debug + PartialEq + Eq {
 pub struct Bitcoin;
 
 impl UtxoChain for Bitcoin {
+    const CHAIN: Chain = Chain::Bitcoin;
     const ALLOW_WITNESS_FALLBACK: bool = true;
 
     fn finality_message(txid: &[u8; 32], block_height: u64) -> [u8; 32] {
@@ -64,6 +68,7 @@ impl UtxoChain for Bitcoin {
 pub struct Litecoin;
 
 impl UtxoChain for Litecoin {
+    const CHAIN: Chain = Chain::Litecoin;
     const ALLOW_WITNESS_FALLBACK: bool = false;
 
     fn finality_message(txid: &[u8; 32], block_height: u64) -> [u8; 32] {
@@ -80,6 +85,7 @@ impl UtxoChain for Litecoin {
 pub struct Dogecoin;
 
 impl UtxoChain for Dogecoin {
+    const CHAIN: Chain = Chain::Dogecoin;
     const ALLOW_WITNESS_FALLBACK: bool = false;
 
     fn finality_message(txid: &[u8; 32], block_height: u64) -> [u8; 32] {
@@ -265,7 +271,7 @@ impl<C: UtxoChain> UtxoTx<C> {
     ) -> anyhow::Result<NormalizedSpell> {
         let tx = self.inner();
         let (spell, proof) = self.parse_spell_and_proof_op_return()?;
-        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
+        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, C::CHAIN, pins)
     }
 
     fn parse_spell_and_proof_validated(
@@ -314,7 +320,7 @@ impl<C: UtxoChain> EnchantedTx for UtxoTx<C> {
     ) -> anyhow::Result<NormalizedSpell> {
         let tx = self.inner();
         let (spell, proof) = self.parse_spell_and_proof()?;
-        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
+        verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, C::CHAIN, pins)
     }
 
     fn virtual_spell_with_pins(
@@ -328,7 +334,13 @@ impl<C: UtxoChain> EnchantedTx for UtxoTx<C> {
         let verified = self
             .parse_spell_and_proof_validated(offchain_spell, C::ALLOW_WITNESS_FALLBACK)
             .and_then(|(spell, proof)| {
-                verify_committed_spell(committed_spell(tx, spell)?, &proof, spell_vk, pins)
+                verify_committed_spell(
+                    committed_spell(tx, spell)?,
+                    &proof,
+                    spell_vk,
+                    C::CHAIN,
+                    pins,
+                )
             });
         Ok(virtual_spell(tx, verified))
     }
@@ -390,10 +402,11 @@ fn verify_committed_spell(
     spell: NormalizedSpell,
     proof: &[u8],
     spell_vk: &[u8; 32],
+    host_chain: Chain,
     pins: &VerificationPins,
 ) -> anyhow::Result<NormalizedSpell> {
     let spell_vk = tx::spell_vk(spell.version, spell_vk)?;
-    let public_values = tx::to_serialized_pv(spell.version, spell_vk, &spell);
+    let public_values = tx::to_serialized_pv(spell.version, spell_vk, host_chain, &spell);
     tx::verify_spell_proof(
         proof,
         &public_values,
@@ -731,30 +744,33 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A v16 inline transaction whose spell is proven for `spell_vk` under the test Falcon key.
+    /// A v16 inline transaction whose spell is proven for `spell_vk` and `host_chain` under the
+    /// test Falcon key.
     pub fn proven_v16_tx(
         input: Vec<TxIn>,
         outs: usize,
         spell_vk: &[u8; 32],
+        host_chain: Chain,
         carried: &NormalizedSpell,
     ) -> (Transaction, NormalizedSpell) {
         let unsigned = enchanted_tx(input.clone(), outs, carried, &[]);
         let committed = committed_spell(&unsigned, carried.clone()).unwrap();
-        let proof = test_falcon::prove(spell_vk, &committed);
+        let proof = test_falcon::prove(spell_vk, host_chain, &committed);
         (enchanted_tx(input, outs, carried, &proof), committed)
     }
 
     /// A v16 commitment transaction `(tx, spell_cbor, committed_spell)` proven for `spell_vk`
-    /// under the test Falcon key.
+    /// and `host_chain` under the test Falcon key.
     pub fn proven_v16_commitment_tx(
         input: Vec<TxIn>,
         outs: usize,
         spell_vk: &[u8; 32],
+        host_chain: Chain,
         carried: &NormalizedSpell,
     ) -> (Transaction, Vec<u8>, NormalizedSpell) {
         let dummy = commitment_tx(input.clone(), outs, &[]);
         let committed = committed_spell(&dummy, carried.clone()).unwrap();
-        let proof = test_falcon::prove(spell_vk, &committed);
+        let proof = test_falcon::prove(spell_vk, host_chain, &committed);
         let spell_cbor = util::write(&(carried, proof)).unwrap();
         let tx = commitment_tx(input, outs, &spell_cbor);
         (tx, spell_cbor, committed)
@@ -815,14 +831,15 @@ mod tests {
         for marker in [SPELL_MARKER, LEGACY_SPELL_MARKER] {
             let unsigned = enchanted_tx_with_marker(input.clone(), 1, &carried, &[], marker);
             let committed = committed_spell(&unsigned, carried.clone()).unwrap();
-            let proof = test_falcon::prove(&SPELL_VK, &committed);
-            let tx = enchanted_tx_with_marker(input.clone(), 1, &carried, &proof, marker);
+            let btc_proof = test_falcon::prove(&SPELL_VK, Chain::Bitcoin, &committed);
+            let btc_tx = enchanted_tx_with_marker(input.clone(), 1, &carried, &btc_proof, marker);
 
-            let (parsed_spell, parsed_proof) = parse_spell_and_proof_from_op_return(&tx).unwrap();
+            let (parsed_spell, parsed_proof) =
+                parse_spell_and_proof_from_op_return(&btc_tx).unwrap();
             assert_eq!(parsed_spell, carried);
-            assert_eq!(parsed_proof, proof);
+            assert_eq!(parsed_proof, btc_proof);
 
-            let btx = BitcoinTx::Simple(tx.clone());
+            let btx = BitcoinTx::Simple(btc_tx.clone());
             assert_eq!(
                 btx.extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
                     .unwrap(),
@@ -832,15 +849,39 @@ mod tests {
                 extract_spell_for_display(&Tx::Bitcoin(btx)).unwrap(),
                 committed
             );
+            assert!(
+                LitecoinTx::Simple(btc_tx.clone())
+                    .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                    .is_err()
+            );
+            assert!(
+                DogecoinTx::Simple(btc_tx)
+                    .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                    .is_err()
+            );
 
-            let ltx = LitecoinTx::Simple(tx.clone());
+            let ltc_proof = test_falcon::prove(&SPELL_VK, Chain::Litecoin, &committed);
+            let ltx = LitecoinTx::Simple(enchanted_tx_with_marker(
+                input.clone(),
+                1,
+                &carried,
+                &ltc_proof,
+                marker,
+            ));
             assert_eq!(
                 ltx.extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
                     .unwrap(),
                 committed
             );
 
-            let dtx = DogecoinTx::Simple(tx);
+            let doge_proof = test_falcon::prove(&SPELL_VK, Chain::Dogecoin, &committed);
+            let dtx = DogecoinTx::Simple(enchanted_tx_with_marker(
+                input.clone(),
+                1,
+                &carried,
+                &doge_proof,
+                marker,
+            ));
             assert_eq!(
                 dtx.extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
                     .unwrap(),
@@ -850,35 +891,45 @@ mod tests {
     }
 
     #[test]
-    fn commitment_op_return_is_39_bytes_and_verifies_with_offchain_preimage() {
+    fn commitment_op_return_is_39_bytes_and_verifies_only_on_its_host_chain() {
         let carried = token_spell(77);
-        let (tx, spell_cbor, committed) =
-            proven_v16_commitment_tx(vec![spending([2; 32], 0)], 1, &SPELL_VK, &carried);
-        let script = spell_commitment_op_return(&spell_cbor);
-        assert_eq!(script.len(), 39);
-        assert_eq!(tx.output.last().unwrap().script_pubkey, script);
-
-        // Inline-only parser rejects 32-byte commitment cleanly.
-        assert!(parse_spell_and_proof_from_op_return(&tx).is_err());
-
         let pins = test_falcon::pins();
-        for wrapped in [
-            Tx::Bitcoin(BitcoinTx::extended(
+        let wrap = |chain: Chain, tx: &Transaction, spell_cbor: &[u8]| match chain {
+            Chain::Bitcoin => Tx::Bitcoin(BitcoinTx::extended(
                 tx.clone(),
-                Some(spell_cbor.clone()),
+                Some(spell_cbor.to_vec()),
                 None,
             )),
-            Tx::Litecoin(LitecoinTx::extended(
+            Chain::Litecoin => Tx::Litecoin(LitecoinTx::extended(
                 tx.clone(),
-                Some(spell_cbor.clone()),
+                Some(spell_cbor.to_vec()),
                 None,
             )),
-            Tx::Dogecoin(DogecoinTx::extended(
+            Chain::Dogecoin => Tx::Dogecoin(DogecoinTx::extended(
                 tx.clone(),
-                Some(spell_cbor.clone()),
+                Some(spell_cbor.to_vec()),
                 None,
             )),
-        ] {
+            _ => unreachable!(),
+        };
+
+        let chains = [Chain::Bitcoin, Chain::Litecoin, Chain::Dogecoin];
+        for chain in chains {
+            let (tx, spell_cbor, committed) = proven_v16_commitment_tx(
+                vec![spending([2; 32], 0)],
+                1,
+                &SPELL_VK,
+                chain,
+                &carried,
+            );
+            let script = spell_commitment_op_return(&spell_cbor);
+            assert_eq!(script.len(), 39);
+            assert_eq!(tx.output.last().unwrap().script_pubkey, script);
+
+            // Inline-only parser rejects 32-byte commitment cleanly.
+            assert!(parse_spell_and_proof_from_op_return(&tx).is_err());
+
+            let wrapped = wrap(chain, &tx, &spell_cbor);
             let verified = wrapped
                 .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
                 .unwrap();
@@ -890,14 +941,35 @@ mod tests {
                 .unwrap();
             assert_eq!(vspell.tx.outs, committed.tx.outs);
             assert_eq!(vspell.tx.coins.unwrap().len(), tx.output.len());
+
+            // The same v16 proof MUST fail verification when wrapped as any other UTXO chain.
+            for other_chain in chains.into_iter().filter(|&c| c != chain) {
+                let wrong = wrap(other_chain, &tx, &spell_cbor);
+                assert!(
+                    wrong
+                        .extract_and_verify_spell_with_pins(&SPELL_VK, &pins)
+                        .is_err(),
+                    "proof for {chain:?} must not verify on {other_chain:?}"
+                );
+                let wrong_vspell = wrong
+                    .virtual_spell_with_pins(&SPELL_VK, &NormalizedSpell::default(), &pins)
+                    .unwrap();
+                assert!(wrong_vspell.tx.outs.is_empty());
+                assert!(wrong_vspell.app_public_inputs.is_empty());
+            }
         }
     }
 
     #[test]
     fn missing_or_mismatched_commitment_spell_fails_extraction_and_virtual_spell() {
         let carried = token_spell(77);
-        let (tx, spell_cbor, _) =
-            proven_v16_commitment_tx(vec![spending([3; 32], 0)], 1, &SPELL_VK, &carried);
+        let (tx, spell_cbor, _) = proven_v16_commitment_tx(
+            vec![spending([3; 32], 0)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         let pins = test_falcon::pins();
         let next = NormalizedSpell::default();
 
@@ -946,7 +1018,8 @@ mod tests {
     #[test]
     fn ambiguity_guard_rejects_offchain_spell_on_inline_witness_and_plain_txs() {
         let carried = token_spell(5);
-        let (inline_tx, _) = proven_v16_tx(vec![spending([4; 32], 0)], 1, &SPELL_VK, &carried);
+        let (inline_tx, _) =
+            proven_v16_tx(vec![spending([4; 32], 0)], 1, &SPELL_VK, Chain::Bitcoin, &carried);
         let pins = test_falcon::pins();
         let next = NormalizedSpell::default();
 
@@ -1017,7 +1090,8 @@ mod tests {
     #[test]
     fn v16_spell_verifies_under_the_pinned_falcon_key() {
         let carried = token_spell(5);
-        let (tx, committed) = proven_v16_tx(vec![spending([1; 32], 0)], 1, &SPELL_VK, &carried);
+        let (tx, committed) =
+            proven_v16_tx(vec![spending([1; 32], 0)], 1, &SPELL_VK, Chain::Bitcoin, &carried);
         let btx = BitcoinTx::Simple(tx);
         let pins = test_falcon::pins();
 
@@ -1042,8 +1116,8 @@ mod tests {
     fn bad_v16_signature_gives_an_empty_virtual_spell() {
         let carried = token_spell(5);
         let input = vec![spending([1; 32], 0)];
-        let good = proven_v16_tx(input.clone(), 1, &SPELL_VK, &carried).0;
-        let mut proof = test_falcon::prove(&SPELL_VK, &carried);
+        let good = proven_v16_tx(input.clone(), 1, &SPELL_VK, Chain::Bitcoin, &carried).0;
+        let mut proof = test_falcon::prove(&SPELL_VK, Chain::Bitcoin, &carried);
         proof[10] ^= 1;
         let bad = BitcoinTx::Simple(enchanted_tx(input, 1, &carried, &proof));
         let pins = test_falcon::pins();
@@ -1083,8 +1157,13 @@ mod tests {
     fn coinbase_hosted_spell_commits_the_bip34_input() {
         let carried = token_spell(50);
         let script_sig = hex!("0340d10c0102");
-        let (tx, committed) =
-            proven_v16_tx(vec![coinbase_input(&script_sig)], 1, &SPELL_VK, &carried);
+        let (tx, committed) = proven_v16_tx(
+            vec![coinbase_input(&script_sig)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         assert!(tx.is_coinbase());
         assert_eq!(committed.tx.ins, Some(vec![coinbase_utxo_id(840_000)]));
         assert!(crate::scrolls::is_coinbase_hosted_spell(&committed));
@@ -1456,8 +1535,13 @@ mod tests {
     #[test]
     fn trailing_bytes_in_offchain_spell_with_matching_commitment_are_rejected() {
         let carried = token_spell(99);
-        let (base_tx, mut padded_cbor, _) =
-            proven_v16_commitment_tx(vec![spending([0xc1; 32], 0)], 1, &SPELL_VK, &carried);
+        let (base_tx, mut padded_cbor, _) = proven_v16_commitment_tx(
+            vec![spending([0xc1; 32], 0)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         padded_cbor.extend_from_slice(&[0xde, 0xad]);
 
         let mut tx = base_tx;
@@ -1513,8 +1597,13 @@ mod tests {
     #[test]
     fn non_minimal_op_return_pushdata_is_rejected() {
         let carried = token_spell(42);
-        let (base_tx, spell_cbor, _) =
-            proven_v16_commitment_tx(vec![spending([0xc2; 32], 0)], 1, &SPELL_VK, &carried);
+        let (base_tx, spell_cbor, _) = proven_v16_commitment_tx(
+            vec![spending([0xc2; 32], 0)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         let digest = blake3::hash(&spell_cbor);
         let pins = test_falcon::pins();
         let next = NormalizedSpell::default();
@@ -1593,8 +1682,13 @@ mod tests {
     #[test]
     fn legacy_spell_marker_rejects_32_byte_commitment_payload() {
         let carried = token_spell(55);
-        let (base_tx, spell_cbor, _) =
-            proven_v16_commitment_tx(vec![spending([0xc4; 32], 0)], 1, &SPELL_VK, &carried);
+        let (base_tx, spell_cbor, _) = proven_v16_commitment_tx(
+            vec![spending([0xc4; 32], 0)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         let digest = blake3::hash(&spell_cbor);
         let legacy_32_script = ScriptBuf::builder()
             .push_opcode(OP_RETURN)
@@ -1642,13 +1736,24 @@ mod tests {
     #[test]
     fn spell_commitment_hash_and_attachment_helpers_preserve_fields_across_all_utxo_chains() {
         let carried = token_spell(88);
-        let (tx, spell_cbor, _) =
-            proven_v16_commitment_tx(vec![spending([0xc9; 32], 0)], 1, &SPELL_VK, &carried);
+        let (tx, spell_cbor, _) = proven_v16_commitment_tx(
+            vec![spending([0xc9; 32], 0)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         let expected_hash = *blake3::hash(&spell_cbor).as_bytes();
         assert_eq!(spell_commitment_hash(&tx), Some(expected_hash));
 
         // Inline and plain txs have no 32-byte commitment hash.
-        let (inline_tx, _) = proven_v16_tx(vec![spending([0xc8; 32], 0)], 1, &SPELL_VK, &carried);
+        let (inline_tx, _) = proven_v16_tx(
+            vec![spending([0xc8; 32], 0)],
+            1,
+            &SPELL_VK,
+            Chain::Bitcoin,
+            &carried,
+        );
         assert_eq!(spell_commitment_hash(&inline_tx), None);
         assert_eq!(spell_commitment_hash(&plain_tx(7)), None);
 

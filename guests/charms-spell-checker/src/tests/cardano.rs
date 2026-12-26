@@ -98,7 +98,7 @@ fn v16_tx_under(
     let committed = CardanoTx::Simple(carrying(spell, outputs, vec![]))
         .spell_for_display()
         .unwrap();
-    let mut tx = carrying(spell, outputs, prove(spell_vk, &committed));
+    let mut tx = carrying(spell, outputs, prove(spell_vk, Chain::Cardano, &committed));
     cosign(&mut tx, &cosigner());
     tx
 }

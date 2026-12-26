@@ -569,7 +569,8 @@ impl SpellCli {
             app_input,
             v16_pubkey_attestation: None,
             scroll_attestations: None,
-            scroll_chain: None,
+            scroll_chain: charms_client::scrolls::is_coinbase_hosted_spell(&norm_spell)
+                .then_some(chain),
         };
         if !charms_client::is_correct_with_trusted_pins(&input, &pins)? {
             eprintln!(
@@ -841,8 +842,12 @@ mod tests {
             Tx::Bitcoin(BitcoinTx::Simple(tx))
         };
         let committed = extract_spell_for_display(&enchanted(vec![])).unwrap();
-        let public_values =
-            to_serialized_pv(CURRENT_VERSION, &pins().spell_vk.unwrap(), &committed);
+        let public_values = to_serialized_pv(
+            CURRENT_VERSION,
+            &pins().spell_vk.unwrap(),
+            Chain::Bitcoin,
+            &committed,
+        );
         let proof = sign_falcon_1024(
             &falcon_keypair().0,
             &public_values,
@@ -998,7 +1003,12 @@ mod tests {
         };
         let committed =
             extract_spell_for_display(&Tx::Bitcoin(BitcoinTx::Simple(dummy.clone()))).unwrap();
-        let pv = to_serialized_pv(CURRENT_VERSION, &pins().spell_vk.unwrap(), &committed);
+        let pv = to_serialized_pv(
+            CURRENT_VERSION,
+            &pins().spell_vk.unwrap(),
+            Chain::Bitcoin,
+            &committed,
+        );
         let proof =
             sign_falcon_1024(&falcon_keypair().0, &pv, &mut StdRng::seed_from_u64(8)).unwrap();
         let spell_cbor = util::write(&(&carried, proof)).unwrap();

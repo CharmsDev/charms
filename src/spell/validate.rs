@@ -348,6 +348,12 @@ pub fn validate_request_structure(
     )?;
     ensure_unique_spell_inputs(norm_spell)?;
     ensure_no_orphan_versioned_apps(norm_spell)?;
+    charms_client::check_scroll_outputs_not_beamed(norm_spell)?;
+    charms_client::ensure_non_beam_prev_txs_match_host_chain(
+        norm_spell,
+        &prove_request.prev_txs,
+        chain,
+    )?;
     Ok(())
 }
 
@@ -1208,5 +1214,70 @@ app_public_inputs: {}
                 .contains("all output addresses must be valid for the network"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn beamed_scroll_output_and_mixed_chain_prev_txs_are_rejected_before_proof() {
+        let mut btc_inner = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([0x11; 32]), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: mainnet_p2wpkh(),
+            }],
+        };
+        let btc_prev = Tx::Bitcoin(BitcoinTx::Simple(btc_inner.clone()));
+        btc_inner.lock_time = LockTime::from_height(1).unwrap();
+        let ltc_prev = Tx::Litecoin(charms_client::bitcoin_tx::LitecoinTx::Simple(btc_inner));
+
+        let coins = Some(vec![NativeOutput {
+            amount: 1_000,
+            dest: mainnet_p2wpkh().to_bytes(),
+            content: None,
+        }]);
+
+        let mut beamed_scroll = NormalizedSpell::default();
+        beamed_scroll.tx.ins = Some(vec![UtxoId(btc_prev.tx_id(), 0)]);
+        beamed_scroll.tx.outs = vec![BTreeMap::new()];
+        beamed_scroll.tx.coins = coins.clone();
+        beamed_scroll.tx.scrolls = Some(BTreeSet::from([0]));
+        beamed_scroll.tx.beamed_outs = Some(BTreeMap::from([(0, B32([0xaa; 32]))]));
+        let mut req = request(beamed_scroll, vec![btc_prev.clone()], Chain::Bitcoin);
+        let err = validate(&mut req).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot appear in both `tx.scrolls` and `tx.beamed_outs`"),
+            "{err}"
+        );
+
+        let mut mixed_inputs = NormalizedSpell::default();
+        mixed_inputs.tx.ins = Some(vec![
+            UtxoId(btc_prev.tx_id(), 0),
+            UtxoId(ltc_prev.tx_id(), 0),
+        ]);
+        mixed_inputs.tx.outs = vec![BTreeMap::new()];
+        mixed_inputs.tx.coins = coins.clone();
+        let mut req = request(
+            mixed_inputs,
+            vec![btc_prev.clone(), ltc_prev.clone()],
+            Chain::Bitcoin,
+        );
+        let err = validate(&mut req).unwrap_err();
+        assert!(err.to_string().contains("non-beam previous transaction"), "{err}");
+
+        let mut mixed_ref = NormalizedSpell::default();
+        mixed_ref.tx.ins = Some(vec![UtxoId(btc_prev.tx_id(), 0)]);
+        mixed_ref.tx.refs = Some(vec![UtxoId(ltc_prev.tx_id(), 0)]);
+        mixed_ref.tx.outs = vec![BTreeMap::new()];
+        mixed_ref.tx.coins = coins;
+        let mut req = request(mixed_ref, vec![btc_prev, ltc_prev], Chain::Bitcoin);
+        let err = validate(&mut req).unwrap_err();
+        assert!(err.to_string().contains("non-beam previous transaction"), "{err}");
     }
 }

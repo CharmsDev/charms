@@ -11,24 +11,48 @@ use std::collections::BTreeSet;
 const VECTORS: &str = "test-vectors/cbor-public-values.json";
 
 #[test]
-fn bitcoin_and_litecoin_carry_the_public_values_the_guest_outputs() {
-    let source = token_source(1000);
+fn bitcoin_and_litecoin_carry_chain_bound_public_values() {
     let carried = token_spell(&[600, 400]);
-    let host = bitcoin_tx(
-        vec![spending(&utxo(&source, 0))],
-        vec![plain(2_000), plain(2_000)],
-    );
-    let spell = committed(&with_spell(host.clone(), &carried, &[]));
-    let stdout = check(&prover_input(spell.clone(), vec![btc(source)])).unwrap();
-
-    let host = with_spell(host, &carried, &sign(&stdout));
     let verifying = VerificationPins {
         v16_falcon_pubkey: Some(falcon().1.clone()),
         ..pins()
     };
-    for tx in [btc(host.clone()), ltc(host)] {
-        let extracted = tx.extract_and_verify_spell_with_pins(&SELF_VK, &verifying);
-        assert_eq!(extracted.unwrap(), spell);
+
+    for (chain, wrap) in [
+        (Chain::Bitcoin, btc as fn(Transaction) -> Tx),
+        (Chain::Litecoin, ltc as fn(Transaction) -> Tx),
+    ] {
+        let source = proven_for(
+            bitcoin_tx(vec![spending(&utxo(&funding(0xaa), 0))], vec![plain(5_000)]),
+            &token_spell(&[1000]),
+            &SELF_VK,
+            chain,
+        );
+        let host = bitcoin_tx(
+            vec![spending(&utxo(&source, 0))],
+            vec![plain(2_000), plain(2_000)],
+        );
+        let spell = committed(&with_spell(host.clone(), &carried, &[]));
+        let stdout = check(&prover_input(spell.clone(), vec![wrap(source)])).unwrap();
+
+        let host = with_spell(host, &carried, &sign(&stdout));
+        assert_eq!(
+            wrap(host.clone())
+                .extract_and_verify_spell_with_pins(&SELF_VK, &verifying)
+                .unwrap(),
+            spell
+        );
+        let other = if chain == Chain::Bitcoin {
+            ltc(host)
+        } else {
+            btc(host)
+        };
+        assert!(
+            other
+                .extract_and_verify_spell_with_pins(&SELF_VK, &verifying)
+                .is_err(),
+            "proof for {chain:?} must fail verification on the other chain"
+        );
     }
 }
 
@@ -39,9 +63,9 @@ fn vector_vk() -> [u8; 32] {
 
 enum Case {
     /// Run through the guest, which must output its public values.
-    Checked(SpellProverInput),
+    Checked(Chain, SpellProverInput),
     /// A spell shape the guest does not prove, encoded only.
-    Encoded(NormalizedSpell),
+    Encoded(Chain, NormalizedSpell),
 }
 
 fn placeholder() -> NormalizedSpell {
@@ -157,18 +181,23 @@ fn cases() -> Vec<(&'static str, Case)> {
         1,
         attest(&SCROLLS_BITCOIN_VK, &nonce, keys),
     )]));
+    let mut coinbase = prover_input(coinbase_hosted(), vec![]);
+    coinbase.scroll_chain = Some(Chain::Bitcoin);
     vec![
-        ("placeholder", Case::Encoded(placeholder())),
+        ("placeholder", Case::Encoded(Chain::Ethereum, placeholder())),
         (
             "simple-transfer",
-            Case::Checked(as_vector_vk(simple_transfer)),
+            Case::Checked(Chain::Bitcoin, as_vector_vk(simple_transfer)),
         ),
         (
             "coinbase-hosted",
-            Case::Checked(as_vector_vk(prover_input(coinbase_hosted(), vec![]))),
+            Case::Checked(Chain::Bitcoin, as_vector_vk(coinbase)),
         ),
-        ("scrolls", Case::Checked(as_vector_vk(scrolls))),
-        ("multi-app-versioned", Case::Encoded(multi_app_versioned())),
+        ("scrolls", Case::Checked(Chain::Bitcoin, as_vector_vk(scrolls))),
+        (
+            "multi-app-versioned",
+            Case::Encoded(Chain::Ethereum, multi_app_versioned()),
+        ),
     ]
 }
 
@@ -182,18 +211,25 @@ fn the_shared_cbor_vectors_are_the_guest_public_values() {
     let vk = vector_vk();
     let rendered: Vec<Value> = (cases().into_iter())
         .map(|(name, case)| {
-            let (spell, public_values) = match case {
-                Case::Checked(input) => (input.spell.clone(), check(&input).unwrap()),
-                Case::Encoded(spell) => {
-                    let public_values = to_serialized_pv(CURRENT_VERSION, &vk, &spell);
-                    (spell, public_values)
+            let (chain, spell, public_values) = match case {
+                Case::Checked(chain, input) => (chain, input.spell.clone(), check(&input).unwrap()),
+                Case::Encoded(chain, spell) => {
+                    let public_values = to_serialized_pv(CURRENT_VERSION, &vk, chain, &spell);
+                    (chain, spell, public_values)
                 }
             };
             let spell_cbor = util::write(&spell).unwrap();
-            let spliced = [&[0x82][..], &util::write(&vk).unwrap(), &spell_cbor].concat();
+            let spliced = [
+                &[0x83][..],
+                &util::write(&vk).unwrap(),
+                &util::write(&chain).unwrap(),
+                &spell_cbor,
+            ]
+            .concat();
             assert_eq!(public_values, spliced, "{name}");
             json!({
                 "name": name,
+                "hostChain": chain.as_ref(),
                 "spellVk": hex0x(&vk),
                 "spellCbor": hex0x(&spell_cbor),
                 "publicValues": hex0x(&public_values),

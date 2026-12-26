@@ -210,7 +210,7 @@ use std::path::Path;
 use std::process;
 
 use charms_client::groth16_bn254::SP1_V6_2_VK_ROOT;
-use charms_client::tx::{EnchantedTx, Tx, groth16_vk, to_serialized_pv};
+use charms_client::tx::{Chain, EnchantedTx, Tx, groth16_vk, to_serialized_pv};
 use charms_client::{NormalizedSpell, NormalizedTransaction, V15, V15_SPELL_VK};
 use charms_data::util;
 use charms_data::{App, B32, Data, NativeOutput, TxId, UtxoId, VersionedApp};
@@ -730,9 +730,18 @@ fn materialize(spec: Spec) -> json::SpellVector {
         util::read(spell_cbor.as_slice()).unwrap_or_else(|err| panic!("{name}: read spell: {err}"));
     assert_eq!(decoded, normalized, "{name}: spell CBOR roundtrip");
 
-    let public_values = to_serialized_pv(draft.version, &program_vkey, &normalized);
-    let mut expected_pv = vec![0x82];
-    expected_pv.extend(util::write(&program_vkey).unwrap());
+    let public_values =
+        to_serialized_pv(draft.version, &program_vkey, Chain::Ethereum, &normalized);
+    let mut expected_pv = if draft.version == V15 {
+        let mut pv = vec![0x82];
+        pv.extend(util::write(&program_vkey).unwrap());
+        pv
+    } else {
+        let mut pv = vec![0x83];
+        pv.extend(util::write(&program_vkey).unwrap());
+        pv.extend(util::write(&Chain::Ethereum).unwrap());
+        pv
+    };
     expected_pv.extend(&spell_cbor);
     assert_eq!(public_values, expected_pv, "{name}: public values layout");
 
@@ -1997,7 +2006,12 @@ fn proof_vector(tx_path: &str) -> String {
     let vector = json::ProofVector {
         version: spell.version,
         program_v_key: hex32(&V15_SPELL_VK),
-        public_values: hex_bytes(&to_serialized_pv(V15, &V15_SPELL_VK, &spell)),
+        public_values: hex_bytes(&to_serialized_pv(
+            V15,
+            &V15_SPELL_VK,
+            Chain::Bitcoin,
+            &spell,
+        )),
         proof: hex_bytes(&proof),
     };
     let mut json = serde_json::to_string_pretty(&vector).unwrap();

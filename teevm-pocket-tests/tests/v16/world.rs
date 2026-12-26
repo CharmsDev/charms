@@ -313,7 +313,9 @@ impl World {
         );
         let run = self.spell_check(teevm, input);
         let response = (run.result.clone()).unwrap_or_else(|e| panic!("SPELL_VK run failed: {e:?}"));
-        let public_values = to_serialized_pv(16, &input.self_spell_vk, &input.spell);
+        let chain = charms_client::host_chain(&input.spell, &input.prev_txs, input.scroll_chain)
+            .expect("proven spell has a host chain");
+        let public_values = to_serialized_pv(16, &input.self_spell_vk, chain, &input.spell);
         assert_eq!(response.committed.as_slice(), public_values, "stdout is the public values");
         let proof = response.signatures[&FALCON].to_vec();
         assert!(verify_stdout(FALCON, self.falcon_pubkey(), &public_values, &proof));

@@ -607,7 +607,7 @@ app_public_inputs: {}
         let digest = eth_verifier_digest(
             record.chain_id,
             &record.charms,
-            &to_serialized_pv(16, &SPELL_VK, &proven),
+            &to_serialized_pv(16, &SPELL_VK, Chain::Ethereum, &proven),
             falcon,
         );
         let eth_verifier = pins().eth_verifier_pubkey.unwrap();

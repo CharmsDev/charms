@@ -106,9 +106,10 @@ abstract contract CharmsTestBase is Test, ICharmsTypes {
         );
     }
 
-    /// @dev CBOR of `([u8; 32] spellVk, spell)`.
+    /// @dev CBOR of `([u8; 32] spellVk, "ethereum", spell)`.
     function _publicValues(Spell memory s, bytes32 spellVk) internal pure returns (bytes memory) {
-        return bytes.concat(hex"82", _uintArray(spellVk), SpellCodec.encode(s));
+        bytes memory cbor = SpellCodec.encode(s);
+        return bytes.concat(hex"83", _uintArray(spellVk), hex"68657468657265756d", cbor);
     }
 
     function _falconProof() internal pure returns (bytes memory) {

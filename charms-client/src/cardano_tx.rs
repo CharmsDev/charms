@@ -180,7 +180,7 @@ impl EnchantedTx for CardanoTx {
         }
 
         let spell_vk = tx::spell_vk(spell.version, spell_vk)?;
-        let public_values = tx::to_serialized_pv(spell.version, spell_vk, &spell);
+        let public_values = tx::to_serialized_pv(spell.version, spell_vk, tx::Chain::Cardano, &spell);
         tx::verify_spell_proof(
             &proof,
             &public_values,
@@ -1408,7 +1408,7 @@ mod tests {
             spell,
             &outputs,
             &[0],
-            test_falcon::prove(&[0; 32], &committed),
+            test_falcon::prove(&[0; 32], tx::Chain::Cardano, &committed),
         );
         cosign(&mut tx, &cosigner());
         tx
@@ -1539,10 +1539,21 @@ mod tests {
             &spell,
             &[token_out(1000)],
             &[0],
-            test_falcon::prove(&[0; 32], &token_spell(1)),
+            test_falcon::prove(&[0; 32], tx::Chain::Cardano, &token_spell(1)),
         );
         cosign(&mut forged, &cosigner());
         assert_rejected(forged, &pins, "could not verify v16 spell proof");
+
+        let unproven = CardanoTx::Simple(carrying(&spell, &[token_out(1000)], &[0], vec![]));
+        let committed = unproven.spell_for_display().unwrap();
+        let mut wrong_chain = carrying(
+            &spell,
+            &[token_out(1000)],
+            &[0],
+            test_falcon::prove(&[0; 32], tx::Chain::Bitcoin, &committed),
+        );
+        cosign(&mut wrong_chain, &cosigner());
+        assert_rejected(wrong_chain, &pins, "could not verify v16 spell proof");
     }
 
     #[test]

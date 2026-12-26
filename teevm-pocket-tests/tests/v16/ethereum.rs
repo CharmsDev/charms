@@ -4,7 +4,7 @@
 use charms_client::{
     SpellProverInput,
     ethereum_tx::{ETH_V16_PROOF_LEN, eth_verifier_digest},
-    tx::{EnchantedTx, Tx, to_serialized_pv},
+    tx::{Chain, EnchantedTx, Tx, to_serialized_pv},
 };
 use charms_data::util;
 use charms_eth_verifier_guest::{Pins, process};
@@ -21,7 +21,7 @@ fn eth_verifier_signs_the_digest_charms_apply_checks() {
     let f = flows();
     let w = world();
     let flow = &f.ethereum;
-    let public_values = to_serialized_pv(16, &w.spell_vk, &flow.input.spell);
+    let public_values = to_serialized_pv(16, &w.spell_vk, Chain::Ethereum, &flow.input.spell);
     let digest = eth_verifier_digest(ETH_CHAIN_ID, &ETH_CHARMS_PROXY, &public_values, &flow.proof);
     assert_eq!(digest, flow.digest);
     let native = process(&util::write(&flow.stdin).unwrap(), &Pins::from_deployment(&w.pins));
@@ -61,7 +61,7 @@ fn foreign_proof(w: &World, input: &SpellProverInput) -> Vec<u8> {
     };
     let teevm = w.teevm();
     let response = w.spell_check(&teevm, &foreign).result.unwrap();
-    let public_values = to_serialized_pv(16, &[0x17; 32], &input.spell);
+    let public_values = to_serialized_pv(16, &[0x17; 32], Chain::Ethereum, &input.spell);
     assert_eq!(response.committed.as_slice(), public_values);
     let proof = response.signatures[&FALCON].to_vec();
     assert!(verify_stdout(FALCON, w.falcon_pubkey(), &public_values, &proof));

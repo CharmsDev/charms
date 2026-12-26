@@ -49,15 +49,25 @@ fn token_spell(amount: u64) -> NormalizedSpell {
     spell
 }
 
-/// A spell proven the way `charms-spell-checker` proves it.
-fn proven(spell: &NormalizedSpell) -> EthVerifierInput {
+/// A spell proven the way `charms-spell-checker` proves it for `host_chain`.
+fn proven_for(spell: &NormalizedSpell, host_chain: Chain) -> EthVerifierInput {
     EthVerifierInput {
         chain_id: CHAIN_ID,
         charms_proxy: PROXY,
         spell_vk: SPELL_VK,
         spell_cbor: util::write(spell).unwrap(),
-        falcon_proof: sign(&to_serialized_pv(CURRENT_VERSION, &SPELL_VK, spell)),
+        falcon_proof: sign(&to_serialized_pv(
+            CURRENT_VERSION,
+            &SPELL_VK,
+            host_chain,
+            spell,
+        )),
     }
+}
+
+/// A spell proven the way `charms-spell-checker` proves it for Ethereum.
+fn proven(spell: &NormalizedSpell) -> EthVerifierInput {
+    proven_for(spell, Chain::Ethereum)
 }
 
 fn run(input: &EthVerifierInput, pins: &Pins) -> anyhow::Result<Vec<u8>> {
@@ -120,11 +130,24 @@ fn hex_field(case: &Value, field: &str) -> Vec<u8> {
 fn a_proven_spell_yields_the_verifier_digest() {
     let spell = token_spell(1000);
     let input = proven(&spell);
-    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &spell);
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, Chain::Ethereum, &spell);
     assert_eq!(
         run(&input, &pins()).unwrap(),
         abi_digest(CHAIN_ID, PROXY, &public_values, &input.falcon_proof)
     );
+}
+
+#[test]
+fn a_proof_for_another_host_chain_is_rejected() {
+    let spell = token_spell(1000);
+    for other_chain in [
+        Chain::Bitcoin,
+        Chain::Cardano,
+        Chain::Dogecoin,
+        Chain::Litecoin,
+    ] {
+        assert_rejected(&proven_for(&spell, other_chain), &pins(), "does not verify");
+    }
 }
 
 #[test]
@@ -165,7 +188,12 @@ fn a_spell_vk_other_than_the_pinned_one_is_rejected() {
     let other_vk = [0x17; 32];
     let input = EthVerifierInput {
         spell_vk: other_vk,
-        falcon_proof: sign(&to_serialized_pv(CURRENT_VERSION, &other_vk, &spell)),
+        falcon_proof: sign(&to_serialized_pv(
+            CURRENT_VERSION,
+            &other_vk,
+            Chain::Ethereum,
+            &spell,
+        )),
         ..proven(&spell)
     };
     assert_rejected(&input, &pins(), "not the pinned SPELL_VK");
@@ -198,10 +226,17 @@ fn the_proof_must_be_1280_bytes() {
 
 #[test]
 fn public_values_are_capped_at_96_kib() {
-    let overhead = 1 + util::write(&SPELL_VK).unwrap().len();
+    let chain_cbor = util::write(&Chain::Ethereum).unwrap();
+    let overhead = 1 + util::write(&SPELL_VK).unwrap().len() + chain_cbor.len();
     let at_cap = |spell_len: usize| {
         let spell_cbor = vec![0x60; spell_len];
-        let public_values = [&[0x82][..], &util::write(&SPELL_VK).unwrap(), &spell_cbor].concat();
+        let public_values = [
+            &[0x83][..],
+            &util::write(&SPELL_VK).unwrap(),
+            &chain_cbor,
+            &spell_cbor,
+        ]
+        .concat();
         EthVerifierInput {
             spell_cbor,
             falcon_proof: sign(&public_values),
@@ -220,19 +255,37 @@ fn public_values_are_capped_at_96_kib() {
 fn public_values_match_the_shared_vectors() {
     let shared = repo_json("test-vectors/cbor-public-values.json");
     let solidity = repo_json("ethereum/test/vectors/spells.json");
-    let cases = (shared["cases"].as_array().unwrap().iter())
-        .map(|case| (case, "spellVk"))
-        .chain((solidity["spells"].as_array().unwrap().iter()).map(|case| (case, "programVKey")));
-    let mut count = 0;
-    for (case, vk_field) in cases {
-        let spell_vk: [u8; 32] = hex_field(case, vk_field).try_into().unwrap();
-        assert_eq!(
-            public_values(&spell_vk, &hex_field(case, "spellCbor")),
-            hex_field(case, "publicValues"),
-            "{}",
-            case["name"]
-        );
-        count += 1;
+    let mut eth_matches = 0;
+    let mut other_chain_mismatches = 0;
+    for case in shared["cases"].as_array().unwrap() {
+        let spell_vk: [u8; 32] = hex_field(case, "spellVk").try_into().unwrap();
+        let pv = public_values(&spell_vk, &hex_field(case, "spellCbor"));
+        if case["hostChain"].as_str() == Some("ethereum") {
+            assert_eq!(pv, hex_field(case, "publicValues"), "{}", case["name"]);
+            eth_matches += 1;
+        } else {
+            assert_ne!(pv, hex_field(case, "publicValues"), "{}", case["name"]);
+            other_chain_mismatches += 1;
+        }
     }
-    assert!(count > 5);
+    assert!(eth_matches > 0);
+    assert!(other_chain_mismatches > 0);
+
+    let mut v16_solidity = 0;
+    let mut v15_solidity = 0;
+    for case in solidity["spells"].as_array().unwrap() {
+        let spell_vk: [u8; 32] = hex_field(case, "programVKey").try_into().unwrap();
+        let pv = public_values(&spell_vk, &hex_field(case, "spellCbor"));
+        let version = case["spell"]["version"].as_u64().unwrap();
+        if version == 16 {
+            assert_eq!(pv, hex_field(case, "publicValues"), "{}", case["name"]);
+            v16_solidity += 1;
+        } else {
+            assert_eq!(version, 15, "{}", case["name"]);
+            assert_ne!(pv, hex_field(case, "publicValues"), "{}", case["name"]);
+            v15_solidity += 1;
+        }
+    }
+    assert!(v16_solidity > 0);
+    assert!(v15_solidity > 0);
 }

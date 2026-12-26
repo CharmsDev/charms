@@ -4,7 +4,7 @@
 use bitcoin::hashes::Hash;
 use charms_client::{
     SpellProverInput, bitcoin_tx::BitcoinTx, ethereum_tx::metadata_v16_digest,
-    finality::{FinalityCert, bitcoin_finality_message}, tx::to_serialized_pv,
+    finality::{FinalityCert, bitcoin_finality_message}, tx::{Chain, to_serialized_pv},
 };
 use charms_data::{App, B32, Data, TOKEN, util};
 use charms_metadata_guest::{Pins, process};
@@ -66,7 +66,7 @@ fn metadata_vk_refuses_uncertified_or_forged_certificates_and_other_vks() {
         };
         let teevm = w.teevm();
         let response = w.spell_check(&teevm, &input).result.unwrap();
-        let public_values = to_serialized_pv(16, &[0x17; 32], &input.spell);
+        let public_values = to_serialized_pv(16, &[0x17; 32], Chain::Bitcoin, &input.spell);
         assert_eq!(response.committed.as_slice(), public_values);
         response.signatures[&FALCON].to_vec()
     };

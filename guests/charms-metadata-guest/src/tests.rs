@@ -12,7 +12,7 @@ use charms_client::{
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
     bitcoin_tx::{SPELL_MARKER, parse_spell_and_proof_from_op_return},
     finality::FinalityCert,
-    tx::{extract_spell_for_display, to_serialized_pv},
+    tx::{Chain, extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::{B32, Data, NFT, TOKEN};
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
@@ -167,14 +167,25 @@ fn spell_tx(spell: &NormalizedSpell, proof: &[u8]) -> Transaction {
     }
 }
 
-/// `spell` in a transaction carrying its proof under `spell_vk` by the Falcon key of `seed`.
-fn proven_by(spell: &NormalizedSpell, spell_vk: &[u8; 32], seed: u64) -> Transaction {
+/// `spell` in a transaction carrying its proof under `spell_vk` and `host_chain` by the Falcon
+/// key of `seed`.
+fn proven_for(
+    spell: &NormalizedSpell,
+    spell_vk: &[u8; 32],
+    host_chain: Chain,
+    seed: u64,
+) -> Transaction {
     let unproven = Tx::Bitcoin(BitcoinTx::Simple(spell_tx(spell, &[])));
     let committed = extract_spell_for_display(&unproven).unwrap();
-    let public_values = to_serialized_pv(CURRENT_VERSION, spell_vk, &committed);
+    let public_values = to_serialized_pv(CURRENT_VERSION, spell_vk, host_chain, &committed);
     let mut rng = ChaCha20Rng::seed_from_u64(1);
     let proof = sign_falcon_1024(&falcon_key(seed).0, &public_values, &mut rng).unwrap();
     spell_tx(spell, &proof)
+}
+
+/// `spell` in a transaction carrying its proof under `spell_vk` by the Falcon key of `seed`.
+fn proven_by(spell: &NormalizedSpell, spell_vk: &[u8; 32], seed: u64) -> Transaction {
+    proven_for(spell, spell_vk, Chain::Bitcoin, seed)
 }
 
 fn proven(spell: &NormalizedSpell) -> Transaction {
@@ -212,6 +223,20 @@ fn stdin(app: App, tx: BitcoinTx) -> Vec<u8> {
 
 fn example_stdin() -> Vec<u8> {
     stdin(token(), certified(proven(&spell_with(&[Some(&example())]))))
+}
+
+#[test]
+fn a_proof_for_another_host_chain_is_rejected() {
+    let wrong_chain = proven_for(
+        &spell_with(&[Some(&example())]),
+        &SPELL_VK,
+        Chain::Litecoin,
+        16,
+    );
+    assert_rejected(
+        process(&stdin(token(), certified(wrong_chain)), &pins()),
+        "could not verify v16 spell proof",
+    );
 }
 
 #[track_caller]

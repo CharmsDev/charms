@@ -18,7 +18,7 @@ use charms_client::{
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
     bitcoin_tx::{BitcoinTx, DogecoinTx, SPELL_MARKER, spell_commitment_op_return},
     scrolls::{ScrollsSpendInput, scrolls_p2pkh_script_pubkey, scrolls_p2tr_script_pubkey},
-    tx::{Tx, extract_spell_for_display, to_serialized_pv},
+    tx::{Chain, Tx, extract_spell_for_display, to_serialized_pv},
 };
 use charms_data::util;
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
@@ -111,8 +111,12 @@ impl Spend {
 }
 
 /// A spend of output 0 of `creating_tx` (input 0) and a user output (input 1), carrying
-/// `spell` proven under [`SPELL_VK`].
-pub fn spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+/// `spell` proven under [`SPELL_VK`] for `host_chain`.
+pub fn spend_with_chain(
+    host_chain: Chain,
+    creating_tx: Transaction,
+    spell: &NormalizedSpell,
+) -> Spend {
     let (secret_key, public_key) = falcon_key(16);
     let user = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0);
     let unsigned = Transaction {
@@ -133,7 +137,7 @@ pub fn spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
         &[],
     ))))
     .unwrap();
-    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, host_chain, &committed);
     let mut rng = ChaCha20Rng::seed_from_u64(1);
     let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
     let spending_tx = with_spell(unsigned, spell, &proof);
@@ -165,6 +169,12 @@ pub fn spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
     }
 }
 
+/// A Bitcoin-proven spend of output 0 of `creating_tx` (input 0) and a user output (input 1),
+/// carrying `spell` proven under [`SPELL_VK`].
+pub fn spend_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+    spend_with_chain(Chain::Bitcoin, creating_tx, spell)
+}
+
 /// `tx` with a trailing 39-byte BLAKE3 commitment `OP_RETURN` for `spell_cbor`.
 pub fn with_spell_commitment(mut tx: Transaction, spell_cbor: &[u8]) -> Transaction {
     tx.output.push(TxOut {
@@ -175,8 +185,13 @@ pub fn with_spell_commitment(mut tx: Transaction, spell_cbor: &[u8]) -> Transact
 }
 
 /// A commitment-backed spend of output 0 of `creating_tx` (input 0) and a user output (input 1),
-/// carrying a 39-byte BLAKE3 `OP_RETURN` commitment and off-chain `ScrollsSpendInput::spell`.
-pub fn spend_commitment_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+/// carrying a 39-byte BLAKE3 `OP_RETURN` commitment and off-chain `ScrollsSpendInput::spell`,
+/// proven for `host_chain`.
+pub fn spend_commitment_with_chain(
+    host_chain: Chain,
+    creating_tx: Transaction,
+    spell: &NormalizedSpell,
+) -> Spend {
     let (secret_key, public_key) = falcon_key(16);
     let user = OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0);
     let unsigned = Transaction {
@@ -198,7 +213,7 @@ pub fn spend_commitment_with(creating_tx: Transaction, spell: &NormalizedSpell) 
         None,
     )))
     .unwrap();
-    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, host_chain, &committed);
     let mut rng = ChaCha20Rng::seed_from_u64(1);
     let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
     let spell_cbor = util::write(&(spell, proof)).unwrap();
@@ -231,16 +246,34 @@ pub fn spend_commitment_with(creating_tx: Transaction, spell: &NormalizedSpell) 
     }
 }
 
-/// A proven commitment-backed spend of a Scrolls output created by an ordinary transaction.
-pub fn spend_commitment() -> Spend {
-    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
-    spend_commitment_with(creating_tx(vec![spending(funding)]), &empty_spell())
+/// A Bitcoin-proven commitment-backed spend of output 0 of `creating_tx` (input 0) and a user
+/// output (input 1).
+pub fn spend_commitment_with(creating_tx: Transaction, spell: &NormalizedSpell) -> Spend {
+    spend_commitment_with_chain(Chain::Bitcoin, creating_tx, spell)
 }
 
-/// A proven spend of a Scrolls output created by an ordinary transaction.
-pub fn spend() -> Spend {
+/// A proven commitment-backed spend for `host_chain` of a Scrolls output created by an ordinary
+/// transaction.
+pub fn spend_commitment_for(host_chain: Chain) -> Spend {
     let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
-    spend_with(creating_tx(vec![spending(funding)]), &empty_spell())
+    spend_commitment_with_chain(host_chain, creating_tx(vec![spending(funding)]), &empty_spell())
+}
+
+/// A proven commitment-backed Bitcoin spend of a Scrolls output created by an ordinary
+/// transaction.
+pub fn spend_commitment() -> Spend {
+    spend_commitment_for(Chain::Bitcoin)
+}
+
+/// A proven spend for `host_chain` of a Scrolls output created by an ordinary transaction.
+pub fn spend_for(host_chain: Chain) -> Spend {
+    let funding = OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0);
+    spend_with_chain(host_chain, creating_tx(vec![spending(funding)]), &empty_spell())
+}
+
+/// A proven Bitcoin spend of a Scrolls output created by an ordinary transaction.
+pub fn spend() -> Spend {
+    spend_for(Chain::Bitcoin)
 }
 
 /// teeVM's compressed ECDSA keypair for a Dogecoin Scrolls output being spent.
@@ -289,7 +322,7 @@ pub fn dogecoin_spend_with(creating_tx: Transaction, spell: &NormalizedSpell) ->
         &[],
     ))))
     .unwrap();
-    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, Chain::Dogecoin, &committed);
     let mut rng = ChaCha20Rng::seed_from_u64(1);
     let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
     let spending_tx = with_spell(unsigned, spell, &proof);
@@ -347,7 +380,7 @@ pub fn dogecoin_spend_commitment_with(creating_tx: Transaction, spell: &Normaliz
         None,
     )))
     .unwrap();
-    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, &committed);
+    let public_values = to_serialized_pv(CURRENT_VERSION, &SPELL_VK, Chain::Dogecoin, &committed);
     let mut rng = ChaCha20Rng::seed_from_u64(1);
     let proof = sign_falcon_1024(&secret_key, &public_values, &mut rng).unwrap();
     let spell_cbor = util::write(&(spell, proof)).unwrap();

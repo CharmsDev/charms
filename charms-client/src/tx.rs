@@ -431,11 +431,13 @@ pub const V14_GROTH16_VK_BYTES: &'static [u8] = include_bytes!("../vk/v14/groth1
 pub const V15_GROTH16_VK_BYTES: &'static [u8] = V14_GROTH16_VK_BYTES;
 
 /// Public values a spell proof commits to. Version 0 uses bincode of `(`[`vk_hex`]`, spell)`.
-/// Versions 1 through 14 use CBOR of that pair. Version 15 and 16 use CBOR of
-/// `(spell_vk, spell)` with the raw 32-byte key.
+/// Versions 1 through 14 use CBOR of that pair. Version 15 uses CBOR of `(spell_vk, spell)` with
+/// the raw 32-byte key. Version 16 uses CBOR of `(spell_vk, host_chain, spell)` so a proof is
+/// domain-separated by the chain hosting the transaction.
 pub fn to_serialized_pv(
     spell_version: u32,
     spell_vk: &[u8; 32],
+    host_chain: Chain,
     spell: &NormalizedSpell,
 ) -> Vec<u8> {
     match spell_version {
@@ -448,9 +450,14 @@ pub fn to_serialized_pv(
             // V1..=V14 committed `(spell_vk, n_spell)` as CBOR of `(String, NormalizedSpell)`.
             util::write(&(vk_hex(spell_vk), spell)).unwrap()
         }
-        _ => {
-            // V15+ commits `(spell_vk, n_spell)` as CBOR of `([u8; 32], NormalizedSpell)`.
+        V15 => {
+            // V15 committed `(spell_vk, n_spell)` as CBOR of `([u8; 32], NormalizedSpell)`.
             util::write(&(spell_vk, spell)).unwrap()
+        }
+        _ => {
+            // V16+ commits `(spell_vk, host_chain, n_spell)` as CBOR of
+            // `([u8; 32], Chain, NormalizedSpell)`.
+            util::write(&(spell_vk, host_chain, spell)).unwrap()
         }
     }
 }
@@ -545,9 +552,9 @@ pub(crate) mod test_falcon {
         }
     }
 
-    /// The v16 proof of `spell` committed under `spell_vk`.
-    pub fn prove(spell_vk: &[u8; 32], spell: &NormalizedSpell) -> Vec<u8> {
-        let pv = to_serialized_pv(CURRENT_VERSION, spell_vk, spell);
+    /// The v16 proof of `spell` committed under `spell_vk` and `host_chain`.
+    pub fn prove(spell_vk: &[u8; 32], host_chain: Chain, spell: &NormalizedSpell) -> Vec<u8> {
+        let pv = to_serialized_pv(CURRENT_VERSION, spell_vk, host_chain, spell);
         sign_falcon_1024(&keypair().0, &pv, &mut ChaCha20Rng::seed_from_u64(1)).unwrap()
     }
 
@@ -626,11 +633,11 @@ mod tests {
     }
 
     #[test]
-    fn v16_proof_verifies_only_under_its_key_and_public_values() {
+    fn v16_proof_verifies_only_under_its_key_chain_and_public_values() {
         let spell_vk = [7u8; 32];
         let spell = NormalizedSpell::default();
-        let pv = to_serialized_pv(CURRENT_VERSION, &spell_vk, &spell);
-        let proof = test_falcon::prove(&spell_vk, &spell);
+        let pv = to_serialized_pv(CURRENT_VERSION, &spell_vk, Chain::Bitcoin, &spell);
+        let proof = test_falcon::prove(&spell_vk, Chain::Bitcoin, &spell);
         let pubkey = test_falcon::keypair().1.as_slice();
 
         verify_spell_proof(&proof, &pv, &spell_vk, CURRENT_VERSION, Some(pubkey)).unwrap();
@@ -641,11 +648,31 @@ mod tests {
             "{err}"
         );
 
-        let other_pv = to_serialized_pv(CURRENT_VERSION, &[8u8; 32], &spell);
+        let other_pv = to_serialized_pv(CURRENT_VERSION, &[8u8; 32], Chain::Bitcoin, &spell);
         assert!(
             verify_spell_proof(&proof, &other_pv, &spell_vk, CURRENT_VERSION, Some(pubkey))
                 .is_err()
         );
+
+        for other_chain in [
+            Chain::Cardano,
+            Chain::Dogecoin,
+            Chain::Ethereum,
+            Chain::Litecoin,
+        ] {
+            let cross_chain_pv =
+                to_serialized_pv(CURRENT_VERSION, &spell_vk, other_chain, &spell);
+            assert!(
+                verify_spell_proof(
+                    &proof,
+                    &cross_chain_pv,
+                    &spell_vk,
+                    CURRENT_VERSION,
+                    Some(pubkey)
+                )
+                .is_err()
+            );
+        }
 
         let mut bad = proof.clone();
         bad[100] ^= 1;
@@ -666,21 +693,27 @@ mod tests {
     fn v0_public_values_are_bincode_of_the_hex_vk_and_spell() {
         let vk = [7u8; 32];
         let spell = NormalizedSpell::default();
-        let v0 = to_serialized_pv(V0, &vk, &spell);
+        let v0 = to_serialized_pv(V0, &vk, Chain::Bitcoin, &spell);
         assert_eq!(v0, bincode::serialize(&(vk_hex(&vk), &spell)).unwrap());
         assert_eq!(v0[..8], 66u64.to_le_bytes());
         assert_eq!(&v0[8..74], vk_hex(&vk).as_bytes());
 
         for version in V1..=V14 {
-            let cbor = to_serialized_pv(version, &vk, &spell);
+            let cbor = to_serialized_pv(version, &vk, Chain::Bitcoin, &spell);
             assert_eq!(cbor[..3], [0x82, 0x78, 66], "v{version}");
             assert_ne!(cbor, v0, "v{version}");
         }
-        for version in [V15, CURRENT_VERSION] {
-            let cbor = to_serialized_pv(version, &vk, &spell);
-            assert_eq!(cbor[0], 0x82, "v{version}");
-            assert_ne!(cbor, v0, "v{version}");
-        }
+        let v15 = to_serialized_pv(V15, &vk, Chain::Bitcoin, &spell);
+        assert_eq!(v15[0], 0x82, "v15");
+        assert_eq!(v15, to_serialized_pv(V15, &vk, Chain::Ethereum, &spell));
+        assert_ne!(v15, v0, "v15");
+
+        let v16_btc = to_serialized_pv(CURRENT_VERSION, &vk, Chain::Bitcoin, &spell);
+        let v16_eth = to_serialized_pv(CURRENT_VERSION, &vk, Chain::Ethereum, &spell);
+        assert_eq!(v16_btc[0], 0x83, "v16");
+        assert_eq!(v16_eth[0], 0x83, "v16");
+        assert_ne!(v16_btc, v16_eth);
+        assert_ne!(v16_btc, v15);
     }
 
     #[test]

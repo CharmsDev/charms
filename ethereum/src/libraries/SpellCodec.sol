@@ -22,6 +22,7 @@ library SpellCodec {
     bytes32 private constant K_BEAMED_OUTS = "\x6bbeamed_outs";
     bytes32 private constant K_COINS = "\x65coins";
     bytes32 private constant K_SCROLLS = "\x67scrolls";
+    bytes32 private constant ETHEREUM_CHAIN = "\x68ethereum";
     bytes32 private constant COIN_PREFIX = "\xa2\x66amount\x00\x64dest\x94";
     bytes32 private constant PIN_PREFIX = "\xa2\x67version";
     bytes32 private constant K_WASM_HASH = "\x69wasm_hash";
@@ -54,19 +55,21 @@ library SpellCodec {
         }
     }
 
-    /// @notice `to_serialized_pv` for v15 and later: CBOR of `([u8; 32] programVKey, spell)`.
+    /// @notice `to_serialized_pv` for v16 Ethereum spells: CBOR of
+    /// `([u8; 32] programVKey, "ethereum", spell)`.
     function publicValues(bytes32 programVKey, bytes memory spellCbor)
         internal
         pure
         returns (bytes memory out)
     {
-        out = new bytes(spellCbor.length + 67 + 32);
+        out = new bytes(spellCbor.length + 76 + 32);
         uint256 start;
         assembly ("memory-safe") {
             start := add(out, 32)
-            mstore8(start, 0x82)
+            mstore8(start, 0x83)
         }
         uint256 p = _b32(start + 1, programVKey);
+        p = _raw(p, ETHEREUM_CHAIN, 9);
         p = _copy(p, spellCbor);
         assembly ("memory-safe") {
             mstore(out, sub(p, start))
@@ -78,7 +81,7 @@ library SpellCodec {
         pure
         returns (uint256 n)
     {
-        n = 3 + spellCborLength;
+        n = 12 + spellCborLength;
         for (uint256 i; i < 32; ++i) {
             n += uint8(programVKey[i]) < 24 ? 1 : 2;
         }

@@ -202,16 +202,22 @@ impl Draft {
         Transaction::new(body, TransactionWitnessSet::new(), true, None)
     }
 
-    /// The transaction carrying a proof of its committed spell under `spell_vk` by the Falcon key
-    /// of `seed`.
-    fn proven_by(&self, spell_vk: &[u8; 32], seed: u64) -> Transaction {
+    /// The transaction carrying a proof of its committed spell under `spell_vk` and `host_chain`
+    /// by the Falcon key of `seed`.
+    fn proven_for(&self, spell_vk: &[u8; 32], host_chain: Chain, seed: u64) -> Transaction {
         let committed = CardanoTx::Simple(self.tx(vec![]))
             .spell_for_display()
             .unwrap();
-        let public_values = to_serialized_pv(CURRENT_VERSION, spell_vk, &committed);
+        let public_values = to_serialized_pv(CURRENT_VERSION, spell_vk, host_chain, &committed);
         let mut rng = ChaCha20Rng::seed_from_u64(1);
         let proof = sign_falcon_1024(&falcon_key(seed).0, &public_values, &mut rng).unwrap();
         self.tx(proof)
+    }
+
+    /// The transaction carrying a proof of its committed spell under `spell_vk` by the Falcon key
+    /// of `seed`.
+    fn proven_by(&self, spell_vk: &[u8; 32], seed: u64) -> Transaction {
+        self.proven_for(spell_vk, Chain::Cardano, seed)
     }
 
     fn proven(&self) -> Transaction {
@@ -254,6 +260,13 @@ fn a_proven_mint_yields_the_original_body_hash() {
     let tx = draft.proven();
     let body_hash = process(&draft.stdin_for(&tx), &pins()).unwrap();
     assert_eq!(body_hash, original_tx_body_hash(&tx));
+
+    // A proof committed for another host chain must be rejected by the Cardano signer guest.
+    let btc_proven = draft.proven_for(&SPELL_VK, Chain::Bitcoin, 16);
+    assert_rejected(
+        process(&draft.stdin_for(&btc_proven), &pins()),
+        "the spell proof does not verify",
+    );
 }
 
 #[test]

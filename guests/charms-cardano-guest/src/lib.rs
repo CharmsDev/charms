@@ -14,7 +14,7 @@ use charms_client::{
     },
     charms,
     pins::V16DeploymentPins,
-    tx::{to_serialized_pv, verify_spell_proof},
+    tx::{Chain, to_serialized_pv, verify_spell_proof},
 };
 use charms_data::{App, B32, NFT, TOKEN, util};
 use cml_chain::{
@@ -167,7 +167,7 @@ fn proven_spell(
         "the spell must be v{CURRENT_VERSION}, got v{}",
         spell.version
     );
-    let public_values = to_serialized_pv(CURRENT_VERSION, &pins.spell_vk, &spell);
+    let public_values = to_serialized_pv(CURRENT_VERSION, &pins.spell_vk, Chain::Cardano, &spell);
     verify_spell_proof(
         &proof,
         &public_values,
