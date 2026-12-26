@@ -50,7 +50,7 @@ Keep operational identities clearly separated:
 | Production teeVM canister (external) | `tacke-5iaaa-aaaay-aae4q-cai` |
 | Production teeVM remote signer canister (external) | `7rqb7-fqaaa-aaaay-aafsa-cai` |
 | Confidential ICP subnet (external) | `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` |
-| teeVM crates / CLI | `teevm-core`, `teevm-wasi-p3`, `teevm-hedge` at crates.io `0.3.0`; `teevm-cli` `0.3.0` |
+| teeVM crates / CLI | `teevm-core`, `teevm-wasi-p3`, `teevm-hedge` at crates.io `0.4.0`; `teevm-cli` `0.4.0` |
 | `PRE_V16_BURN_SCRIPT_HASH` | `0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313` |
 | `MITHRIL_NETWORK` | `mainnet` |
 | `MITHRIL_GENESIS_VK` | `bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` |
@@ -82,15 +82,15 @@ Required tools:
 
 - Rust 1.100.1 with the `wasm32-wasip1`, `wasm32-wasip3`, and `wasm32-unknown-unknown` targets, clang 23, and a WASI sysroot. See [`BUILD.md`](BUILD.md).
 - The `charms` CLI built from this repository and Wasmtime 51.0.2 (`BUILD.md`).
-- `teevm` (`teevm-cli` `0.3.0`) on `PATH` for `prices`, `balance`, `check`, immutable `deploy`, `public-key`, and offline `verify`.
+- `teevm` (`teevm-cli` `0.4.0`) on `PATH` for `prices`, `balance`, `check`, immutable `deploy`, `public-key`, and offline `verify`.
 - [icp-cli](https://github.com/dfinity/icp-cli) (`icp`), Aiken v1.1.24, Foundry v1.8.5, `just`, `jq`, `xxd`, and GNU `b2sum`.
 
-No `teevm/teevm` repository checkout is required for calling teeVM or the remote signer. Where `teevm-cli` `0.3.0` and `charms teevm` do not yet expose a subcommand, this runbook uses direct `icp canister call` against `tacke-5iaaa-aaaay-aae4q-cai` (or notes the equivalent `teevm-core` / `teevm-client` Rust API):
+No `teevm/teevm` repository checkout is required for calling teeVM or the remote signer. Where `teevm-cli` `0.4.0` and `charms teevm` do not yet expose a subcommand, this runbook uses direct `icp canister call` against `tacke-5iaaa-aaaay-aae4q-cai` (or notes the equivalent `teevm-core` / `teevm-client` Rust API):
 
-- **Updatable deploy submission:** `teevm-cli` `0.3.0`'s `teevm deploy` only deploys immutable modules. Submit developer-signed `.deploy.bin` files from `charms teevm sign` via `icp canister call "$TEEVM_CANISTER" deploy --args-file <file> --args-format bin -n ic` (with the `icp` identity matching `$CHARMS_ICP_IDENTITY`), or programmatically with `teevm_client::TeevmClient::deploy_built`.
-- **`module_metadata` queries:** Neither `teevm-cli` `0.3.0` nor `charms teevm` has a `module-metadata` subcommand. Call `icp canister call "$TEEVM_CANISTER" module_metadata ... --query -n ic`, or use `teevm_client::TeevmClient::module_metadata`.
-- **Standalone `attestation_key` certificate check:** Neither `teevm-cli` `0.3.0` nor `charms teevm` has an `attestation-key` subcommand (`teevm-cli` and `charms` verify against `teevm_core::MAINNET_ATTESTATION_KEY` automatically on every call). See Track A, Step 1 for the client-side verification check using `teevm_core::verify_attestation_key`.
-- **Provisioning write-once hedge secret `S` on Charms' five finality canisters:** Neither `teevm-cli` `0.3.0` nor `charms teevm` provisions canister hedge secrets. The canisters use crates.io `teevm-hedge` `0.3.0` (`seal_provision`, `check_value`), whose reference CLI binary (`hedge-provision`, `publish = false`) lives in `teevm/teevm` `v0.3.0`. See Track A, Step 4.
+- **Updatable deploy submission:** `teevm-cli` `0.4.0`'s `teevm deploy` only deploys immutable modules. Submit developer-signed `.deploy.bin` files from `charms teevm sign` via `icp canister call "$TEEVM_CANISTER" deploy --args-file <file> --args-format bin -n ic` (with the `icp` identity matching `$CHARMS_ICP_IDENTITY`), or programmatically with `teevm_client::TeevmClient::deploy_built`.
+- **`module_metadata` queries:** Neither `teevm-cli` `0.4.0` nor `charms teevm` has a `module-metadata` subcommand. Call `icp canister call "$TEEVM_CANISTER" module_metadata ... --query -n ic`, or use `teevm_client::TeevmClient::module_metadata`.
+- **Standalone `attestation_key` certificate check:** Neither `teevm-cli` `0.4.0` nor `charms teevm` has an `attestation-key` subcommand (`teevm-cli` and `charms` verify against `teevm_core::MAINNET_ATTESTATION_KEY` automatically on every call). See Track A, Step 1 for the client-side verification check using `teevm_core::verify_attestation_key`.
+- **Provisioning write-once hedge secret `S` on Charms' five finality canisters:** Neither `teevm-cli` `0.4.0` nor `charms teevm` provisions canister hedge secrets. The canisters use crates.io `teevm-hedge` `0.4.0` (`seal_provision`, `check_value`), whose reference CLI binary (`hedge-provision`, `publish = false`) lives in `teevm/teevm` `v0.4.0`. See Track A, Step 4.
 
 Set up the working directory. Run every later command from the root of this repository, in the same shell, and ensure the active `icp` identity (`icp identity use <name>`) matches the principal of `$CHARMS_ICP_IDENTITY` so `icp canister call` bills the same teeVM credit account and acts as controller of Charms' canisters:
 
@@ -148,9 +148,9 @@ test ! -e "$CHARMS_V16_PINS_FILE" && \
 
 ### 1. Verify the external teeVM attestation key (client-side)
 
-Production teeVM (`tacke-5iaaa-aaaay-aae4q-cai`) is already live and operated externally. Production builds of `teevm-core` `0.3.0`, `teevm-cli` `0.3.0`, and `charms` compile in `teevm_core::MAINNET_ATTESTATION_KEY` (`PINNED_ATTESTATION_KEY`) and automatically reject any `public_keys` or `run` attestation that does not verify against it.
+Production teeVM (`tacke-5iaaa-aaaay-aae4q-cai`) is already live and operated externally. Production builds of `teevm-core` `0.4.0`, `teevm-cli` `0.4.0`, and `charms` compile in `teevm_core::MAINNET_ATTESTATION_KEY` (`PINNED_ATTESTATION_KEY`) and automatically reject any `public_keys` or `run` attestation that does not verify against it.
 
-Because neither `teevm-cli` `0.3.0` nor `charms teevm` exposes a standalone `attestation-key` subcommand, run an independent client-side check against `teevm_core::MAINNET_ATTESTATION_KEY` before deploying modules if you want to verify the live IC certificate directly:
+Because neither `teevm-cli` `0.4.0` nor `charms teevm` exposes a standalone `attestation-key` subcommand, run an independent client-side check against `teevm_core::MAINNET_ATTESTATION_KEY` before deploying modules if you want to verify the live IC certificate directly:
 
 ```bash
 icp canister call "$TEEVM_CANISTER" attestation_key --query -n ic
@@ -201,7 +201,7 @@ charms teevm sign --wasm "$V16/wasm/cardano-v1.wasm" \
 	--out "$V16/wasm/cardano-v1.deploy.bin" \
 	--pubkey-out "$V16/keys/cardano.pub"
 
-# teevm-cli 0.3.0 `deploy` supports immutable modules only; submit signed deploys via icp-cli
+# teevm-cli 0.4.0 `deploy` supports immutable modules only; submit signed deploys via icp-cli
 # (or teevm-client's `TeevmClient::deploy_built`).
 icp canister call "$TEEVM_CANISTER" deploy \
 	--args-file "$V16/wasm/cardano-v1.deploy.bin" --args-format bin -n ic
@@ -270,14 +270,14 @@ cd ..
 
 Confirm each canister's subnet matches `$CONFIDENTIAL_SUBNET` (`re2t4-...`) before provisioning `S`. Do not provision `S` into a canister on a non-confidential subnet.
 
-All five Charms finality canisters expose the `teevm-hedge` `provisioning_key`, `provision`, and `hedge_status` Candid interface. Neither `teevm-cli` `0.3.0` nor `charms teevm` has a hedge-provisioning subcommand. To provision a finality canister whose `hedge_status` is not yet `Ready`, use an offline HPKE sealing tool built on crates.io `teevm-hedge` `0.3.0` (`teevm_hedge::seal_provision`, `teevm_hedge::check_value`) — for example the `hedge-provision` binary (`publish = false`) from `teevm/teevm` `v0.3.0`:
+All five Charms finality canisters expose the `teevm-hedge` `provisioning_key`, `provision`, and `hedge_status` Candid interface. Neither `teevm-cli` `0.4.0` nor `charms teevm` has a hedge-provisioning subcommand. To provision a finality canister whose `hedge_status` is not yet `Ready`, use an offline HPKE sealing tool built on crates.io `teevm-hedge` `0.4.0` (`teevm_hedge::seal_provision`, `teevm_hedge::check_value`) — for example the `hedge-provision` binary (`publish = false`) from `teevm/teevm` `v0.4.0`:
 
 1. Ensure the Charms deploy identity is the sole controller of each finality canister before provisioning.
 2. For each unprovisioned finality canister (`finality_bitcoin`, `finality_litecoin`, `finality_dogecoin`, `finality_cardano`, `scrolls_ethereum`), generate an independent 32-byte secret `S` offline (mode `0600`), read the canister's ephemeral provisioning key via a certified update call (never `--query`), seal `S` to that canister principal and provisioning key, submit `provision`, and verify the check value returned by `hedge_status`. Keep each `S` out of `icp.yaml`, environment variables, CI, and logs, and keep two offline backups of each canister's `S`.
 
    ```bash
    # Repeat for each unprovisioned finality canister using `hedge-provision`
-   # (from teevm/teevm v0.3.0, or an equivalent tool calling teevm-hedge 0.3.0).
+   # (from teevm/teevm v0.4.0, or an equivalent tool calling teevm-hedge 0.4.0).
    hedge-provision gen "$V16/keys/hedge-<canister>.bin"
    (cd scrolls && icp canister call <canister> provisioning_key -e ic)
    SEALED=$(hedge-provision seal \
@@ -345,7 +345,7 @@ cp target/teevm-guests/charms-spell-checker.wasm "$V16/wasm/spell-checker.wasm"
 teevm check --wasm "$V16/wasm/spell-checker.wasm"
 SPELL_VK=$(charms teevm vk --wasm "$V16/wasm/spell-checker.wasm")
 
-# teevm-cli 0.3.0 deploys immutable modules directly.
+# teevm-cli 0.4.0 deploys immutable modules directly.
 teevm --identity "$CHARMS_ICP_IDENTITY" deploy --wasm "$V16/wasm/spell-checker.wasm" --gzip
 icp canister call "$TEEVM_CANISTER" module_metadata "(record { vk = $(blob "$SPELL_VK") })" --query -n ic
 teevm --identity "$CHARMS_ICP_IDENTITY" public-key --vk "$SPELL_VK" --scheme fn-dsa-1024-v0-4-0
