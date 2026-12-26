@@ -3424,6 +3424,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "macro-string"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5223,9 +5232,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "teevm-core"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e343f6af2895cecd1cb7d04078c548056473e9c4b401080c6b543d2cfbeeaab"
+checksum = "2a6b5ce92bc0c6c2fa9f0986c038bff9c838dc35660cb04d718e0cfb91c7d2bf"
 dependencies = [
  "blake3",
  "candid",
@@ -5240,6 +5249,7 @@ dependencies = [
  "ic-verify-bls-signature",
  "ic_principal",
  "k256 0.14.0",
+ "lzma-rust2",
  "ml-kem",
  "serde",
  "serde_bytes",
@@ -5252,9 +5262,9 @@ dependencies = [
 
 [[package]]
 name = "teevm-wasi-p3"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7857044e1eb5de34e4aa96f8ae17edbaa518677e8e4fe8a1e643fa6070d6a251"
+checksum = "322f751fa716ba6e9a7f98068b85989afe691c4dd881963b6435c16c422f47a5"
 dependencies = [
  "bytes",
  "candid",
