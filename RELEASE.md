@@ -40,7 +40,7 @@ Keep operational identities clearly separated:
 
 - **`CHARMS_ICP_IDENTITY` (Charms deploy / signer identity):** An unencrypted ICP identity PEM file (PKCS#8 `PRIVATE KEY` for secp256k1 or Ed25519, or SEC1 `EC PRIVATE KEY` for secp256k1). It controls Charms' own ICP canisters (the five finality canisters and `charms_blobs`) and holds a teeVM ledger credit account (`thdmq-qqaaa-aaaay-aae4a-cai`) that pays for teeVM calls (`deploy`, `prepare`, `public_keys`, `run`) and remote signer calls (`7rqb7-fqaaa-aaaay-aafsa-cai`, `$0.25` per paid call). It does **not** control `teevm` (`tacke-5iaaa-aaaay-aae4q-cai`) or `signer` (`7rqb7-fqaaa-aaaay-aafsa-cai`). Check its credit balance with `charms teevm balance` (or `teevm --identity "$CHARMS_ICP_IDENTITY" balance`) and current teeVM rates with `teevm --identity "$CHARMS_ICP_IDENTITY" prices`.
 - **Charms cycles-bearing ICP identity:** Holds cycles (via `icp-cli`) to create, upgrade, or top up Charms' five finality canisters and `charms_blobs`. This may be the same principal as `CHARMS_ICP_IDENTITY` or a separate funding identity.
-- **Ethereum proxy admin key:** Controls `upgradeToAndCall` on the `Charms` proxy (`0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`), referenced in Foundry as `--account <admin>`.
+- **Ethereum proxy admin key:** Controls `upgradeToAndCall` and `adminSetMetadata` on the `Charms` proxy (`0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0`), referenced in Foundry as `--account <admin>`.
 - **GitHub repository maintainer access:** Required to merge the pins PR to `main` and push release tags (`v*`) that trigger `.github/workflows/release.yml`.
 
 ## Pinned values (v16)
@@ -56,6 +56,7 @@ Keep operational identities clearly separated:
 | `MITHRIL_GENESIS_VK` | `bf428cb98a0bedcffa901b02bc1e0c519bcc0ab34b178ac4d9050e14394f27b0` |
 | PoW finality checkpoints | Bitcoin `979,776`, Litecoin `3,231,648`, Dogecoin `6,507,432` |
 | Ethereum `Charms` proxy | `0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0` |
+| Ethereum `CharmsApply` (v16) | `0x53140eefb510582ebb6Abaccb9E3b7e4311eB708` |
 
 `finality_cardano` compiles in `MITHRIL_NETWORK`, `MITHRIL_GENESIS_VK`, and a minimum depth of 180 blocks. `finality_bitcoin`, `finality_litecoin`, and `finality_dogecoin` initialize `HeaderTree` from their compiled mainnet checkpoints in `finality_pow`. Mainnet canister IDs are recorded in [`scrolls/.icp/data/mappings/ic.ids.json`](scrolls/.icp/data/mappings/ic.ids.json) and [`scrolls/canister_ids.json`](scrolls/canister_ids.json).
 
@@ -527,6 +528,50 @@ cd ..
 ```
 
 In-place upgrade on a finality canister preserves its write-once hedge secret `S` and cached Falcon-1024 public key, and `post_upgrade` warms `(sk, pk)` back into heap memory in the background. Verify `hedge_status` stays `Ready` and the public key query (`vkey` or `finality_public_key`) matches the pinned key. Never touch the four pre-v16 signing canisters or `charms_metadata`.
+
+### Upgrade the Ethereum Charms implementation in place
+
+Use this procedure for a contract-only `Charms` upgrade within v16 that changes neither the spell VK nor `CharmsApply`, such as adding `adminSetMetadata`. Charms keeps one VK per spell version, so this upgrade does not change the spell VK, redeploy `CharmsApply`, or replace `CharmToken`.
+
+Confirm that `forge build --sizes` and `ethereum/scripts/check-storage-layout.py` pass before you deploy. Then read the live parameters from the proxy, verify that `APPLY()` matches `0x53140eefb510582ebb6Abaccb9E3b7e4311eB708`, and deploy the new `Charms` implementation with those constructor arguments. Upgrade the proxy with empty calldata `0x`, then verify the proxy state with `Deploy.check`:
+
+```bash
+cd ethereum
+forge soldeer install
+export RPC_URL=<Ethereum mainnet RPC URL>
+PROXY=0x7f7ab9224782dE7a20e89E6fc0DE52Ff6b48d8f0
+APPLY=0x53140eefb510582ebb6Abaccb9E3b7e4311eB708
+ADMIN=$(cast call "$PROXY" 'admin()(address)' --rpc-url "$RPC_URL")
+TOKEN=$(cast call "$PROXY" 'tokenImplementation()(address)' --rpc-url "$RPC_URL")
+LEGACY_SIGNER=$(cast call "$PROXY" 'metadataSigner()(address)' --rpc-url "$RPC_URL")
+METADATA_SIGNER_V16=$(cast call "$PROXY" 'metadataSignerV16()(bytes32)' --rpc-url "$RPC_URL")
+CURRENT_APPLY=$(cast call "$PROXY" 'APPLY()(address)' --rpc-url "$RPC_URL")
+test "$(printf '%s' "$CURRENT_APPLY" | tr '[:upper:]' '[:lower:]')" = \
+	"$(printf '%s' "$APPLY" | tr '[:upper:]' '[:lower:]')"
+ETH_VERIFIER_PUBKEY=$(cast call "$APPLY" 'ETH_VERIFIER_PUBKEY()(bytes32)' --rpc-url "$RPC_URL")
+
+forge create src/Charms.sol:Charms --rpc-url "$RPC_URL" --account <admin> --broadcast \
+	--constructor-args "$APPLY" "$TOKEN" "$LEGACY_SIGNER" "$METADATA_SIGNER_V16"
+cast send "$PROXY" 'upgradeToAndCall(address,bytes)' <Charms implementation address> 0x \
+	--rpc-url "$RPC_URL" --account <admin>
+
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL" \
+	--sig 'check(address,address,address,bytes32,bytes32)' \
+	"$PROXY" "$ADMIN" "$LEGACY_SIGNER" "$ETH_VERIFIER_PUBKEY" "$METADATA_SIGNER_V16"
+cd ..
+```
+
+`upgradeToAndCall` reverts unless the caller is the proxy admin and the new implementation reports the current `tokenImplementation`, a non-zero `metadataSigner`, and a non-zero `metadataSignerV16`. `Deploy.check` reverts unless the proxy still reports `ADMIN`, `LEGACY_SIGNER`, `ETH_VERIFIER_PUBKEY`, `METADATA_SIGNER_V16`, and spell version 16.
+
+After the upgrade, the proxy admin can publish or update metadata for a non-vault tag-`t` app without a metadata signature by calling `adminSetMetadata` through `ethereum/script/SetMetadata.s.sol`. Pass a `<version>` greater than `adminMetadataVersion(app)`. Start at `1` when the app has no prior admin publication:
+
+```bash
+cd ethereum
+forge script script/SetMetadata.s.sol \
+	--sig 'runAdmin(string,address,uint64)' <metadata.json> "$PROXY" <version> \
+	--rpc-url "$RPC_URL" --account <admin> --broadcast
+cd ..
+```
 
 ### CLI or component-only release
 

@@ -21,7 +21,7 @@ The contract is the consensus for Ethereum Charms transactions, in the same role
 | UTXO id | Content-addressed. Not the Ethereum transaction hash and not a counter. `TxId.0` is the reverse of that id, matching `UtxoId::to_bytes` and Cardano's `tx_id`. |
 | Simple transfer | The contract checks it. The proof is empty. A proof on a spell the contract can check itself is rejected. |
 | Anything else | Groth16 is verified on Ethereum, against the same public values Bitcoin and Cardano already use: CBOR of `([u8; 32] spell_vk, NormalizedSpell)` with `ins` and `coins` filled. |
-| Token metadata | `setMetadata` on the proxy, checked against `metadataSigner()`. That signer is an immutable in the `Charms` implementation. Fields follow CHIP-0420. `decimals` freezes on the first accepted call. `name`, `symbol`, and `image` may change later. The clone's `contractURI()` reads the proxy. `charms_metadata` signs a digest of the app key, the Bitcoin block time, and `metadataHash`. The same signature is valid on every chain. |
+| Token metadata | `setMetadata` on the proxy checks `metadataSigner()`. That signer is an immutable in the `Charms` implementation. `adminSetMetadata` lets the proxy `admin` publish without a signature for non-vault tag-`t` apps that have no CHIP-0420 reference NFT or need an admin update. Fields follow CHIP-0420. Both paths run the same checks and freeze `decimals` on the first accepted call by either path. Signed calls track `version` and admin calls track `adminVersion`. Both are strictly increasing `uint64` values, so neither path blocks the other. `name`, `symbol`, and `image` may change later. The clone's `contractURI()` reads the proxy. `charms_metadata` signs a digest of the app key, the Bitcoin block time, and `metadataHash`. The same signature is valid on every chain. |
 | ERC-20 facade | One `CharmToken` per non-vault tag-`t` app. A vault app has no `CharmToken`, and neither does any other tag. For a non-vault app, `tokenAddress` is the CREATE2 address and does not deploy, and `ensureToken` deploys the minimal-proxy clone. That clone `delegatecall`s `CharmTokenProxy`. For a vault app, both return the underlying ERC-20 recorded for that vault, or `address(0)` for ETH, and `ensureToken` does not deploy. `balanceOf`, `transfer`, and `transferFrom` apply only to a non-vault clone. `balanceOf` is the sum of that token across all of the address's unspent, non-beamed UTXOs. `transfer` spends whole UTXOs through the same apply path as `transact`. A vault charm moves through `transact`. The underlying token's `transfer` is unchanged. `_apply` does not deploy a clone. |
 | ETH and foreign ERC-20s | Contract policy, not an app wasm. Vault `vk` is a constant with no wasm and no BIP-340 preimage, so other chains can only transfer and beam it. |
 | Finality into Ethereum | Inside the v16 proof, via the existing `proven_final` (Bitcoin work, Cardano Scrolls signature). Solidity does not grow a light client. |
@@ -107,14 +107,14 @@ The other direction marks `beamed_outs` on an Ethereum spell whose token sums st
 Deploy a proxy and an implementation. CharmToken contracts and the external Groth16 verifier sit beside them. Everything else is internal to the implementation.
 
 - `CharmsProxy` is the address wallets, tokens, and the guest call `Charms`. Its `fallback` and `receive` always `delegatecall` the implementation in the ERC-1967 slot. It has no other functions and no admin branch. The storage slot is ERC-1967 (`keccak256("eip1967.proxy.implementation") - 1`), the slot OpenZeppelin's UUPS implementation uses. This is not the EIP-1822 `PROXIABLE` slot. Every call is delegated, and the upgrade function is not on the proxy bytecode, so a transfer does not pay for an admin check the way a transparent proxy does.
-- `Charms` is the implementation. It owns UTXOs, supply, balances, the vault, anchors, and token metadata in the proxy's storage. `tokenImplementation` and `metadataSigner` are immutables in this bytecode. `ensureToken` deploys a `CharmToken` clone only for a non-vault tag-`t` app. For a vault app it returns the underlying address and deploys nothing. It exposes `upgradeToAndCall`. The admin is a single address set at initialization. That address is the only account that can upgrade `Charms`. A new implementation carries the next token implementation and the next metadata signer. There is no timelock and no second role.
+- `Charms` is the implementation. It owns UTXOs, supply, balances, the vault, anchors, and token metadata in the proxy's storage. `tokenImplementation` and `metadataSigner` are immutables in this bytecode. `ensureToken` deploys a `CharmToken` clone only for a non-vault tag-`t` app. For a vault app it returns the underlying address and deploys nothing. It exposes `upgradeToAndCall` and `adminSetMetadata`. The admin is a single address set at initialization. That address is the only account that can upgrade `Charms` or call `adminSetMetadata`. A new implementation carries the next token implementation and the next metadata signer. There is no timelock and no second role.
 - `CharmTokenProxy` is one shared forwarder. Every non-vault clone `delegatecall`s it. On each call it reads `Charms.tokenImplementation()` with an external call, then `delegatecall`s that implementation. It has no ERC-1967 slot and no `upgradeTo`. Its address is fixed in the clone runtime.
 - `CharmToken` is the ERC-20 logic for one non-vault tag-`t` app. The per-app contract is still a clone: a minimal proxy with immutable arguments. Its fallback appends the packed `App` and a `uint16` length to calldata, then `delegatecall`s `CharmTokenProxy`. The per-token bytecode is that clone, not a separately compiled contract. It owns allowances and EIP-2612 nonces. It owns no balances and no metadata. Metadata lives on the Charms proxy, and the clone reads it. There is no `CharmToken` for a vault app, tag `n`, tag `s`, a custom tag, or an empty UTXO.
 - `SP1VerifierGroth16` is Succinct's immutable verifier. `Charms` calls it directly. Succinct's gateway is not on the path.
 
 `CharmToken.transfer` and `transferFrom` are the ERC-20 entry points for a non-vault tag-`t` app. They call `Charms.tokenTransfer`, which builds a simple-transfer spell and runs it through the same internal apply path as `transact`. They do not call the external `transact` (that would take the caller's identity from the token). The rules of the spell are still the rules of `transact`. A vault charm has no `CharmToken`. The caller moves it with `transact`. The underlying token's `transfer` stays that token's own transfer. A non-`t` charm has no `transfer` or `transferFrom`. The caller uses `transact`.
 
-`Charms` implements `ICharms`, `ICharmsLedger`, and `IUpgradeable` as three interfaces. `ICharms` does not extend `ICharmsLedger`. Wallets and the CLI call `ICharms`. The token calls `ICharmsLedger`. The admin calls `IUpgradeable`. A caller of one does not need the methods of the others. `CharmToken` implements `ICharmToken` and `ICharmTokenHooks`. The structs live once, on `ICharmsTypes`, and the other interfaces use them.
+`Charms` implements `ICharms`, `ICharmsLedger`, and `IUpgradeable` as three interfaces. `ICharms` does not extend `ICharmsLedger`. Wallets and the CLI call `ICharms`. The token calls `ICharmsLedger`. The admin calls `IUpgradeable` and `ICharms.adminSetMetadata`. A caller of one does not need the methods of the others. `CharmToken` implements `ICharmToken` and `ICharmTokenHooks`. The structs live once, on `ICharmsTypes`, and the other interfaces use them.
 
 ```solidity
 /// @notice Shared structs. No functions. The other interfaces use these so `App` is
@@ -199,7 +199,7 @@ interface ICharmsLedger {
     /// `balanceOf` returns this.
     function balanceOf(bytes32 appKey, address owner) external view returns (uint256);
 
-    /// @notice Display name. `"Charm"` until `setMetadata` stores a name.
+    /// @notice Display name. `"Charm"` until `setMetadata` or `adminSetMetadata` stores a name.
     function name(ICharmsTypes.App calldata app)
         external
         view
@@ -288,13 +288,15 @@ interface ICharms {
     /// @dev Immutable in the `Charms` bytecode. Not a proxy slot.
     function metadataSigner() external view returns (address);
 
-    /// @notice Accepted publication. Indexers read `appKey`, `version`, and the hash.
+    /// @notice Accepted publication from `setMetadata` or `adminSetMetadata`.
+    /// @dev Indexers read `appKey`, `version`, and `metadataHash`. Order logs by
+    /// Ethereum block and log index rather than comparing `version` across paths.
     event MetadataSet(bytes32 indexed appKey, uint64 version, bytes32 metadataHash);
 
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app.
     /// @dev Anyone may call. `version` is the Bitcoin block time `sign_metadata`
-    /// returned. It must exceed the stored version. The first success freezes
-    /// `decimals`.
+    /// returned. It must exceed `metadataVersion(app)`. The first accepted call by
+    /// either `setMetadata` or `adminSetMetadata` freezes `decimals`.
     function setMetadata(
         ICharmsTypes.App calldata app,
         ICharmsTypes.Metadata calldata metadata,
@@ -302,8 +304,28 @@ interface ICharms {
         bytes calldata sig
     ) external;
 
-    /// @notice Stored metadata version for `app`. `0` means unpublished.
+    /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app as the
+    /// proxy admin without a signature.
+    /// @dev Only `admin` may call (`NotAdmin` otherwise). `version` must exceed
+    /// `adminMetadataVersion(app)`. Uses the same tag, non-vault, field validation,
+    /// and `decimals` freeze rules as `setMetadata`. Writes `meta[appKey]` and emits
+    /// `MetadataSet`, plus `ContractURIUpdated` on a deployed clone.
+    function adminSetMetadata(
+        ICharmsTypes.App calldata app,
+        ICharmsTypes.Metadata calldata metadata,
+        uint64 version
+    ) external;
+
+    /// @notice Highest accepted signed (`setMetadata`) version for `app`. `0` when
+    /// no signed publication exists.
     function metadataVersion(ICharmsTypes.App calldata app)
+        external
+        view
+        returns (uint64);
+
+    /// @notice Highest accepted admin (`adminSetMetadata`) version for `app`. `0`
+    /// when no admin publication exists.
+    function adminMetadataVersion(ICharmsTypes.App calldata app)
         external
         view
         returns (uint64);
@@ -610,7 +632,7 @@ Clone storage, under that second `delegatecall`:
 
 ## State
 
-`_apply` is the only writer of UTXO, supply, balance, and vault state. `setMetadata` is the only writer of `meta`. `upgradeToAndCall` writes the ERC-1967 implementation slot. `initialize` writes `admin` once and creates `CharmTokenProxy`. `tokenImplementation` and `metadataSigner` are not storage. Each `Charms` constructor writes them into that implementation's bytecode. The charm-token maps are supply, per-owner balance, and the per-owner UTXO index. Spend-by-id needs one more record, because a spell names UTXOs and a multi-charm UTXO sits in more than one per-app list. Empty UTXOs have no app, so they cannot live in `address → app → UTXOs`.
+`_apply` is the only writer of UTXO, supply, balance, and vault state. `setMetadata` and `adminSetMetadata` are the only writers of `meta`. `upgradeToAndCall` writes the ERC-1967 implementation slot. `initialize` writes `admin` once and creates `CharmTokenProxy`. `tokenImplementation` and `metadataSigner` are not storage. Each `Charms` constructor writes them into that implementation's bytecode. The charm-token maps are supply, per-owner balance, and the per-owner UTXO index. Spend-by-id needs one more record, because a spell names UTXOs and a multi-charm UTXO sits in more than one per-app list. Empty UTXOs have no app, so they cannot live in `address → app → UTXOs`.
 
 | Store | Key | Value | Role |
 |---|---|---|---|
@@ -623,13 +645,13 @@ Clone storage, under that second `delegatecall`:
 | `usedAnchors` | `anchor` | `bool` | Zero-input ids are single-use. |
 | `beamSourceAt` | `ethTxId` | block number, or 0 | Written only when the spell has `beamed_outs`. The canister reads this. |
 | `vaults` | token address | `appKey`, `scale`, `locked` | Underlying custody. `address(0)` is ETH. |
-| `admin` | one address | `address` | Set once by `initialize`. The only account that may call `upgradeToAndCall`. Slot 9. |
+| `admin` | one address | `address` | Set once by `initialize`. The only account that may call `upgradeToAndCall` or `adminSetMetadata`. Slot 9. |
 | `vaultTokens` | vault `appKey` | `address` | Underlying token recorded on the first `wrap`. Slot 10. |
-| `meta` | `appKey` | version, decimals, strings, image hash | CHIP-0420 display fields. Version 0 means unpublished. Slot 11. |
+| `meta` | `appKey` | `version`, `decimals`, `imageHash`, strings, `adminVersion` | CHIP-0420 display fields. Published if and only if `version != 0 \|\| adminVersion != 0`. Slot 11. |
 
 `utxoKey = keccak256(abi.encodePacked(ethTxId, uint32 index))` is internal. It is not the `UtxoId`.
 
-Those variables live in the proxy's storage, because every call delegatecalls. The ERC-1967 implementation slot is `bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)`, above the sequential layout, so it does not collide with `supply` or `head`. Sequential slots follow declaration order in `CharmsStorage`. `supply` is slot 0. `beamSources` is slot 7. `admin` is slot 9. `vaultTokens` is slot 10. `meta` is slot 11. The gap becomes `uint256[49]` and still ends at slot 60. Slots 12 through 60 inclusive are those 49 words. The next variable appends at slot 12. `tokenImplementation` and `metadataSigner` are immutables in the `Charms` bytecode and have no row in this table. An upgrade must not reorder, insert ahead of, or retype an existing variable. `beamSources` stays at slot 7. The proxy bytecode itself is not upgraded.
+Those variables live in the proxy's storage, because every call delegatecalls. The ERC-1967 implementation slot is `bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)`, above the sequential layout, so it does not collide with `supply` or `head`. Sequential slots follow declaration order in `CharmsStorage`. `supply` is slot 0. `beamSources` is slot 7. `admin` is slot 9. `vaultTokens` is slot 10. `meta` is slot 11. `MetadataRecord` appends `uint64 adminVersion` at the end of the struct, so `meta` uses no new top-level slot. The gap stays `uint256[49]` across slots 12 through 60 inclusive. The next variable appends at slot 12. `tokenImplementation` and `metadataSigner` are immutables in the `Charms` bytecode and have no row in this table. An upgrade must not reorder, insert ahead of, or retype an existing variable. `beamSources` stays at slot 7. The proxy bytecode itself is not upgraded.
 
 Kind is one function of the output's charms:
 
@@ -857,7 +879,7 @@ A non-vault tag-`t` charm is an ERC-20. Its display fields are the CHIP-0420 fie
 
 ### What is stored
 
-`meta[appKey]` holds one record. Lengths below are UTF-8 byte lengths. Storage order is `version` and `decimals` packed in one slot, then `imageHash`, then `name`, `symbol`, `description`, `url`, and `image`. The calldata struct `Metadata` does not include `version`.
+`meta[appKey]` holds one `MetadataRecord`. Lengths below are UTF-8 byte lengths. Storage order is `version` and `decimals` packed in the first word, then `imageHash`, then `name`, `symbol`, `description`, `url`, `image`, and `adminVersion` appended at the end. Appending `adminVersion` preserves every existing member offset, adds no new top-level storage slot, and keeps `__gap` at `uint256[49]` across slots 12 through 60. The calldata struct `Metadata` omits both version fields.
 
 | Field | CHIP-0420 | Rule |
 |---|---|---|
@@ -868,9 +890,10 @@ A non-vault tag-`t` charm is an ERC-20. Its display fields are the CHIP-0420 fie
 | `url` | `url` | 0 to 128 bytes. |
 | `image` | `image` | A URI. The contract does not store image bytes. |
 | `imageHash` | `image_hash` | SHA-256 of a remote image, or 32 zero bytes. Zero admits an empty image, an SVG, or an ipfs:// image that is one sha2-256 CID. |
-| `version` | none | A `uint64`. Zero means the app is unpublished. |
+| `version` | none | A `uint64`. Highest accepted signed (`setMetadata`) version, legacy `< 1 << 63` or v16 `>= 1 << 63`. `0` when no signed publication exists. |
+| `adminVersion` | none | A `uint64` appended after `image`. Highest accepted admin (`adminSetMetadata`) version. `0` when no admin publication exists. |
 
-Until the first accepted `setMetadata`, `name()` returns `Charm`, `symbol()` returns `CHARM`, and `decimals()` returns `0`.
+An app is published if and only if `version != 0 || adminVersion != 0`. Until the first accepted `setMetadata` or `adminSetMetadata` call, `name()` returns `Charm`, `symbol()` returns `CHARM`, and `decimals()` returns `0`.
 
 `image` is empty, a remote URI, or a tiny SVG. Lengths are UTF-8 byte lengths. Prefixes are case-sensitive. `CharmsMetadata.check` and `sign_metadata` do not trim, percent-decode, or fetch.
 
@@ -890,7 +913,7 @@ CHIP-0420 asks that a remote image be `image/png`, `image/jpeg`, or `image/svg+x
 
 A nonempty `url` starts with `https://`, `ipfs://`, `ar://`, or `data:`. The contract does not fetch either URI.
 
-`setMetadata` reverts when `app.tag` is not `t` or when `app.vk` is `VAULT_VK`. A vault has no clone. Wallets keep the underlying token's `name`, `symbol`, `decimals`, and icon. ETH has no ERC-20 metadata here.
+Both `setMetadata` and `adminSetMetadata` revert with `NotTokenTag` when `app.tag` is not `t`, and with `NotToken` when `app.vk` is `VAULT_VK`. Both validate fields with `CharmsMetadata.check`, reverting with `InvalidMetadata` on failure. A vault has no clone. Wallets keep the underlying token's `name`, `symbol`, `decimals`, and icon. ETH has no ERC-20 metadata here.
 
 ### Signing
 
@@ -908,7 +931,7 @@ A Bitcoin header has no height. The merkle block in the finality proof lists tra
 
 A private chain that actually mines the finality work can still put any timestamp in that block. That is the same work bound as a forged Bitcoin beam. The canister does not keep a Bitcoin checkpoint.
 
-Two transactions in one block share that timestamp. Bitcoin requires the timestamp to be greater than the median of the previous 11 blocks. A later block can carry an earlier timestamp. `version` must be strictly greater than the stored version. The stored version starts at 0. The canister rejects a block time of 0, so the first accepted version is at least 1. A gap is allowed. An equal version reverts even when the hash matches, so a mined call cannot be replayed. A call that was not mined can be submitted again at that same version. A later update whose block time is not greater than the stored version reverts, and the stored record stays.
+Two transactions in one block share that timestamp. Bitcoin requires the timestamp to be greater than the median of the previous 11 blocks. A later block can carry an earlier timestamp. `version` must be strictly greater than the stored signed version (`rec.version`, returned by `metadataVersion`). The stored signed version starts at 0. The canister rejects a block time of 0, so the first accepted version is at least 1. A gap is allowed. An equal version reverts with `StaleMetadataVersion` even when the hash matches, so a mined call cannot be replayed. A call that was not mined can be submitted again at that same version. A later update whose block time is not greater than the stored signed version reverts, and the stored record stays.
 
 ```solidity
 bytes32 constant METADATA_TYPEHASH = keccak256(
@@ -947,17 +970,37 @@ function _metadataDigest(
 
 `appKey` is `keccak256(abi.encode(uint32 tag, bytes32 identity, bytes32 vk))`, the same key `tokenAddress` uses.
 
-The first accepted call stores `decimals` and freezes it. A later call with a different `decimals` reverts and leaves the stored record as it was. `name`, `symbol`, `description`, `url`, `image`, and `imageHash` may change on a higher version.
+The first accepted call by either `setMetadata` or `adminSetMetadata` stores `decimals` and freezes it. Any later call on either path with a different `decimals` reverts with `DecimalsFrozen` and leaves the stored record as it was. `name`, `symbol`, `description`, `url`, `image`, and `imageHash` may change on a later accepted version.
 
-`setMetadata` does not deploy a clone. `ensureToken` does not take a signature. Call `setMetadata` before `ensureToken` when the clone should not appear under the defaults.
+Neither `setMetadata` nor `adminSetMetadata` deploys a clone. `ensureToken` does not take a signature. Call `setMetadata` or `adminSetMetadata` before `ensureToken` when the clone should not appear under the defaults.
+
+### Admin publication
+
+Some non-vault tag-`t` apps have contracts that cannot mint a CHIP-0420 reference NFT (`{n, identity, vk}`). Operators may also need to update metadata directly. `adminSetMetadata(app, metadata, version)` lets the proxy `admin` publish or update `meta[appKey]` without a signature. Any caller other than `admin` reverts with `NotAdmin`.
+
+`setMetadata` and `adminSetMetadata` share one internal write path. Both enforce the same checks and produce the same state updates:
+
+- Require tag `t` (`NotTokenTag`) and reject `VAULT_VK` (`NotToken`).
+- Validate all fields through `CharmsMetadata.check` (`InvalidMetadata`).
+- Freeze `decimals` on the first accepted publication by either path, and revert with `DecimalsFrozen` on any later attempt by either path to change it.
+- Write `meta[appKey]`, emit `MetadataSet(appKey, version, metadataHash)`, and call `emitContractURIUpdated` on the clone when it is already deployed.
+
+Signed and admin publications keep independent version watermarks so neither path can block or collide with the other:
+
+- `setMetadata` requires `version > rec.version` and updates `rec.version`, which `metadataVersion(app)` returns. Signed versions cover both legacy timestamps (`< 1 << 63`) and v16 block heights (`(1 << 63) + height`).
+- `adminSetMetadata` requires `version > rec.adminVersion` and updates `rec.adminVersion`, which `adminMetadataVersion(app)` returns.
+
+An admin publication at any `uint64` version never blocks a later legacy or v16 signed update. A signed publication, including a v16 version at `(1 << 63) + height`, never blocks a later admin update. Replaying a prior or equal version on either path still reverts with `StaleMetadataVersion`.
+
+`ethereum/script/SetMetadata.s.sol` exposes `runAdmin(string path, address charms, uint64 version)` alongside the signed `run` entry point.
 
 ### Events and the clone
 
-Every accepted `setMetadata` emits `MetadataSet(appKey, version, metadataHash)` from the proxy.
+Every accepted `setMetadata` or `adminSetMetadata` call emits `MetadataSet(appKey, version, metadataHash)` from the proxy.
 
-`ContractURIUpdated()` has no arguments. The clone emits it. The clone's address is the ERC-20 address. When `setMetadata` succeeds and the clone's code size is nonzero, the proxy calls `emitContractURIUpdated` on that clone. The clone requires `msg.sender` to be the proxy, then emits `ContractURIUpdated`. When the clone is not deployed, the proxy skips that call.
+`ContractURIUpdated()` has no arguments. The clone emits it. The clone's address is the ERC-20 address. When `setMetadata` or `adminSetMetadata` succeeds and the clone's code size is nonzero, the proxy calls `emitContractURIUpdated` on that clone. The clone requires `msg.sender` to be the proxy, then emits `ContractURIUpdated`. When the clone is not deployed, the proxy skips that call.
 
-When `ensureToken` deploys a clone and the stored version is already nonzero, it calls `emitContractURIUpdated` on the new clone in that transaction. When the app is still unpublished, `ensureToken` does not emit `ContractURIUpdated`.
+When `ensureToken` deploys a clone and the app is already published (`version != 0 || adminVersion != 0`), it calls `emitContractURIUpdated` on the new clone in that transaction. When the app is still unpublished, `ensureToken` does not emit `ContractURIUpdated`.
 
 `DOMAIN_SEPARATOR` hashes the constant name `Charm` and the constant version `1`. It does not hash the published display name. A later rename does not invalidate `permit`.
 
@@ -984,7 +1027,7 @@ Charms does not implement ERC-1046 `tokenURI()`. That method would describe one 
 
 ERC-20 defines no logo method. Wallets that do not call `contractURI` still need an icon.
 
-The Charms token list uses the tokenlists.org schema. Chain id 1 is published at `https://charms.dev/tokens/ethereum.json`. Another chain id is published at `https://charms.dev/tokens/<chainId>.json`. An off-chain generator rebuilds each file from `MetadataSet` logs. An app is listed only after both of these are true: `setMetadata` has been accepted, and `ensureToken` has deployed the clone. An unpublished clone is not on the list. Its `name`, `symbol`, and `decimals` still return the defaults. `name`, `symbol`, and `decimals` on the list are the published values. `logoURI` is the stored `image` when the image is nonempty, and the field is omitted when the image is empty.
+The Charms token list uses the tokenlists.org schema. Chain id 1 is published at `https://charms.dev/tokens/ethereum.json`. Another chain id is published at `https://charms.dev/tokens/<chainId>.json`. An off-chain generator rebuilds each file from `MetadataSet` logs. Because `setMetadata` and `adminSetMetadata` keep independent `version` watermarks, indexers order publications by Ethereum block number and log index rather than comparing `version` across the two paths. An app is listed only after both of these are true: `setMetadata` or `adminSetMetadata` has been accepted, and `ensureToken` has deployed the clone. An unpublished clone is not on the list. Its `name`, `symbol`, and `decimals` still return the defaults. `name`, `symbol`, and `decimals` on the list are the published values. `logoURI` is the stored `image` when the image is nonempty, and the field is omitted when the image is empty.
 
 A dapp adds the token with EIP-747 `wallet_watchAsset`. `address` is the clone. `symbol`, `decimals`, and `image` are the published fields. Omit `image` when the stored image is empty.
 
@@ -1007,15 +1050,15 @@ CoinGecko and the Trust Wallet asset list are manual submissions for a major tok
 
 ### Gas
 
-The figures below add opcode prices. They are not measured transaction costs. A zero-to-nonzero `SSTORE` is 20000 gas. `ecrecover` is 3000 gas. The record occupies seven slots when every string is at most 31 bytes. One slot packs `version` and `decimals`, one holds `imageHash`, and five hold the strings. That first call is 7 times 20000 gas plus 3000 gas, and then the log and the calldata. A 256-byte `description` adds eight slots. A 256-byte SVG adds eight more. Those sixteen slots add 16 times 20000 gas. A later rewrite of one short string is one dirty `SSTORE` at 2900 gas, plus `ecrecover` and the log. `ContractURIUpdated` adds one external call from the proxy to the clone.
+The figures below add opcode prices. They are not measured transaction costs. A zero-to-nonzero `SSTORE` is 20000 gas. `ecrecover` is 3000 gas. The record occupies seven slots when every string is at most 31 bytes. One slot packs `version` and `decimals`, one holds `imageHash`, and five hold the strings. That first call is 7 times 20000 gas plus 3000 gas, and then the log and the calldata. A 256-byte `description` adds eight slots. A 256-byte SVG adds eight more. Those sixteen slots add 16 times 20000 gas. A later rewrite of one short string is one dirty `SSTORE` at 2900 gas, plus `ecrecover` and the log. `ContractURIUpdated` adds one external call from the proxy to the clone. `adminSetMetadata` skips signature verification and stores `adminVersion` in an eighth slot appended after `image`.
 
 ### Trust and edge cases
 
-The signer freezes `decimals` on the first accepted call and can change `name`, `symbol`, `description`, `url`, and `image` later. A stolen metadata key can change the ticker and the icon wallets show. It cannot move balances, change allowances, or sign beam finality.
+Either the metadata signer or the proxy `admin` freezes `decimals` on the first accepted publication and can change `name`, `symbol`, `description`, `url`, `image`, and `imageHash` later. A stolen metadata key can change the ticker and the icon wallets show, and can freeze `decimals` on an unpublished app. It cannot move balances, change allowances, or sign beam finality. The proxy `admin` has the same metadata write capability through `adminSetMetadata`, which stays inside the existing `admin` trust boundary of `upgradeToAndCall`.
 
-Two signatures at the same version are ordered by inclusion. The first mined call is stored. The second reverts. A higher version mined first rejects every lower version after it. One signer means both payloads came from that key.
+Two calls on the same path at the same version are ordered by inclusion. The first mined call is stored. The second reverts with `StaleMetadataVersion`. A higher version mined first rejects every lower version after it on that path. Because `version` and `adminVersion` are independent watermarks, calls on one path do not reject versions on the other path.
 
-When no call has been accepted, the defaults remain. When the off-chain source is burned or otherwise gone, the last accepted record remains. The contract has no delete. A later version can change the mutable fields and cannot change `decimals`.
+When neither path has accepted a call, the defaults remain. When the off-chain source is burned or otherwise gone, the last accepted record remains. The contract has no delete. A later accepted call on either path can change the mutable fields and cannot change `decimals`.
 
 ## Supply
 
@@ -1335,9 +1378,9 @@ Which spell versions an implementation accepts, and the `programVKey` for each, 
 - **Weird tokens.** Fee-on-transfer reverts on `wrap`. On `unwrap`, only a fee taken out of the amount sent is accepted: the recipient's balance may end below what it was plus the amount unwrapped, and that shortfall does not revert. A fee charged on top of the amount is unsupported. It reverts when the vault holds exactly `locked`, and with surplus it can leave `held < locked` so later vault operations fail. Rebasing is unsupported. A token that blocklists `Charms` can freeze that vault and no other. The first `wrap` stores the canonical `scale`. A later `decimals()` that would change it reverts. The `App` stays the one identity above.
 - **Mixed pins.** After a versioned app bumps its version, one owner can hold UTXOs pinned to different versions. The facade reverts with `MixedVersions` when the inputs it would select do not share a pin. A proved `transact` runs the new binary, which is what `authorize_version_changes` already requires.
 - **Reorgs.** A native transfer reorgs with Ethereum, like any ERC-20. A beam waits until the canister's finalized execution header covers the block in `beamSourceAt`.
-- **Unpublished metadata.** `name` is `Charm`, `symbol` is `CHARM`, and `decimals` is 0. `contractURI` returns a document that contains those three fields.
-- **Stale metadata signature.** A bad signature, an equal or lower version, or a changed `decimals` reverts. The last accepted record stays. The contract does not delete it.
-- **Clone not deployed yet.** `setMetadata` stores the record and emits `MetadataSet` from the proxy. It does not emit `ContractURIUpdated`. `ensureToken` emits that event from the clone when it deploys one for an app that is already published.
+- **Unpublished metadata.** `name` is `Charm`, `symbol` is `CHARM`, and `decimals` is 0 while both `version` and `adminVersion` are 0. `contractURI` returns a document that contains those three fields.
+- **Stale metadata update.** On `setMetadata`, a bad signature or a version at or below `metadataVersion` reverts. On `adminSetMetadata`, a caller other than `admin` reverts with `NotAdmin`, and a version at or below `adminMetadataVersion` reverts with `StaleMetadataVersion`. On either path, a changed `decimals` after publication reverts with `DecimalsFrozen`. The last accepted record stays. The contract does not delete it.
+- **Clone not deployed yet.** `setMetadata` and `adminSetMetadata` store the record and emit `MetadataSet` from the proxy. Neither emits `ContractURIUpdated` when the clone has no code. `ensureToken` emits that event from the clone when it deploys one for an app that is already published by either path.
 - **History.** `Transaction` carries the spell CBOR because `wrap`, `unwrap`, and the facade build it inside the contract, where it is not in calldata. Proving a later spend of a bundle needs that record. Native spends of plain UTXOs do not: `head` has the amount. Indexers archive the logs; EIP-4444 makes that an operator concern, not a consensus one.
 
 
@@ -1361,7 +1404,7 @@ Which spell versions an implementation accepts, and the `programVKey` for each, 
 | A new canister and key at each beacon fork | `sign_with_schnorr` follows the canister id. A new id is a new guest constant at every consensus fork. |
 | Bitcoin and Cardano light clients in Solidity | A second copy of `proven_final`. The proof is already that check. |
 | A new `Charms` deployment per protocol version | CREATE2 token addresses and the vault identity are functions of the proxy address. A new proxy splits liquidity and changes `ETHEREUM_CHARMS` in the guest. |
-| A transparent proxy | Every call would check `msg.sender` against an admin before delegating. UUPS keeps that check on `upgradeToAndCall` only, so `transact` and `transfer` pay one `delegatecall`. |
+| A transparent proxy | Every call would check `msg.sender` against an admin before delegating. UUPS keeps that check on `upgradeToAndCall` and `adminSetMetadata` only, so `transact` and `transfer` pay one `delegatecall`. |
 | A beacon proxy | One `Charms` proxy does not need a second contract read on every call to find the implementation. |
 | A standard beacon in front of `CharmToken` | A beacon proxy reads the beacon from an ERC-1967 slot. Under the clone's `delegatecall` that slot is the clone's storage, and `initialize` does not write it there. A beacon address stored as an immutable in `CharmTokenProxy` would be a second contract on the path `Charms.tokenImplementation()` already provides. |
 | A forwarder that calls `Charms` and returns logs | A normal call runs `CharmToken` with `address(this)` equal to the implementation. Allowances would be stored on that shared contract, and `Transfer` would be logged there. Copying the logs back onto the clone repeats every event. `delegatecall` keeps the slots and the logs on the clone. |
@@ -1375,7 +1418,7 @@ Which spell versions an implementation accepts, and the `programVKey` for each, 
 | Store the image bytes in the proxy | A remote image does not fit in contract state. The contract stores a URI and `imageHash`. |
 | ERC-1046 `tokenURI()` | That method describes one unit. A fungible charm has one document, returned by `contractURI()`. |
 | Put `contractURI` in the clone bytecode | A new implementation address in that bytecode changes `tokenAddress`. `contractURI` is a method on the `CharmToken` implementation named by the `Charms` constructor. `upgradeToAndCall` installs a later `Charms`. The clone keeps `CharmTokenProxy`. |
-| `ensureToken` takes the first signature | The clone reads storage, so publication does not require deployment. `setMetadata` stays the only write. |
+| `ensureToken` takes the first signature | The clone reads storage, so publication does not require deployment. Metadata writes (`setMetadata` and `adminSetMetadata`) stay separate from clone deployment. |
 | Ed25519 signatures for metadata | The finality key is Ed25519. `ecrecover` is the check `Spend` already uses, and it avoids a second verifier. |
 | Use `ETHEREUM_FINALITY_VKEY` as the metadata signer | A stolen display key would then be a stolen finality key. The keys stay separate. |
 
@@ -1393,7 +1436,7 @@ The admin who calls `upgradeToAndCall` chooses the next `Charms` implementation,
 
 The admin can call `upgradeToAndCall` immediately. That call can change the native path, the vault, and which proofs the contract accepts. There is no delay. The `programVKey` in the new implementation has to equal the reproducible `charms spell vk` output for that spell version. Watch the ERC-1967 implementation slot. An upgrade that changes `SpellCodec` or the `ethTxId` preimage without a protocol bump desynchronizes new spells from the guest.
 
-A stolen metadata key can rename a charm and can freeze a wrong `decimals` on the first `setMetadata`. It cannot move balances or authorize a beam. The metadata key is not the Ethereum finality key.
+A stolen metadata key can rename a charm and can freeze a wrong `decimals` on an unpublished app. It cannot move balances or authorize a beam. The metadata key is not the Ethereum finality key. The proxy `admin` can also publish or update metadata and freeze `decimals` on an unpublished app through `adminSetMetadata`. That capability adds no trust assumption beyond `upgradeToAndCall`, which already gives `admin` full control over the implementation.
 
 ## What is not decided here
 
