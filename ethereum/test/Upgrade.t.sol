@@ -391,6 +391,46 @@ contract UpgradeTest is CharmsTestBase {
         assertEq(token.name(), "Proven");
     }
 
+    function test_preUpgradeMetadataAllowsAdminSetMetadataAndKeepsDecimalsFrozen() public {
+        App memory coin = _app(T, "pre-upgrade");
+        Metadata memory metadata = _metadata();
+        (, uint256 signerKey) = makeAddrAndKey("metadataSigner");
+        assertEq(vm.addr(signerKey), metadataSigner);
+
+        bytes memory oldSig = _signMetadata(signerKey, coin, metadata, 5);
+        charms.setMetadata(coin, metadata, 5, oldSig);
+        CharmToken token = CharmToken(charms.ensureToken(coin));
+
+        _upgradeToV16();
+
+        assertEq(charms.metadataVersion(coin), 5);
+        assertEq(charms.adminMetadataVersion(coin), 0);
+        assertEq(token.decimals(), 8);
+
+        Metadata memory wrongDecimals = _metadata();
+        wrongDecimals.decimals = 6;
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
+        charms.adminSetMetadata(coin, wrongDecimals, 1);
+
+        metadata.name = "Admin Corrected";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 1);
+        assertEq(token.name(), "Admin Corrected");
+        assertEq(token.decimals(), 8);
+        assertEq(charms.adminMetadataVersion(coin), 1);
+        assertEq(charms.metadataVersion(coin), 5);
+
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, _metadata(), 5, oldSig);
+
+        metadata.name = "Signed Six";
+        charms.setMetadata(coin, metadata, 6, _signMetadata(signerKey, coin, metadata, 6));
+        assertEq(token.name(), "Signed Six");
+        assertEq(charms.metadataVersion(coin), 6);
+        assertEq(charms.adminMetadataVersion(coin), 1);
+    }
+
     function test_upgradeRejectsAReportedZeroSigner() public {
         ReportsSigners hostile =
             new ReportsSigners(charms.tokenImplementation(), address(0), metadataSignerV16);

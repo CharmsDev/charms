@@ -242,8 +242,10 @@ interface ICharms is ICharmsErrors {
     event MetadataSet(bytes32 indexed appKey, uint64 version, bytes32 metadataHash);
 
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app.
-    /// @dev Anyone may call. `version` must exceed the stored version. The first success freezes
-    /// `decimals`. A 65-byte `sig` is `metadataSigner`'s `r || s || v`, and `version` is the
+    /// @dev Anyone may call. `version` must exceed `metadataVersion`. Signed and admin paths keep
+    /// independent strictly increasing version sequences so neither blocks or collides with the
+    /// other, while sharing field rules, storage, frozen `decimals` once published by either path,
+    /// and `MetadataSet`. A 65-byte `sig` is `metadataSigner`'s `r || s || v`, and `version` is the
     /// Bitcoin block time `sign_metadata` returned, below `1 << 63`. A 64-byte `sig` is
     /// `metadataSignerV16`'s BIP-340 signature, and `version` is `(1 << 63)` plus the proven
     /// Bitcoin block height.
@@ -254,8 +256,23 @@ interface ICharms is ICharmsErrors {
         bytes calldata sig
     ) external;
 
-    /// @notice Stored metadata version for `app`. `0` means unpublished.
+    /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app as the proxy admin.
+    /// @dev Only `admin` may call. `version` must exceed `adminMetadataVersion` and is independent
+    /// of `metadataVersion`. Shares field rules, storage, frozen `decimals` across both paths, and
+    /// `MetadataSet` with `setMetadata`.
+    function adminSetMetadata(
+        ICharmsTypes.App calldata app,
+        ICharmsTypes.Metadata calldata metadata,
+        uint64 version
+    ) external;
+
+    /// @notice Highest accepted signed metadata version for `app`. An app is published when either
+    /// `metadataVersion` or `adminMetadataVersion` is nonzero.
     function metadataVersion(ICharmsTypes.App calldata app) external view returns (uint64);
+
+    /// @notice Highest accepted admin metadata version for `app`. An app is published when either
+    /// `metadataVersion` or `adminMetadataVersion` is nonzero.
+    function adminMetadataVersion(ICharmsTypes.App calldata app) external view returns (uint64);
 
     /// @notice Page through `owner`'s UTXOs for one app. Wallets and the CLI use this to build a
     /// spell. `transfer` does not.

@@ -70,7 +70,6 @@ abstract contract CharmsStorage is ICharmsTypes, ICharmsErrors {
     address public admin;
     mapping(bytes32 appKey => address token) internal vaultTokens;
 
-    /// @dev Slot 11. `version` and `decimals` share the first word. Unpublished is version 0.
     struct MetadataRecord {
         uint64 version;
         uint8 decimals;
@@ -80,6 +79,7 @@ abstract contract CharmsStorage is ICharmsTypes, ICharmsErrors {
         string description;
         string url;
         string image;
+        uint64 adminVersion;
     }
 
     mapping(bytes32 appKey => MetadataRecord) internal meta;

@@ -5,6 +5,7 @@ import {stdJson} from "forge-std/StdJson.sol";
 
 import {SetMetadata} from "../script/SetMetadata.s.sol";
 import {CharmToken} from "../src/CharmToken.sol";
+import {Charms} from "../src/Charms.sol";
 import {ICharmsTypes} from "../src/interfaces/ICharms.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
 
@@ -72,6 +73,22 @@ contract SetMetadataScriptTest is CharmsTestBase {
         vm.chainId(block.chainid + 1);
         charms.setMetadata(app, metadata, 1, abi.encodePacked(r, s, v));
         assertEq(charms.metadataVersion(app), 1);
+    }
+
+    function test_runAdminPublishesFixtureMetadata() public {
+        admin = tx.origin;
+        Charms broadcastCharms = _deploy(16, ethVerifierPubkey);
+        (ICharmsTypes.App memory app,) = tool.load(FIXTURE);
+
+        tool.runAdmin(FIXTURE, address(broadcastCharms), 1);
+
+        assertEq(broadcastCharms.adminMetadataVersion(app), 1);
+        assertEq(broadcastCharms.metadataVersion(app), 0);
+        address token = broadcastCharms.ensureToken(app);
+        assertEq(CharmToken(token).name(), "Example");
+        assertEq(CharmToken(token).symbol(), "EX");
+        assertEq(CharmToken(token).decimals(), 6);
+        assertTrue(_has(CharmToken(token).contractURI(), "Example"));
     }
 
     function test_tokenListEscapesQuotes() public view {
