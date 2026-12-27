@@ -1735,6 +1735,91 @@ mod tests {
     }
 
     #[test]
+    fn fd_write_fuel_for_aliased_iovecs_counts_only_bytes_written() {
+        let metered = AppRunner::new(true);
+        let empty = Data::empty();
+
+        // Two modules with identical instructions and the iov table at the same address, differing
+        // only in the table bytes: 1024 iovecs that each alias the whole 64 KiB page (64 MiB
+        // logical write), or 1024 empty iovecs.
+        let build = |iov_len: u32| {
+            let mut table = Vec::with_capacity(MAX_IOVS_LEN * 8);
+            for _ in 0..MAX_IOVS_LEN {
+                push_iovec(&mut table, 0, iov_len);
+            }
+            build_fd_call_module(
+                "fd_write",
+                1,
+                &[(0, &table)],
+                2,
+                0,
+                MAX_IOVS_LEN as i32,
+                65_532,
+                Some(65_528),
+            )
+        };
+
+        let (aliased_cycles, mem, stderr) =
+            run_with_capture(&metered, &build(65_536), &empty, &empty).unwrap();
+        let (empty_cycles, _, _) = run_with_capture(&metered, &build(0), &empty, &empty).unwrap();
+
+        assert_eq!(read_u32_le(&mem, 65_528), WASI_ESUCCESS as u32);
+        assert_eq!(read_u32_le(&mem, 65_532), MAX_IO_BYTES as u32);
+        assert_eq!(stderr.len(), MAX_IO_BYTES);
+        // Same iovec count, so the difference is the bytes actually written, not the logical size.
+        assert_eq!(aliased_cycles, empty_cycles + MAX_IO_BYTES as u64);
+    }
+
+    #[test]
+    fn fd_read_aliased_iovecs_cap_total_and_consume_only_64kib() {
+        let runner = AppRunner::new(false);
+        // Values 0..24 each encode as a single CBOR byte, yielding ~70 KiB total stdin.
+        let large_bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 24) as u8).collect();
+        let x = Data::from(&large_bytes);
+        let w = Data::empty();
+
+        // 2 pages: 1024 iovecs at 0 that all alias the 64 KiB buffer at 0x2000, read counts at
+        // 0x12000 and 0x12004. Two fd_read calls with the same aliased table.
+        let buf = 0x2000u32;
+        let mut iovs = Vec::with_capacity(MAX_IOVS_LEN * 8);
+        for _ in 0..MAX_IOVS_LEN {
+            push_iovec(&mut iovs, buf, MAX_IO_BYTES as u32);
+        }
+        let mut body = Vec::new();
+        for nread_addr in [0x12000, 0x12004] {
+            push_i32_const(&mut body, 0);
+            push_i32_const(&mut body, 0);
+            push_i32_const(&mut body, MAX_IOVS_LEN as i32);
+            push_i32_const(&mut body, nread_addr);
+            push_call(&mut body, 0);
+            body.push(0x1a);
+        }
+        let wasm = build_wasi_module(
+            &[("fd_read", &[I32, I32, I32, I32], &[I32])],
+            2,
+            &[(0, &iovs)],
+            &body,
+        );
+        let app = App {
+            tag: 't',
+            identity: B32::default(),
+            vk: runner.vk(&wasm),
+        };
+        let expected_stdin = util::write(&(&app, &empty_tx(), &x, &w)).unwrap();
+        assert!(expected_stdin.len() > MAX_IO_BYTES);
+
+        let (_, mem, _) = run_with_capture(&runner, &wasm, &x, &w).unwrap();
+        let n1 = read_u32_le(&mem, 0x12000) as usize;
+        let n2 = read_u32_le(&mem, 0x12004) as usize;
+        // The first call is capped at 64 KiB however many iovecs alias the buffer, so the second
+        // call gets exactly the rest of stdin.
+        assert_eq!(n1, MAX_IO_BYTES);
+        assert_eq!(n2, expected_stdin.len() - MAX_IO_BYTES);
+        let buf = buf as usize;
+        assert_eq!(&mem[buf..buf + n2], &expected_stdin[MAX_IO_BYTES..]);
+    }
+
+    #[test]
     fn fd_write_and_fd_read_fail_before_side_effects_when_out_of_fuel() {
         let runner = AppRunner::new(true);
         let sentinel_u32 = 0xDEAD_BEEFu32;
