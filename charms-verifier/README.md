@@ -6,7 +6,7 @@ Default features verify released v0 to v15 Groth16 proofs (`pre-v16-groth16`). P
 
 This crate does not prove spells. Proving is the `charms` component calling teeVM.
 
-`build.rs` compiles in `SPELL_VK`, `V16_FALCON_PUBKEY`, and the other v16 deployment pins. Set them with `CHARMS_V16_PINS_FILE` or `CHARMS_V16_<FIELD>`. An unset pin fails closed.
+`build.rs` compiles in `SPELL_VK`, `V16_FALCON_PUBKEY`, and the other v16 deployment pins. When `CHARMS_V16_PINS_FILE` is unset, it embeds the committed v16 mainnet pins from `charms-verifier/v16-mainnet-pins.json`. Override them with `CHARMS_V16_PINS_FILE` or `CHARMS_V16_<FIELD>`. To request an unpinned build where every pin compiles to a fail-closed sentinel, point `CHARMS_V16_PINS_FILE` at a JSON file containing `{}`.
 
 ## Rust
 

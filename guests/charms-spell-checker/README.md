@@ -12,7 +12,7 @@ Each teeVM guest is its own `wasm32-wasip1` workspace. From the repository root,
 guests/build-guests.sh
 ```
 
-Set deployment pins with `CHARMS_V16_PINS_FILE` or `CHARMS_V16_<FIELD>`. An unset pin compiles to a fail-closed sentinel.
+When `CHARMS_V16_PINS_FILE` is unset, builds embed the committed v16 mainnet pins from `charms-verifier/v16-mainnet-pins.json`. Override them with `CHARMS_V16_PINS_FILE` or `CHARMS_V16_<FIELD>`. To request an unpinned build where omitted pins compile to fail-closed sentinels, point `CHARMS_V16_PINS_FILE` at a JSON file containing `{}`.
 
 `guests/check-guests.sh` rebuilds the guests from the committed lockfiles and fails if the rebuild changes the tree.
 

@@ -122,7 +122,7 @@ The teeVM guest crates live under `guests/`, outside the root workspace. Each on
 | `guests/charms-eth-verifier-guest` | `ETH_VERIFIER_VK` | Developer-signed, updatable | Verifies a v16 proof and prints the `CharmsApply` digest |
 | `guests/charms-metadata-guest` | `METADATA_VK` | Developer-signed, updatable | Verifies a Bitcoin finality certificate and a reference NFT and prints the `Charms.setMetadata` digest |
 
-`guests/charms-scrolls-guest-common` holds the Scrolls logic that the Bitcoin, Litecoin, and Dogecoin guests share. Each guest's `build.rs` compiles in only the pins it uses, so a module's VK changes only when one of its own pins changes. An unset pin compiles to a sentinel that the guest rejects.
+`guests/charms-scrolls-guest-common` holds the Scrolls logic that the Bitcoin, Litecoin, and Dogecoin guests share. Each guest's `build.rs` compiles in only the pins it uses (from `charms-verifier/v16-mainnet-pins.json` when `CHARMS_V16_PINS_FILE` is unset), so a module's VK changes only when one of its own pins changes. Any pin omitted from an explicit `CHARMS_V16_PINS_FILE` (such as `{}`) compiles to a sentinel that the guest rejects.
 
 Other directories:
 
@@ -213,10 +213,10 @@ Main commands in `charms-cli/src/cli/`. The `charms` wrapper runs every command.
 
 ## Configuration
 
-- `CHARMS_V16_PINS_FILE` - Path to a JSON `V16DeploymentPins` file (hex values) that `build.rs` in `charms-verifier` and in every guest compiles in.
+- `CHARMS_V16_PINS_FILE` - Path to a JSON `V16DeploymentPins` file (hex values) that `build.rs` in `charms-verifier` and in every guest compiles in. When unset, builds embed the committed v16 mainnet pins from `charms-verifier/v16-mainnet-pins.json`. To request an unpinned build, point `CHARMS_V16_PINS_FILE` at a JSON file containing `{}`.
 - `CHARMS_V16_<FIELD>` - Overrides one pin, for example `CHARMS_V16_SPELL_VK`.
 - The wrapper and the component also read those two variables at run time and override the pins compiled into `charms-verifier`.
-- An unset pin compiles to a fail-closed sentinel. An unset `teevm_canister_id` means the production canister.
+- Any pin omitted from an explicit pins file compiles to a fail-closed sentinel. An omitted `teevm_canister_id` means the production canister.
 - `CHARMS_ICP_IDENTITY` - Unencrypted ICP identity PEM (PKCS#8 `PRIVATE KEY` for secp256k1 or Ed25519, or SEC1 `EC PRIVATE KEY` for secp256k1) for `spell prove`, `spell check`, `blob`, `finality`, and remote-signer `teevm` commands (`teevm sign --remote-signer`, `teevm signer`, `teevm balance`). teeVM and the remote signer refuse the anonymous principal.
 - `CHARMS_COMPONENT` - Path of the `wasm32-wasip3` component that the `charms` wrapper runs.
 - `WASMTIME` - Wasmtime binary that the `charms` wrapper starts. The default is `wasmtime` on `PATH`.
