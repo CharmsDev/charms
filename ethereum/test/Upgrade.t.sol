@@ -12,7 +12,7 @@ import {Charms} from "../src/Charms.sol";
 import {CharmsApply} from "../src/CharmsApply.sol";
 import {CharmsInitializer} from "../src/CharmsInitializer.sol";
 import {CharmsProxy} from "../src/CharmsProxy.sol";
-import {ICharmsErrors, ICharmsLedger} from "../src/interfaces/ICharms.sol";
+import {ICharmsErrors, ICharmsLedger, ICharmsTypes} from "../src/interfaces/ICharms.sol";
 import {CharmsMetadata} from "../src/libraries/CharmsMetadata.sol";
 import {Bip340Signer} from "./utils/Bip340Signer.sol";
 import {CharmsTestBase} from "./utils/CharmsTestBase.sol";
@@ -61,6 +61,51 @@ contract OtherSlotImplementation {
 
     function proxiableUUID() external pure returns (bytes32) {
         return bytes32(uint256(1));
+    }
+}
+
+/// @dev Pre-PR `Charms` storage layout with the 7-slot `MetadataRecord` (before `adminVersion`).
+contract PreAdminMetadataImpl is UUPSUpgradeable, ICharmsTypes {
+    struct LegacyMetadataRecord {
+        uint64 version;
+        uint8 decimals;
+        bytes32 imageHash;
+        string name;
+        string symbol;
+        string description;
+        string url;
+        string image;
+    }
+
+    uint256[9] private __beforeAdmin;
+    address public admin;
+    uint256 private __vaultTokens;
+    mapping(bytes32 appKey => LegacyMetadataRecord) internal meta;
+
+    address public immutable tokenImplementation;
+    address public immutable metadataSigner;
+    bytes32 public immutable metadataSignerV16;
+
+    constructor(address token, address signer, bytes32 signerV16) {
+        tokenImplementation = token;
+        metadataSigner = signer;
+        metadataSignerV16 = signerV16;
+    }
+
+    function seedMetadata(bytes32 appKey, Metadata calldata m, uint64 version) external {
+        LegacyMetadataRecord storage rec = meta[appKey];
+        rec.version = version;
+        rec.decimals = m.decimals;
+        rec.imageHash = m.imageHash;
+        rec.name = m.name;
+        rec.symbol = m.symbol;
+        rec.description = m.description;
+        rec.url = m.url;
+        rec.image = m.image;
+    }
+
+    function _authorizeUpgrade(address) internal view override {
+        if (msg.sender != admin) revert ICharmsErrors.NotAdmin();
     }
 }
 
@@ -394,41 +439,73 @@ contract UpgradeTest is CharmsTestBase {
     function test_preUpgradeMetadataAllowsAdminSetMetadataAndKeepsDecimalsFrozen() public {
         App memory coin = _app(T, "pre-upgrade");
         Metadata memory metadata = _metadata();
+        metadata.description =
+            "A pre-upgrade description longer than thirty-one bytes to exercise multi-slot storage.";
         (, uint256 signerKey) = makeAddrAndKey("metadataSigner");
         assertEq(vm.addr(signerKey), metadataSigner);
 
-        bytes memory oldSig = _signMetadata(signerKey, coin, metadata, 5);
-        charms.setMetadata(coin, metadata, 5, oldSig);
-        CharmToken token = CharmToken(charms.ensureToken(coin));
+        (CharmsInitializer initializer, address predicted) = _beginBoot();
+        CharmToken tokenImpl = new CharmToken(ICharmsLedger(predicted));
+        PreAdminMetadataImpl preAdmin =
+            new PreAdminMetadataImpl(address(tokenImpl), metadataSigner, metadataSignerV16);
+        Charms upgraded = _finishBoot(initializer, predicted, address(preAdmin));
 
-        _upgradeToV16();
+        bytes32 appKey = _key(coin);
+        PreAdminMetadataImpl(address(upgraded)).seedMetadata(appKey, metadata, 5);
 
-        assertEq(charms.metadataVersion(coin), 5);
-        assertEq(charms.adminMetadataVersion(coin), 0);
+        uint256 recordSlot = uint256(keccak256(abi.encode(appKey, uint256(11))));
+        assertEq(
+            vm.load(address(upgraded), bytes32(recordSlot)),
+            bytes32(uint256(5) | (uint256(8) << 64))
+        );
+        assertEq(vm.load(address(upgraded), bytes32(recordSlot + 7)), bytes32(0));
+
+        Charms next = new Charms(
+            new CharmsApply(16, ethVerifierPubkey),
+            address(tokenImpl),
+            metadataSigner,
+            metadataSignerV16
+        );
+        vm.prank(admin);
+        upgraded.upgradeToAndCall(address(next), "");
+
+        CharmToken token = CharmToken(upgraded.ensureToken(coin));
+        assertEq(upgraded.metadataVersion(coin), 5);
+        assertEq(upgraded.adminMetadataVersion(coin), 0);
+        assertEq(token.name(), "Example");
+        assertEq(token.symbol(), "EX");
         assertEq(token.decimals(), 8);
+        assertEq(token.contractURI(), _uri(metadata));
+        assertEq(vm.load(address(upgraded), bytes32(recordSlot + 1)), metadata.imageHash);
 
-        Metadata memory wrongDecimals = _metadata();
+        Metadata memory wrongDecimals = metadata;
         wrongDecimals.decimals = 6;
         vm.prank(admin);
         vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
-        charms.adminSetMetadata(coin, wrongDecimals, 1);
+        upgraded.adminSetMetadata(coin, wrongDecimals, 1);
 
-        metadata.name = "Admin Corrected";
+        Metadata memory updated = _metadata();
+        updated.name = "Admin Corrected";
+        updated.imageHash = bytes32(uint256(2));
         vm.prank(admin);
-        charms.adminSetMetadata(coin, metadata, 1);
+        upgraded.adminSetMetadata(coin, updated, 1);
         assertEq(token.name(), "Admin Corrected");
         assertEq(token.decimals(), 8);
-        assertEq(charms.adminMetadataVersion(coin), 1);
-        assertEq(charms.metadataVersion(coin), 5);
+        assertEq(token.contractURI(), _uri(updated));
+        assertEq(vm.load(address(upgraded), bytes32(recordSlot + 1)), updated.imageHash);
+        assertEq(upgraded.adminMetadataVersion(coin), 1);
+        assertEq(upgraded.metadataVersion(coin), 5);
 
+        bytes memory oldSig = _signMetadata(signerKey, coin, metadata, 5);
         vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
-        charms.setMetadata(coin, _metadata(), 5, oldSig);
+        upgraded.setMetadata(coin, metadata, 5, oldSig);
 
-        metadata.name = "Signed Six";
-        charms.setMetadata(coin, metadata, 6, _signMetadata(signerKey, coin, metadata, 6));
+        updated.name = "Signed Six";
+        upgraded.setMetadata(coin, updated, 6, _signMetadata(signerKey, coin, updated, 6));
         assertEq(token.name(), "Signed Six");
-        assertEq(charms.metadataVersion(coin), 6);
-        assertEq(charms.adminMetadataVersion(coin), 1);
+        assertEq(token.contractURI(), _uri(updated));
+        assertEq(upgraded.metadataVersion(coin), 6);
+        assertEq(upgraded.adminMetadataVersion(coin), 1);
     }
 
     function test_upgradeRejectsAReportedZeroSigner() public {
@@ -493,6 +570,10 @@ contract UpgradeTest is CharmsTestBase {
             image: "ipfs://bafyexample",
             imageHash: bytes32(uint256(1))
         });
+    }
+
+    function _uri(Metadata memory m) internal pure returns (string memory) {
+        return CharmsMetadata.uri(m.name, m.symbol, m.decimals, m.description, m.image, m.url);
     }
 
     function _signMetadata(uint256 key, App memory app, Metadata memory metadata, uint64 version)

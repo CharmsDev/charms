@@ -547,7 +547,7 @@ LEGACY_SIGNER=$(cast call "$PROXY" 'metadataSigner()(address)' --rpc-url "$RPC_U
 METADATA_SIGNER_V16=$(cast call "$PROXY" 'metadataSignerV16()(bytes32)' --rpc-url "$RPC_URL")
 CURRENT_APPLY=$(cast call "$PROXY" 'APPLY()(address)' --rpc-url "$RPC_URL")
 test "$(printf '%s' "$CURRENT_APPLY" | tr '[:upper:]' '[:lower:]')" = \
-	"$(printf '%s' "$APPLY" | tr '[:upper:]' '[:lower:]')"
+	"$(printf '%s' "$APPLY" | tr '[:upper:]' '[:lower:]')" || exit 1
 ETH_VERIFIER_PUBKEY=$(cast call "$APPLY" 'ETH_VERIFIER_PUBKEY()(bytes32)' --rpc-url "$RPC_URL")
 
 forge create src/Charms.sol:Charms --rpc-url "$RPC_URL" --account <admin> --broadcast \
@@ -561,7 +561,7 @@ forge script script/Deploy.s.sol --rpc-url "$RPC_URL" \
 cd ..
 ```
 
-`upgradeToAndCall` reverts unless the caller is the proxy admin and the new implementation reports the current `tokenImplementation`, a non-zero `metadataSigner`, and a non-zero `metadataSignerV16`. `Deploy.check` reverts unless the proxy still reports `ADMIN`, `LEGACY_SIGNER`, `ETH_VERIFIER_PUBKEY`, `METADATA_SIGNER_V16`, and spell version 16.
+`upgradeToAndCall` reverts unless the caller is the proxy admin and the new implementation reports a `tokenImplementation` with code whose `charms()` points to this proxy, a non-zero `metadataSigner`, and a non-zero `metadataSignerV16`. It does not require `tokenImplementation` to equal the current address. `Deploy.check` reverts unless the proxy still reports `ADMIN`, `LEGACY_SIGNER`, `ETH_VERIFIER_PUBKEY`, `METADATA_SIGNER_V16`, and spell version 16.
 
 After the upgrade, the proxy admin can publish or update metadata for a non-vault tag-`t` app without a metadata signature by calling `adminSetMetadata` through `ethereum/script/SetMetadata.s.sol`. Pass a `<version>` greater than `adminMetadataVersion(app)`. Start at `1` when the app has no prior admin publication:
 
