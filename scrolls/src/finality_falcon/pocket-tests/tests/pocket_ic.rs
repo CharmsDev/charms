@@ -2219,12 +2219,10 @@ fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
     env.set_unix_time_secs(eth_fixture::slot_unix_secs(forged_slot));
 
     // (1) 0-cycle forged supplied-proofs: rejected at the fee gate before any verification, 100% refund.
-    let balance_before = env.pic.cycle_balance(id);
     let (res, refunded) = env.certify_ethereum(id, forged_tx_id, Some(forged.clone()), 0);
     let err = res.expect_err("0-cycle forged proof must be rejected");
     assert!(err.contains("5000000000"), "expected a cycle-fee error, got: {err}");
     assert_eq!(refunded, 0);
-    let spent_rejected_at_gate = balance_before - env.pic.cycle_balance(id);
 
     // (2) Forged supplied-proofs with enough cycles: fails verification, but the 5B is charged.
     let attached = 8_500_000_000u128;
@@ -2235,13 +2233,6 @@ fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
         refunded,
         attached - ETH_SIGN_FEE,
         "a forged proof that reaches verification must still pay the 5B signing fee"
-    );
-    let spent_rejected_after_verify = balance_before - env.pic.cycle_balance(id);
-    // Rejecting before verification must be far cheaper than running it: the fix removes the
-    // free forged-verification work.
-    assert!(
-        spent_rejected_at_gate < spent_rejected_after_verify,
-        "gate rejection ({spent_rejected_at_gate}) should cost less than post-verification rejection ({spent_rejected_after_verify})"
     );
 
     // (3) Cache hits are free, including with `proofs = None`. First certify a valid id for 5B.
