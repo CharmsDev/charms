@@ -56,6 +56,12 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
         uint64 amount;
     }
 
+    /// @dev Loops over the five string slots (`rec.slot + 2..6`) so the IR optimizer emits one
+    /// string-storage writer instead of inlining five copies into each metadata entrypoint.
+    struct StringSlot {
+        string value;
+    }
+
     constructor(
         CharmsApply applier,
         address tokenImplementation_,
@@ -195,7 +201,7 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
             deployed := create2(0, add(init, 32), mload(init), key)
         }
         assert(deployed == token);
-        if (meta[key].version != 0) ICharmTokenHooks(token).emitContractURIUpdated();
+        if (_isMetadataPublished(meta[key])) ICharmTokenHooks(token).emitContractURIUpdated();
     }
 
     function tokenAddress(App calldata app) external view returns (address) {
@@ -260,23 +266,23 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
     }
 
     function symbol(App calldata app) external view returns (string memory) {
-        bytes32 key = _tokenKey(app);
-        if (meta[key].version == 0) return "CHARM";
-        return meta[key].symbol;
+        MetadataRecord storage rec = meta[_tokenKey(app)];
+        if (!_isMetadataPublished(rec)) return "CHARM";
+        return rec.symbol;
     }
 
     function decimals(App calldata app) external view returns (uint8) {
-        bytes32 key = _tokenKey(app);
-        if (meta[key].version == 0) return 0;
-        return meta[key].decimals;
+        MetadataRecord storage rec = meta[_tokenKey(app)];
+        if (!_isMetadataPublished(rec)) return 0;
+        return rec.decimals;
     }
 
     function contractURI(App calldata app) external view returns (string memory) {
-        bytes32 key = _tokenKey(app);
-        MetadataRecord storage rec = meta[key];
+        MetadataRecord storage rec = meta[_tokenKey(app)];
+        bool published = _isMetadataPublished(rec);
         string memory displayName = bytes(rec.name).length == 0 ? "Charm" : rec.name;
-        string memory displaySymbol = rec.version == 0 ? "CHARM" : rec.symbol;
-        uint8 displayDecimals = rec.version == 0 ? 0 : rec.decimals;
+        string memory displaySymbol = published ? rec.symbol : "CHARM";
+        uint8 displayDecimals = published ? rec.decimals : 0;
         return CharmsMetadata.uri(
             displayName, displaySymbol, displayDecimals, rec.description, rec.image, rec.url
         );
@@ -286,40 +292,34 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
         return meta[_tokenKey(app)].version;
     }
 
+    function adminMetadataVersion(App calldata app) external view returns (uint64) {
+        return meta[_tokenKey(app)].adminVersion;
+    }
+
     function setMetadata(
         App calldata app,
         Metadata calldata metadata,
         uint64 version,
         bytes calldata sig
     ) external nonReentrant {
-        if (app.tag != TAG_T) revert NotTokenTag();
-        if (app.vk == VAULT_VK) revert NotToken();
-        CharmsMetadata.check(metadata);
-        bytes32 key = appKey(app);
+        bytes32 key = _tokenKey(app);
         MetadataRecord storage rec = meta[key];
-        if (version <= rec.version) revert StaleMetadataVersion();
-        if (rec.version != 0 && metadata.decimals != rec.decimals) revert DecimalsFrozen();
-        bytes32 metadataHash = MetadataHash.digest(
-            metadata.name,
-            metadata.symbol,
-            metadata.decimals,
-            metadata.description,
-            metadata.url,
-            metadata.image,
-            metadata.imageHash
-        );
+        bytes32 metadataHash = _validateMetadata(rec, metadata, version, rec.version);
         _checkMetadataSignature(key, version, metadataHash, sig);
         rec.version = version;
-        rec.decimals = metadata.decimals;
-        rec.imageHash = metadata.imageHash;
-        rec.name = metadata.name;
-        rec.symbol = metadata.symbol;
-        rec.description = metadata.description;
-        rec.url = metadata.url;
-        rec.image = metadata.image;
-        emit MetadataSet(key, version, metadataHash);
-        address token = _tokenAddress(app);
-        if (token.code.length != 0) ICharmTokenHooks(token).emitContractURIUpdated();
+        _commitMetadata(rec, app, key, metadata, version, metadataHash);
+    }
+
+    function adminSetMetadata(App calldata app, Metadata calldata metadata, uint64 version)
+        external
+        nonReentrant
+    {
+        if (msg.sender != admin) revert NotAdmin();
+        bytes32 key = _tokenKey(app);
+        MetadataRecord storage rec = meta[key];
+        bytes32 metadataHash = _validateMetadata(rec, metadata, version, rec.adminVersion);
+        rec.adminVersion = version;
+        _commitMetadata(rec, app, key, metadata, version, metadataHash);
     }
 
     function _transferSpell(Transfer memory request) private view returns (Spell memory s) {
@@ -581,6 +581,60 @@ contract Charms is CharmsAuth, ICharms, ICharmsLedger, ReentrancyGuardTransient 
         (bool ok, bytes memory data) =
             next.staticcall(abi.encodeCall(ICharms.metadataSignerV16, ()));
         if (!ok || data.length != 32 || bytes32(data) == 0) revert ZeroMetadataSigner();
+    }
+
+    function _isMetadataPublished(MetadataRecord storage rec) private view returns (bool) {
+        return rec.version != 0 || rec.adminVersion != 0;
+    }
+
+    function _validateMetadata(
+        MetadataRecord storage rec,
+        Metadata calldata metadata,
+        uint64 version,
+        uint64 current
+    ) private view returns (bytes32) {
+        CharmsMetadata.check(metadata);
+        if (version <= current) revert StaleMetadataVersion();
+        if (_isMetadataPublished(rec) && metadata.decimals != rec.decimals) {
+            revert DecimalsFrozen();
+        }
+        return MetadataHash.digest(
+            metadata.name,
+            metadata.symbol,
+            metadata.decimals,
+            metadata.description,
+            metadata.url,
+            metadata.image,
+            metadata.imageHash
+        );
+    }
+
+    function _commitMetadata(
+        MetadataRecord storage rec,
+        App calldata app,
+        bytes32 key,
+        Metadata calldata metadata,
+        uint64 version,
+        bytes32 metadataHash
+    ) private {
+        rec.decimals = metadata.decimals;
+        rec.imageHash = metadata.imageHash;
+        string[5] memory fields =
+            [metadata.name, metadata.symbol, metadata.description, metadata.url, metadata.image];
+        uint256 base;
+        assembly ("memory-safe") {
+            base := add(rec.slot, 2)
+        }
+        for (uint256 i; i < 5; ++i) {
+            StringSlot storage s;
+            assembly ("memory-safe") {
+                s.slot := add(base, i)
+            }
+            s.value = fields[i];
+        }
+        emit MetadataSet(key, version, metadataHash);
+        address token = _tokenAddress(app);
+        if (token.code.length != 0) ICharmTokenHooks(token).emitContractURIUpdated();
     }
 
     /// @dev Each signer is held to its own version range, so the stored version orders both.

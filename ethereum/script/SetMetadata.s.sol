@@ -57,6 +57,13 @@ contract SetMetadata is Script, ICharmsTypes {
         vm.stopBroadcast();
     }
 
+    function runAdmin(string memory path, address charms, uint64 version) external {
+        (App memory app, Metadata memory metadata) = load(path);
+        vm.startBroadcast();
+        Charms(payable(charms)).adminSetMetadata(app, metadata, version);
+        vm.stopBroadcast();
+    }
+
     function tokenList(
         uint256 chainId,
         address token,

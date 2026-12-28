@@ -37,6 +37,7 @@ contract MetadataTest is CharmsTestBase {
         assertEq(token.decimals(), 0);
         assertEq(token.contractURI(), DEFAULT_URI);
         assertEq(charms.metadataVersion(_app(T, "coin")), 0);
+        assertEq(charms.adminMetadataVersion(_app(T, "coin")), 0);
     }
 
     function test_setMetadataPublishesFieldsAndContractUri() public {
@@ -609,6 +610,393 @@ contract MetadataTest is CharmsTestBase {
             coin, metadata, proven, bytes.concat(_signV16(coin, metadata, proven), hex"1b")
         );
         assertEq(charms.metadataVersion(coin), 0);
+    }
+
+    function test_adminSetMetadataPublishesFieldsAndContractUri() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        bytes32 hash = _metadataHash(metadata);
+        CharmToken token = CharmToken(charms.ensureToken(coin));
+
+        vm.expectEmit(true, false, false, true, address(charms));
+        emit ICharms.MetadataSet(_key(coin), 1, hash);
+        vm.expectEmit(false, false, false, false, address(token));
+        emit ICharmToken.ContractURIUpdated();
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 1);
+
+        assertEq(token.name(), "Example");
+        assertEq(token.symbol(), "EX");
+        assertEq(token.decimals(), 8);
+        assertEq(token.contractURI(), EXAMPLE_URI);
+        assertEq(charms.adminMetadataVersion(coin), 1);
+        assertEq(charms.metadataVersion(coin), 0);
+        assertEq(charms.name(coin), "Example");
+        assertEq(charms.symbol(coin), "EX");
+        assertEq(charms.decimals(coin), 8);
+        assertEq(charms.contractURI(coin), EXAMPLE_URI);
+    }
+
+    function test_adminSetMetadataBeforeEnsureTokenEmitsOnDeploy() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        bytes32 hash = _metadataHash(metadata);
+
+        vm.recordLogs();
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 1);
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 metaTopic = keccak256("MetadataSet(bytes32,uint64,bytes32)");
+        bytes32 uriTopic = keccak256("ContractURIUpdated()");
+        uint256 metaLogs;
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(logs[i].topics[0] != uriTopic);
+            if (logs[i].topics[0] != metaTopic) continue;
+            assertEq(logs[i].emitter, address(charms));
+            assertEq(logs[i].topics[1], _key(coin));
+            (uint64 version, bytes32 got) = abi.decode(logs[i].data, (uint64, bytes32));
+            assertEq(version, 1);
+            assertEq(got, hash);
+            ++metaLogs;
+        }
+        assertEq(metaLogs, 1);
+        assertEq(charms.tokenAddress(coin).code.length, 0);
+        assertEq(charms.adminMetadataVersion(coin), 1);
+        assertEq(charms.metadataVersion(coin), 0);
+        assertEq(charms.symbol(coin), "EX");
+        assertEq(charms.decimals(coin), 8);
+        assertEq(charms.contractURI(coin), EXAMPLE_URI);
+
+        address token = charms.tokenAddress(coin);
+        vm.expectEmit(false, false, false, false, token);
+        emit ICharmToken.ContractURIUpdated();
+        assertEq(charms.ensureToken(coin), token);
+        assertEq(CharmToken(token).name(), "Example");
+        assertEq(CharmToken(token).symbol(), "EX");
+        assertEq(CharmToken(token).decimals(), 8);
+        assertEq(CharmToken(token).contractURI(), EXAMPLE_URI);
+    }
+
+    function test_nonAdminCannotCallAdminSetMetadata() public {
+        App memory coin = _app(T, "coin");
+        App memory vault = App(T, keccak256("vault"), VAULT_VK);
+        App memory nft = _app(N, "nft");
+        Metadata memory valid = _example();
+        Metadata memory bad = _example();
+        bad.symbol = "";
+
+        address caller = makeAddr("not-admin");
+        vm.startPrank(caller);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        charms.adminSetMetadata(coin, valid, 1);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        charms.adminSetMetadata(vault, valid, 1);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        charms.adminSetMetadata(nft, valid, 1);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        charms.adminSetMetadata(coin, bad, 1);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        charms.adminSetMetadata(coin, valid, 0);
+        vm.stopPrank();
+
+        assertEq(charms.adminMetadataVersion(coin), 0);
+        assertEq(charms.metadataVersion(coin), 0);
+        assertEq(charms.name(coin), "Charm");
+        assertEq(charms.symbol(coin), "CHARM");
+        assertEq(charms.decimals(coin), 0);
+
+        bytes32 implSlot = bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
+        Charms impl = Charms(payable(address(uint160(uint256(vm.load(address(charms), implSlot))))));
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        impl.adminSetMetadata(coin, valid, 1);
+        vm.prank(caller);
+        vm.expectRevert(ICharmsErrors.NotAdmin.selector);
+        impl.adminSetMetadata(coin, valid, 1);
+    }
+
+    function test_adminRejectsVaultOtherTagsAndInvalidFields() public {
+        Metadata memory metadata = _example();
+        App memory vault = App(T, keccak256("vault"), VAULT_VK);
+        App memory nft = _app(N, "nft");
+        App memory coin = _app(T, "coin");
+
+        vm.expectRevert(ICharmsErrors.NotToken.selector);
+        charms.adminMetadataVersion(vault);
+        vm.expectRevert(ICharmsErrors.NotTokenTag.selector);
+        charms.adminMetadataVersion(nft);
+
+        vm.startPrank(admin);
+        vm.expectRevert(ICharmsErrors.NotToken.selector);
+        charms.adminSetMetadata(vault, metadata, 1);
+        vm.expectRevert(ICharmsErrors.NotTokenTag.selector);
+        charms.adminSetMetadata(nft, metadata, 1);
+
+        metadata.symbol = "";
+        vm.expectRevert(ICharmsErrors.InvalidMetadata.selector);
+        charms.adminSetMetadata(coin, metadata, 1);
+
+        metadata = _example();
+        metadata.imageHash = bytes32(0);
+        vm.expectRevert(ICharmsErrors.InvalidMetadata.selector);
+        charms.adminSetMetadata(coin, metadata, 1);
+
+        metadata = _example();
+        metadata.url = "http://example.com";
+        vm.expectRevert(ICharmsErrors.InvalidMetadata.selector);
+        charms.adminSetMetadata(coin, metadata, 1);
+        vm.stopPrank();
+
+        assertEq(charms.adminMetadataVersion(coin), 0);
+    }
+
+    function test_adminVersionMustStrictlyIncrease() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+
+        vm.startPrank(admin);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.adminSetMetadata(coin, metadata, 0);
+
+        charms.adminSetMetadata(coin, metadata, 1);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.adminSetMetadata(coin, metadata, 1);
+
+        metadata.name = "Long Name Exceeding Thirty Two Bytes For Multi Slot Storage";
+        metadata.description =
+            "Long description that spans multiple storage slots so shrinking it later clears trailing slots.";
+        charms.adminSetMetadata(coin, metadata, 4);
+        assertEq(charms.adminMetadataVersion(coin), 4);
+        assertEq(charms.name(coin), metadata.name);
+
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.adminSetMetadata(coin, metadata, 3);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.adminSetMetadata(coin, metadata, 4);
+
+        metadata.name = "Short";
+        metadata.description = "Trimmed.";
+        charms.adminSetMetadata(coin, metadata, 5);
+        vm.stopPrank();
+
+        assertEq(charms.adminMetadataVersion(coin), 5);
+        assertEq(charms.name(coin), "Short");
+        assertEq(_stringField(_json(charms.contractURI(coin)), "description"), "Trimmed.");
+    }
+
+    function test_decimalsFrozenAcrossAdminAndSignedPaths() public {
+        App memory first = _app(T, "admin-first");
+        Metadata memory metadata = _example();
+        metadata.decimals = 0;
+
+        vm.prank(admin);
+        charms.adminSetMetadata(first, metadata, 1);
+        CharmToken firstToken = CharmToken(charms.ensureToken(first));
+        assertEq(firstToken.decimals(), 0);
+
+        Metadata memory changed = _example();
+        changed.decimals = 8;
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
+        charms.adminSetMetadata(first, changed, 2);
+
+        bytes memory legacyChangedSig = _sign(first, changed, 1);
+        vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
+        charms.setMetadata(first, changed, 1, legacyChangedSig);
+
+        uint64 proven = V16 + 900_000;
+        bytes memory v16ChangedSig = _signV16(first, changed, proven);
+        vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
+        charms.setMetadata(first, changed, proven, v16ChangedSig);
+
+        metadata.name = "Zero Admin";
+        vm.prank(admin);
+        charms.adminSetMetadata(first, metadata, 2);
+        assertEq(firstToken.name(), "Zero Admin");
+        assertEq(firstToken.decimals(), 0);
+
+        metadata.name = "Zero Legacy";
+        charms.setMetadata(first, metadata, 1, _sign(first, metadata, 1));
+        assertEq(firstToken.name(), "Zero Legacy");
+        assertEq(firstToken.decimals(), 0);
+
+        metadata.name = "Zero V16";
+        charms.setMetadata(first, metadata, proven, _signV16(first, metadata, proven));
+        assertEq(firstToken.name(), "Zero V16");
+        assertEq(firstToken.decimals(), 0);
+
+        App memory second = _app(T, "signed-first");
+        Metadata memory signedMeta = _example();
+        charms.setMetadata(second, signedMeta, 1, _sign(second, signedMeta, 1));
+
+        Metadata memory wrongDec = _example();
+        wrongDec.decimals = 6;
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
+        charms.adminSetMetadata(second, wrongDec, 1);
+        assertEq(charms.adminMetadataVersion(second), 0);
+
+        signedMeta.name = "Admin After Signed";
+        vm.prank(admin);
+        charms.adminSetMetadata(second, signedMeta, 1);
+        assertEq(charms.name(second), "Admin After Signed");
+        assertEq(charms.decimals(second), 8);
+    }
+
+    function test_adminCeilingDoesNotBlockLegacyOrV16SignedPaths() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, type(uint64).max);
+        assertEq(charms.adminMetadataVersion(coin), type(uint64).max);
+        assertEq(charms.metadataVersion(coin), 0);
+
+        metadata.name = "Legacy One";
+        charms.setMetadata(coin, metadata, 1, _sign(coin, metadata, 1));
+        assertEq(charms.metadataVersion(coin), 1);
+        assertEq(charms.name(coin), "Legacy One");
+
+        uint64 ts = 1_767_225_600;
+        metadata.name = "Legacy Time";
+        charms.setMetadata(coin, metadata, ts, _sign(coin, metadata, ts));
+        assertEq(charms.metadataVersion(coin), ts);
+        assertEq(charms.name(coin), "Legacy Time");
+
+        uint64 proven = V16 + 900_000;
+        metadata.name = "Proven V16";
+        charms.setMetadata(coin, metadata, proven, _signV16(coin, metadata, proven));
+        assertEq(charms.metadataVersion(coin), proven);
+        assertEq(charms.adminMetadataVersion(coin), type(uint64).max);
+        assertEq(charms.name(coin), "Proven V16");
+    }
+
+    function test_legacyAdminAndV16VersionSequencesStayIndependent() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        uint64 ts = 1_767_225_600;
+
+        bytes memory legacySig = _sign(coin, metadata, ts);
+        charms.setMetadata(coin, metadata, ts, legacySig);
+
+        metadata.name = "Admin 1";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 1);
+        assertEq(charms.metadataVersion(coin), ts);
+        assertEq(charms.adminMetadataVersion(coin), 1);
+
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, _example(), ts, legacySig);
+
+        metadata.name = "Legacy 2";
+        charms.setMetadata(coin, metadata, ts + 1, _sign(coin, metadata, ts + 1));
+        assertEq(charms.metadataVersion(coin), ts + 1);
+
+        uint64 proven = V16 + 900_000;
+        metadata.name = "V16 H";
+        bytes memory v16Sig = _signV16(coin, metadata, proven);
+        charms.setMetadata(coin, metadata, proven, v16Sig);
+        assertEq(charms.metadataVersion(coin), proven);
+
+        metadata.name = "Admin 2";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 2);
+        assertEq(charms.adminMetadataVersion(coin), 2);
+        assertEq(charms.metadataVersion(coin), proven);
+
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, metadata, proven, v16Sig);
+
+        metadata.name = "V16 H+1";
+        charms.setMetadata(coin, metadata, proven + 1, _signV16(coin, metadata, proven + 1));
+        assertEq(charms.metadataVersion(coin), proven + 1);
+        assertEq(charms.name(coin), "V16 H+1");
+
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.adminSetMetadata(coin, metadata, 2);
+
+        metadata.name = "Admin 3";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 3);
+        assertEq(charms.adminMetadataVersion(coin), 3);
+        assertEq(charms.metadataVersion(coin), proven + 1);
+        assertEq(charms.name(coin), "Admin 3");
+    }
+
+    function test_v16SignedFollowedByAdminOneLeavesNextBlockAndAdminTwoClean() public {
+        App memory coin = _app(T, "v16-first");
+        Metadata memory metadata = _example();
+        uint64 proven = V16 + 900_000;
+
+        bytes memory v16Sig = _signV16(coin, metadata, proven);
+        charms.setMetadata(coin, metadata, proven, v16Sig);
+
+        metadata.name = "Admin One";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 1);
+        assertEq(charms.metadataVersion(coin), proven);
+        assertEq(charms.adminMetadataVersion(coin), 1);
+
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, _example(), proven, v16Sig);
+
+        metadata.name = "Next Block";
+        charms.setMetadata(coin, metadata, proven + 1, _signV16(coin, metadata, proven + 1));
+        assertEq(charms.metadataVersion(coin), proven + 1);
+        assertEq(charms.name(coin), "Next Block");
+
+        vm.prank(admin);
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.adminSetMetadata(coin, metadata, 1);
+
+        metadata.name = "Admin Two";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 2);
+        assertEq(charms.adminMetadataVersion(coin), 2);
+        assertEq(charms.name(coin), "Admin Two");
+    }
+
+    function test_adminVersionUsesSlotPlusSevenWithoutDisturbingBaseWords() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        charms.setMetadata(coin, metadata, 1, _sign(coin, metadata, 1));
+
+        bytes32 base = keccak256(abi.encode(_key(coin), uint256(11)));
+        assertEq(uint64(uint256(vm.load(address(charms), bytes32(uint256(base) + 7)))), 0);
+
+        metadata.name = "Admin Updated";
+        vm.prank(admin);
+        charms.adminSetMetadata(coin, metadata, 7);
+
+        uint256 packed = uint256(vm.load(address(charms), base));
+        assertEq(uint64(packed), 1);
+        assertEq(uint8(packed >> 64), 8);
+        assertEq(vm.load(address(charms), bytes32(uint256(base) + 1)), IMAGE_HASH);
+        assertEq(uint64(uint256(vm.load(address(charms), bytes32(uint256(base) + 7)))), 7);
+    }
+
+    function test_setMetadataRevertOrderStaysIntact() public {
+        App memory coin = _app(T, "coin");
+        Metadata memory metadata = _example();
+        charms.setMetadata(coin, metadata, 1, _sign(coin, metadata, 1));
+
+        Metadata memory bad = _example();
+        bad.symbol = "";
+        vm.expectRevert(ICharmsErrors.InvalidMetadata.selector);
+        charms.setMetadata(coin, bad, 0, "");
+
+        vm.expectRevert(ICharmsErrors.StaleMetadataVersion.selector);
+        charms.setMetadata(coin, metadata, 1, "");
+
+        Metadata memory wrongDec = _example();
+        wrongDec.decimals = 6;
+        vm.expectRevert(ICharmsErrors.DecimalsFrozen.selector);
+        charms.setMetadata(coin, wrongDec, 2, "");
+
+        vm.expectRevert(ICharmsErrors.InvalidMetadataSignature.selector);
+        charms.setMetadata(coin, metadata, 2, "");
     }
 
     function _expectInvalid(
