@@ -250,11 +250,11 @@ async fn certify_final(
     if let Some(signature) = cached_signature(&eth_tx_id) {
         return Ok(signature);
     }
-    admit_fetches(proofs.is_some())?;
-    // Take the signing fee before any verification, so a rejected proof still pays for the
-    // light-client and trie work it causes, like the sibling finality canisters. On the fetch
-    // path this is in addition to the fetch quote `admit_fetches` already accepted.
-    admit_signing_fee()?;
+    // Take the fetch quote (fetch path only) and the signing fee together, before any
+    // verification, so a rejected proof still pays for the light-client and trie work it causes,
+    // like the sibling finality canisters. The total is checked before either amount is accepted,
+    // so a call that cannot cover both keeps none of its cycles.
+    admit_fetches_and_signing_fee(proofs.is_some())?;
     let supplied_update = proofs
         .as_ref()
         .and_then(|proofs| proofs.updates.first().cloned());
@@ -576,20 +576,33 @@ fn finality_url() -> String {
     format!("{base}/eth/v1/beacon/light_client/finality_update")
 }
 
-fn admit_fetches(proofs_supplied: bool) -> Result<(), String> {
+/// Accept the proof-fetch quote and the [`SIGN_CYCLES_FEE`] from the caller in one step.
+///
+/// The fetch quote is taken only on the fetch path (`proofs = None`) with a set, fresh checkpoint;
+/// the signing fee is always taken. Both required amounts are summed and compared against the
+/// attached cycles before either is accepted, so an underfunded call is rejected without keeping
+/// any of its cycles. Charging before any verification mirrors the Bitcoin, Litecoin and Cardano
+/// finality canisters: a rejected proof still pays for the work it causes.
+fn admit_fetches_and_signing_fee(proofs_supplied: bool) -> Result<(), String> {
     let (set, fresh) = checkpoint_flags();
     let (available, quote) = if proofs_supplied || !set || !fresh {
         (0, 0)
     } else {
         (ic_cdk::api::msg_cycles_available(), fetch_quote())
     };
-    let Some(cycles) = light::admit_public_fetch(set, fresh, proofs_supplied, available, quote)?
-    else {
-        return Ok(());
-    };
-    let accepted = ic_cdk::api::msg_cycles_accept(cycles);
-    if accepted < cycles {
-        return Err("Input error: could not accept cycles for proof fetches".into());
+    let fetch_cycles =
+        light::admit_public_fetch(set, fresh, proofs_supplied, available, quote)?.unwrap_or(0);
+    let sign_cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
+    let required = fetch_cycles.saturating_add(sign_cycles);
+    let attached = ic_cdk::api::msg_cycles_available();
+    if attached < required {
+        return Err(format!(
+            "Input error: certification requires {required} cycles, attached {attached}"
+        ));
+    }
+    let accepted = ic_cdk::api::msg_cycles_accept(required);
+    if accepted < required {
+        return Err("Input error: could not accept cycles for certification".into());
     }
     Ok(())
 }
@@ -746,17 +759,6 @@ fn cached_signature(eth_tx_id: &[u8; 32]) -> Option<Vec<u8>> {
         let header = state.store.as_ref().map(light::finalized_beacon_root)?;
         state.signatures.get(eth_tx_id, &header)
     })
-}
-
-/// Accept [`SIGN_CYCLES_FEE`] from the caller. Called before any verification so a rejected proof
-/// still pays, matching the Bitcoin, Litecoin and Cardano finality canisters.
-fn admit_signing_fee() -> Result<(), String> {
-    let cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
-    let accepted = ic_cdk::api::msg_cycles_accept(cycles);
-    if accepted < cycles {
-        return Err("Input error: could not accept cycles for signing".into());
-    }
-    Ok(())
 }
 
 fn align_signatures(state: &mut Persisted) {

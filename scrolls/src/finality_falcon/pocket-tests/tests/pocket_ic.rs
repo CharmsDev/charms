@@ -2211,6 +2211,19 @@ fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
     env.eth_reset_checkpoint(id, eth_fixture::bootstrap_bytes(bootstrap_slot));
     env.provision_secret(id, &[0xe7; 32], [0x04; 32]);
 
+    // (0) `proofs = None` with cycles that cover neither the fetch quote plus the signing fee
+    // nor the fee alone: rejected at the combined budget gate before any fetch, with a full
+    // refund. The fee and the fetch quote are accepted together, so an underfunded fetch call
+    // keeps none of its cycles.
+    let underfunded_tx_id = [0x11u8; 32];
+    let (res, refunded) = env.certify_ethereum(id, underfunded_tx_id, None, ETH_SIGN_FEE);
+    let err = res.expect_err("an underfunded fetch call must be rejected");
+    assert!(err.contains("cycles"), "expected a cycle-budget error, got: {err}");
+    assert_eq!(
+        refunded, ETH_SIGN_FEE,
+        "a rejected fetch call must refund every attached cycle, keeping none"
+    );
+
     // A forged finality update: well-formed, 342-bit participation, but signed by a key the
     // bootstrapped sync committee does not hold, so it fails only at the BLS pairing.
     let forged_tx_id = [0x44u8; 32];
