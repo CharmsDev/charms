@@ -121,7 +121,15 @@ fn post_upgrade(config: Option<DeployConfig>) {
         persisted.chain = parse_config(config).unwrap_or_else(|e| ic_cdk::trap(&e));
     }
     let key_name_changed = before.chain.vetkd_key_name != persisted.chain.vetkd_key_name;
-    if key_name_changed {
+    // `certify_final` now returns a cached signature before `light::certify` re-checks the chain
+    // pins, so any pin that changes what a signature attests must invalidate the cache. `charms`
+    // is in the signed message; `implementation`, `proxy_code_hash` and `beam_source_slot` gate
+    // the storage proof. A `vetkd_key_name` change already clears it (the keypair changes too).
+    let verification_pins_changed = before.chain.charms != persisted.chain.charms
+        || before.chain.implementation != persisted.chain.implementation
+        || before.chain.proxy_code_hash != persisted.chain.proxy_code_hash
+        || before.chain.beam_source_slot != persisted.chain.beam_source_slot;
+    if key_name_changed || verification_pins_changed {
         persisted.signatures = light::SignatureCache::empty();
     }
     align_signatures(&mut persisted);
@@ -236,7 +244,17 @@ async fn certify_final(
         return Err("Input error: at most one light client update".into());
     }
     signer().require_signing_ready(&stable::EthHedgeStore)?;
+    // A signature already issued for this `eth_tx_id` under the current finalized header is
+    // returned before any fetch, verification or fee: the signed message does not depend on the
+    // header, and the cache only holds ids that already verified. Cache hits cost 0 cycles.
+    if let Some(signature) = cached_signature(&eth_tx_id) {
+        return Ok(signature);
+    }
     admit_fetches(proofs.is_some())?;
+    // Take the signing fee before any verification, so a rejected proof still pays for the
+    // light-client and trie work it causes, like the sibling finality canisters. On the fetch
+    // path this is in addition to the fetch quote `admit_fetches` already accepted.
+    admit_signing_fee()?;
     let supplied_update = proofs
         .as_ref()
         .and_then(|proofs| proofs.updates.first().cloned());
@@ -685,14 +703,11 @@ async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u
                 .map(light::finalized_beacon_root)
         })
         .ok_or_else(|| "Input error: checkpoint is not set".to_string())?;
+    // The signing fee is taken upfront in `certify_final`. This late cache check still catches a
+    // concurrent call that issued the same signature while this one was awaiting fetches.
     if let Some(signature) = STATE.with(|state| state.borrow().signatures.get(&eth_tx_id, &header))
     {
         return Ok(signature);
-    }
-    let cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
-    let accepted = ic_cdk::api::msg_cycles_accept(cycles);
-    if accepted < cycles {
-        return Err("Input error: could not accept cycles for signing".into());
     }
     let key_name = vetkd_key_name();
     let signature = signer()
@@ -720,6 +735,28 @@ async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u
     });
     commit(&before);
     Ok(signature)
+}
+
+/// The signature already issued for `eth_tx_id` under the store's current finalized beacon header,
+/// or `None`. Uses the same header as [`issue_signature`], so a hit is a signature over the exact
+/// same message.
+fn cached_signature(eth_tx_id: &[u8; 32]) -> Option<Vec<u8>> {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let header = state.store.as_ref().map(light::finalized_beacon_root)?;
+        state.signatures.get(eth_tx_id, &header)
+    })
+}
+
+/// Accept [`SIGN_CYCLES_FEE`] from the caller. Called before any verification so a rejected proof
+/// still pays, matching the Bitcoin, Litecoin and Cardano finality canisters.
+fn admit_signing_fee() -> Result<(), String> {
+    let cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
+    let accepted = ic_cdk::api::msg_cycles_accept(cycles);
+    if accepted < cycles {
+        return Err("Input error: could not accept cycles for signing".into());
+    }
+    Ok(())
 }
 
 fn align_signatures(state: &mut Persisted) {

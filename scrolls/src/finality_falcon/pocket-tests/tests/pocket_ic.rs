@@ -843,6 +843,19 @@ mod eth_fixture {
         beam_block: u64,
         finalized_block_number: u64,
     ) -> (u64, EthCertifyProofs) {
+        certify_proofs_signed_by(fin_slot, eth_tx_id, beam_block, finalized_block_number, COMMITTEE_SK)
+    }
+
+    /// Like [`certify_proofs`] but signs the sync aggregate with `committee_sk`. Any key other
+    /// than [`COMMITTEE_SK`] yields a structurally well-formed finality update that fails only at
+    /// the BLS pairing, i.e. a forged proof the light client rejects.
+    pub fn certify_proofs_signed_by(
+        fin_slot: u64,
+        eth_tx_id: &[u8; 32],
+        beam_block: u64,
+        finalized_block_number: u64,
+        committee_sk: u64,
+    ) -> (u64, EthCertifyProofs) {
         let (state_root, account_proof, storage_proofs) = exec_proofs(eth_tx_id, beam_block);
         let dummy = execution_payload(B256::ZERO, 1, B256::ZERO);
         let execution =
@@ -852,7 +865,7 @@ mod eth_fixture {
         let attested_slot = fin_slot + 1;
         let signature_slot = fin_slot + 2;
         let (attested, attested_bytes) = light_header(attested_slot, fin_state_root, &dummy);
-        let aggregate = aggregate_for(&attested, signature_slot, COMMITTEE_SK);
+        let aggregate = aggregate_for(&attested, signature_slot, committee_sk);
         let finality = encode_finality(
             &attested_bytes,
             &fin_bytes,
@@ -2183,6 +2196,71 @@ fn scrolls_ethereum_certify_final_pricing_signature_cache_and_heap_cache() {
     eprintln!(
         "[scrolls_ethereum] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
     );
+}
+
+/// `certify_final` takes the 5B signing fee upfront, before verifying supplied proofs, so a forged
+/// proof is either rejected at the cycle gate (0 cycles -> full refund, no verification) or pays the
+/// 5B when it fails verification (matching the Bitcoin/Litecoin/Cardano canisters). Cache hits for an
+/// already-certified id stay free, including when `proofs` is omitted (no fetch).
+#[test]
+fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
+    let env = TestEnv::new();
+    let bootstrap_slot = eth_fixture::aligned_bootstrap_slot(&env.pic);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(bootstrap_slot));
+    let id = env.install(FinalityCanister::Ethereum);
+    env.eth_reset_checkpoint(id, eth_fixture::bootstrap_bytes(bootstrap_slot));
+    env.provision_secret(id, &[0xe7; 32], [0x04; 32]);
+
+    // A forged finality update: well-formed, 342-bit participation, but signed by a key the
+    // bootstrapped sync committee does not hold, so it fails only at the BLS pairing.
+    let forged_tx_id = [0x44u8; 32];
+    let (forged_slot, forged) =
+        eth_fixture::certify_proofs_signed_by(bootstrap_slot + 32, &forged_tx_id, 100, 150, 99);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(forged_slot));
+
+    // (1) 0-cycle forged supplied-proofs: rejected at the fee gate before any verification, 100% refund.
+    let balance_before = env.pic.cycle_balance(id);
+    let (res, refunded) = env.certify_ethereum(id, forged_tx_id, Some(forged.clone()), 0);
+    let err = res.expect_err("0-cycle forged proof must be rejected");
+    assert!(err.contains("5000000000"), "expected a cycle-fee error, got: {err}");
+    assert_eq!(refunded, 0);
+    let spent_rejected_at_gate = balance_before - env.pic.cycle_balance(id);
+
+    // (2) Forged supplied-proofs with enough cycles: fails verification, but the 5B is charged.
+    let attached = 8_500_000_000u128;
+    let (res, refunded) = env.certify_ethereum(id, forged_tx_id, Some(forged), attached);
+    let err = res.expect_err("forged proof must fail verification");
+    assert!(!err.contains("5000000000"), "should fail at verification, not the fee gate: {err}");
+    assert_eq!(
+        refunded,
+        attached - ETH_SIGN_FEE,
+        "a forged proof that reaches verification must still pay the 5B signing fee"
+    );
+    let spent_rejected_after_verify = balance_before - env.pic.cycle_balance(id);
+    // Rejecting before verification must be far cheaper than running it: the fix removes the
+    // free forged-verification work.
+    assert!(
+        spent_rejected_at_gate < spent_rejected_after_verify,
+        "gate rejection ({spent_rejected_at_gate}) should cost less than post-verification rejection ({spent_rejected_after_verify})"
+    );
+
+    // (3) Cache hits are free, including with `proofs = None`. First certify a valid id for 5B.
+    let good_tx_id = [0x55u8; 32];
+    let (good_slot, good) = eth_fixture::certify_proofs(bootstrap_slot + 64, &good_tx_id, 100, 150);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(good_slot));
+    let (res, refunded) = env.certify_ethereum(id, good_tx_id, Some(good.clone()), ETH_SIGN_FEE);
+    let sig = res.expect("valid proof certifies");
+    assert_eq!(refunded, 0);
+
+    // Replay with 0 cycles and supplied proofs: cached, free.
+    let (res, refunded) = env.certify_ethereum(id, good_tx_id, Some(good), 0);
+    assert_eq!(res.expect("cached replay with proofs succeeds"), sig);
+    assert_eq!(refunded, 0);
+
+    // Replay with 0 cycles and NO proofs: still a cache hit, returned before any fetch, free.
+    let (res, refunded) = env.certify_ethereum(id, good_tx_id, None, 0);
+    assert_eq!(res.expect("cached replay without proofs succeeds"), sig);
+    assert_eq!(refunded, 0);
 }
 
 fn retry_if_deriving<T>(
