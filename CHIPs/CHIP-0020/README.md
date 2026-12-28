@@ -289,14 +289,18 @@ interface ICharms {
     function metadataSigner() external view returns (address);
 
     /// @notice Accepted publication from `setMetadata` or `adminSetMetadata`.
-    /// @dev Indexers read `appKey`, `version`, and `metadataHash`. Order logs by
-    /// Ethereum block and log index rather than comparing `version` across paths.
+    /// @dev Does not indicate which path wrote the record, and the signed and admin
+    /// version sequences are unrelated. Indexers must order publications by block
+    /// number and log index, never by `version`.
     event MetadataSet(bytes32 indexed appKey, uint64 version, bytes32 metadataHash);
 
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app.
     /// @dev Anyone may call. `version` is the Bitcoin block time `sign_metadata`
-    /// returned. It must exceed `metadataVersion(app)`. The first accepted call by
-    /// either `setMetadata` or `adminSetMetadata` freezes `decimals`.
+    /// returned. It must exceed `metadataVersion(app)`. Precedence between signed
+    /// and admin updates is last writer wins: a later signed record can overwrite
+    /// an admin correction, and a later admin record can overwrite a signed record.
+    /// The first accepted call by either `setMetadata` or `adminSetMetadata`
+    /// freezes `decimals`.
     function setMetadata(
         ICharmsTypes.App calldata app,
         ICharmsTypes.Metadata calldata metadata,
@@ -307,9 +311,13 @@ interface ICharms {
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app as the
     /// proxy admin without a signature.
     /// @dev Only `admin` may call (`NotAdmin` otherwise). `version` must exceed
-    /// `adminMetadataVersion(app)`. Uses the same tag, non-vault, field validation,
-    /// and `decimals` freeze rules as `setMetadata`. Writes `meta[appKey]` and emits
-    /// `MetadataSet`, plus `ContractURIUpdated` on a deployed clone.
+    /// `adminMetadataVersion(app)` and is independent of `metadataVersion(app)`.
+    /// Precedence with `setMetadata` is last writer wins: a later admin record can
+    /// overwrite a signed record, and a later signed record with
+    /// `version > metadataVersion(app)` can overwrite an admin correction. Uses the
+    /// same tag, non-vault, field validation, and `decimals` freeze rules as
+    /// `setMetadata`. Writes `meta[appKey]` and emits `MetadataSet`, plus
+    /// `ContractURIUpdated` on a deployed clone.
     function adminSetMetadata(
         ICharmsTypes.App calldata app,
         ICharmsTypes.Metadata calldata metadata,
@@ -992,11 +1000,13 @@ Signed and admin publications keep independent version watermarks so neither pat
 
 An admin publication at any `uint64` version never blocks a later legacy or v16 signed update. A signed publication, including a v16 version at `(1 << 63) + height`, never blocks a later admin update. Replaying a prior or equal version on either path still reverts with `StaleMetadataVersion`.
 
+Precedence between the signed and admin paths is last writer wins. Because each path uses its own version counter, a later signed record with `version > metadataVersion(app)` can overwrite an admin correction, and a later admin record with `version > adminMetadataVersion(app)` can overwrite a signed record (while `decimals` stays frozen).
+
 `ethereum/script/SetMetadata.s.sol` exposes `runAdmin(string path, address charms, uint64 version)` alongside the signed `run` entry point.
 
 ### Events and the clone
 
-Every accepted `setMetadata` or `adminSetMetadata` call emits `MetadataSet(appKey, version, metadataHash)` from the proxy.
+Every accepted `setMetadata` or `adminSetMetadata` call emits `MetadataSet(appKey, version, metadataHash)` from the proxy. `MetadataSet` does not indicate which path wrote the record, and the signed and admin version sequences are unrelated. Indexers must order publications by block number and log index, never by `version`.
 
 `ContractURIUpdated()` has no arguments. The clone emits it. The clone's address is the ERC-20 address. When `setMetadata` or `adminSetMetadata` succeeds and the clone's code size is nonzero, the proxy calls `emitContractURIUpdated` on that clone. The clone requires `msg.sender` to be the proxy, then emits `ContractURIUpdated`. When the clone is not deployed, the proxy skips that call.
 
@@ -1027,7 +1037,7 @@ Charms does not implement ERC-1046 `tokenURI()`. That method would describe one 
 
 ERC-20 defines no logo method. Wallets that do not call `contractURI` still need an icon.
 
-The Charms token list uses the tokenlists.org schema. Chain id 1 is published at `https://charms.dev/tokens/ethereum.json`. Another chain id is published at `https://charms.dev/tokens/<chainId>.json`. An off-chain generator rebuilds each file from `MetadataSet` logs. Because `setMetadata` and `adminSetMetadata` keep independent `version` watermarks, indexers order publications by Ethereum block number and log index rather than comparing `version` across the two paths. An app is listed only after both of these are true: `setMetadata` or `adminSetMetadata` has been accepted, and `ensureToken` has deployed the clone. An unpublished clone is not on the list. Its `name`, `symbol`, and `decimals` still return the defaults. `name`, `symbol`, and `decimals` on the list are the published values. `logoURI` is the stored `image` when the image is nonempty, and the field is omitted when the image is empty.
+The Charms token list uses the tokenlists.org schema. Chain id 1 is published at `https://charms.dev/tokens/ethereum.json`. Another chain id is published at `https://charms.dev/tokens/<chainId>.json`. An off-chain generator rebuilds each file from `MetadataSet` logs. Because `MetadataSet` does not indicate which path wrote the record and the signed and admin version sequences are unrelated, indexers must order publications by block number and log index, never by `version`. An app is listed only after both of these are true: `setMetadata` or `adminSetMetadata` has been accepted, and `ensureToken` has deployed the clone. An unpublished clone is not on the list. Its `name`, `symbol`, and `decimals` still return the defaults. `name`, `symbol`, and `decimals` on the list are the published values. `logoURI` is the stored `image` when the image is nonempty, and the field is omitted when the image is empty.
 
 A dapp adds the token with EIP-747 `wallet_watchAsset`. `address` is the clone. `symbol`, `decimals`, and `image` are the published fields. Omit `image` when the stored image is empty.
 
@@ -1056,7 +1066,7 @@ The figures below add opcode prices. They are not measured transaction costs. A 
 
 Either the metadata signer or the proxy `admin` freezes `decimals` on the first accepted publication and can change `name`, `symbol`, `description`, `url`, `image`, and `imageHash` later. A stolen metadata key can change the ticker and the icon wallets show, and can freeze `decimals` on an unpublished app. It cannot move balances, change allowances, or sign beam finality. The proxy `admin` has the same metadata write capability through `adminSetMetadata`, which stays inside the existing `admin` trust boundary of `upgradeToAndCall`.
 
-Two calls on the same path at the same version are ordered by inclusion. The first mined call is stored. The second reverts with `StaleMetadataVersion`. A higher version mined first rejects every lower version after it on that path. Because `version` and `adminVersion` are independent watermarks, calls on one path do not reject versions on the other path.
+Two calls on the same path at the same version are ordered by inclusion. The first mined call is stored. The second reverts with `StaleMetadataVersion`. A higher version mined first rejects every lower version after it on that path. Because `version` and `adminVersion` are independent watermarks, calls on one path do not reject versions on the other path, and cross-path precedence is last writer wins: a later accepted signed update can overwrite an admin correction, and a later accepted admin update can overwrite a signed record.
 
 When neither path has accepted a call, the defaults remain. When the off-chain source is burned or otherwise gone, the last accepted record remains. The contract has no delete. A later accepted call on either path can change the mutable fields and cannot change `decimals`.
 

@@ -238,17 +238,21 @@ interface ICharms is ICharmsErrors {
     /// @dev Immutable in this bytecode. Not a proxy slot.
     function metadataSignerV16() external view returns (bytes32);
 
-    /// @notice Accepted publication. Indexers read `appKey`, `version`, and the hash.
+    /// @notice Accepted publication from `setMetadata` or `adminSetMetadata`.
+    /// @dev Does not indicate which path wrote the record, and the signed and admin version
+    /// sequences are unrelated. Indexers must order publications by block number and log index,
+    /// never by `version`.
     event MetadataSet(bytes32 indexed appKey, uint64 version, bytes32 metadataHash);
 
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app.
     /// @dev Anyone may call. `version` must exceed `metadataVersion`. Signed and admin paths keep
-    /// independent strictly increasing version sequences so neither blocks or collides with the
-    /// other, while sharing field rules, storage, frozen `decimals` once published by either path,
-    /// and `MetadataSet`. A 65-byte `sig` is `metadataSigner`'s `r || s || v`, and `version` is the
-    /// Bitcoin block time `sign_metadata` returned, below `1 << 63`. A 64-byte `sig` is
-    /// `metadataSignerV16`'s BIP-340 signature, and `version` is `(1 << 63)` plus the proven
-    /// Bitcoin block height.
+    /// independent strictly increasing version counters and follow last-writer-wins precedence: a
+    /// later signed record can overwrite an admin correction, and a later admin record can
+    /// overwrite a signed record. Both paths share field rules, storage, frozen `decimals` once
+    /// published by either path, and `MetadataSet`. A 65-byte `sig` is `metadataSigner`'s
+    /// `r || s || v`, and `version` is the Bitcoin block time `sign_metadata` returned, below
+    /// `1 << 63`. A 64-byte `sig` is `metadataSignerV16`'s BIP-340 signature, and `version` is
+    /// `(1 << 63)` plus the proven Bitcoin block height.
     function setMetadata(
         ICharmsTypes.App calldata app,
         ICharmsTypes.Metadata calldata metadata,
@@ -258,8 +262,10 @@ interface ICharms is ICharmsErrors {
 
     /// @notice Publish CHIP-0420 display fields for a non-vault tag-`t` app as the proxy admin.
     /// @dev Only `admin` may call. `version` must exceed `adminMetadataVersion` and is independent
-    /// of `metadataVersion`. Shares field rules, storage, frozen `decimals` across both paths, and
-    /// `MetadataSet` with `setMetadata`.
+    /// of `metadataVersion`. Precedence between `setMetadata` and `adminSetMetadata` is last writer
+    /// wins: a later admin record can overwrite a signed record, and a later signed record with
+    /// `version > metadataVersion` can overwrite an admin correction. Shares field rules, storage,
+    /// frozen `decimals` across both paths, and `MetadataSet` with `setMetadata`.
     function adminSetMetadata(
         ICharmsTypes.App calldata app,
         ICharmsTypes.Metadata calldata metadata,
