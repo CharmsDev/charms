@@ -34,8 +34,12 @@ use helios_consensus_core::{
     },
 };
 use pocket_ic::{
-    PocketIc, PocketIcBuilder, Time, common::rest::BlobCompression, query_candid_as,
-    update_candid_as,
+    PocketIc, PocketIcBuilder, Time,
+    common::rest::{
+        BlobCompression, CanisterHttpMethod, CanisterHttpReply, CanisterHttpRequest,
+        CanisterHttpResponse, MockCanisterHttpResponse,
+    },
+    query_candid_as, update_candid_as,
 };
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
@@ -340,6 +344,43 @@ impl FinalityCanister {
             }
         }
     }
+}
+
+/// An HTTP outcall a canister made, as `(method, url)`.
+type Outcall = (CanisterHttpMethod, String);
+
+/// Changes one verification pin of a `scrolls_ethereum` deploy config.
+type PinChange = fn(&mut EthDeployConfig);
+
+/// The cycles-forwarder payload: attached cycles, callee, method, then the candid argument.
+fn forward_payload(callee: Principal, method: &str, candid_arg: &[u8], cycles: u128) -> Vec<u8> {
+    let callee_bytes = callee.as_slice();
+    let method_bytes = method.as_bytes();
+    let mut raw =
+        Vec::with_capacity(16 + 1 + callee_bytes.len() + 1 + method_bytes.len() + candid_arg.len());
+    raw.extend_from_slice(&cycles.to_le_bytes());
+    raw.push(u8::try_from(callee_bytes.len()).expect("principal fits in u8"));
+    raw.extend_from_slice(callee_bytes);
+    raw.push(u8::try_from(method_bytes.len()).expect("method fits in u8"));
+    raw.extend_from_slice(method_bytes);
+    raw.extend_from_slice(candid_arg);
+    raw
+}
+
+/// Splits a cycles-forwarder reply into the decoded candid reply and the refunded cycles.
+fn decode_forward_reply<R>(method: &str, reply: &[u8]) -> (R, u128)
+where
+    R: CandidType + for<'de> Deserialize<'de>,
+{
+    assert!(
+        reply.len() >= 16,
+        "forward({method}) reply too short ({} bytes)",
+        reply.len()
+    );
+    let refunded = u128::from_le_bytes(reply[..16].try_into().unwrap());
+    let decoded: R =
+        decode_one(&reply[16..]).unwrap_or_else(|e| panic!("decode forward({method}) reply: {e}"));
+    (decoded, refunded)
 }
 
 fn principal(tag: u8) -> Principal {
@@ -674,31 +715,54 @@ impl TestEnv {
     where
         R: CandidType + for<'de> Deserialize<'de>,
     {
-        let callee_bytes = callee.as_slice();
-        let method_bytes = method.as_bytes();
-        let mut raw = Vec::with_capacity(
-            16 + 1 + callee_bytes.len() + 1 + method_bytes.len() + candid_arg.len(),
-        );
-        raw.extend_from_slice(&cycles.to_le_bytes());
-        raw.push(u8::try_from(callee_bytes.len()).expect("principal fits in u8"));
-        raw.extend_from_slice(callee_bytes);
-        raw.push(u8::try_from(method_bytes.len()).expect("method fits in u8"));
-        raw.extend_from_slice(method_bytes);
-        raw.extend_from_slice(&candid_arg);
-
+        let raw = forward_payload(callee, method, &candid_arg, cycles);
         let reply = self
             .pic
             .update_call(self.forwarder_id, self.stranger, "forward", raw)
             .unwrap_or_else(|e| panic!("forward({method}) rejected: {e:?}"));
-        assert!(
-            reply.len() >= 16,
-            "forward({method}) reply too short ({} bytes)",
-            reply.len()
-        );
-        let refunded = u128::from_le_bytes(reply[..16].try_into().unwrap());
-        let decoded: R = decode_one(&reply[16..])
-            .unwrap_or_else(|e| panic!("decode forward({method}) reply: {e}"));
-        (decoded, refunded)
+        decode_forward_reply(method, &reply)
+    }
+
+    /// Like [`Self::forward_with_cycles`], but answers every HTTP outcall the call makes with
+    /// `answer` until it completes. Returns the decoded reply, the refunded cycles, and the
+    /// outcalls in the order they were made.
+    fn forward_with_cycles_answering_http<R>(
+        &self,
+        callee: Principal,
+        method: &str,
+        candid_arg: Vec<u8>,
+        cycles: u128,
+        mut answer: impl FnMut(&CanisterHttpRequest) -> CanisterHttpResponse,
+    ) -> (R, u128, Vec<CanisterHttpRequest>)
+    where
+        R: CandidType + for<'de> Deserialize<'de>,
+    {
+        let raw = forward_payload(callee, method, &candid_arg, cycles);
+        let message_id = self
+            .pic
+            .submit_call(self.forwarder_id, self.stranger, "forward", raw)
+            .unwrap_or_else(|e| panic!("forward({method}) submit rejected: {e:?}"));
+        let mut outcalls = Vec::new();
+        for _ in 0..64 {
+            self.pic.tick();
+            for request in self.pic.get_canister_http() {
+                let response = answer(&request);
+                self.pic
+                    .mock_canister_http_response(MockCanisterHttpResponse {
+                        subnet_id: request.subnet_id,
+                        request_id: request.request_id,
+                        response,
+                        additional_responses: vec![],
+                    });
+                outcalls.push(request);
+            }
+        }
+        let reply = self
+            .pic
+            .await_call(message_id)
+            .unwrap_or_else(|e| panic!("forward({method}) rejected: {e:?}"));
+        let (decoded, refunded) = decode_forward_reply(method, &reply);
+        (decoded, refunded, outcalls)
     }
 
     fn certify_pow(
@@ -764,6 +828,43 @@ impl TestEnv {
     ) -> (Result<Vec<u8>, String>, u128) {
         let arg = encode_args((eth_tx_id.to_vec(), proofs)).expect("encode eth certify_final args");
         self.forward_with_cycles(id, "certify_final", arg, cycles)
+    }
+
+    /// `certify_final` with `proofs = None`, serving the beacon finality update and the
+    /// `eth_getProof` response from `proofs` to the canister's HTTP outcalls. Returns the result,
+    /// the refunded cycles, and the outcalls made, as `(method, url)`.
+    fn certify_ethereum_fetching(
+        &self,
+        id: Principal,
+        eth_tx_id: [u8; 32],
+        proofs: &EthCertifyProofs,
+        cycles: u128,
+    ) -> (Result<Vec<u8>, String>, u128, Vec<Outcall>) {
+        let arg = encode_args((eth_tx_id.to_vec(), None::<EthCertifyProofs>))
+            .expect("encode eth certify_final args");
+        let get_proof = eth_fixture::get_proof_response(proofs);
+        let (res, refunded, outcalls) =
+            self.forward_with_cycles_answering_http(id, "certify_final", arg, cycles, |request| {
+                let body = match (&request.http_method, request.url.as_str()) {
+                    (CanisterHttpMethod::GET, url)
+                        if url.ends_with("/light_client/finality_update") =>
+                    {
+                        proofs.finality.clone()
+                    }
+                    (CanisterHttpMethod::POST, "https://execution.example") => get_proof.clone(),
+                    (method, url) => panic!("unexpected outcall {method:?} {url}"),
+                };
+                CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status: 200,
+                    headers: vec![],
+                    body,
+                })
+            });
+        let outcalls = outcalls
+            .into_iter()
+            .map(|request| (request.http_method, request.url))
+            .collect();
+        (res, refunded, outcalls)
     }
 
     fn set_unix_time_secs(&self, secs: u64) {
@@ -843,7 +944,13 @@ mod eth_fixture {
         beam_block: u64,
         finalized_block_number: u64,
     ) -> (u64, EthCertifyProofs) {
-        certify_proofs_signed_by(fin_slot, eth_tx_id, beam_block, finalized_block_number, COMMITTEE_SK)
+        certify_proofs_signed_by(
+            fin_slot,
+            eth_tx_id,
+            beam_block,
+            finalized_block_number,
+            COMMITTEE_SK,
+        )
     }
 
     /// Like [`certify_proofs`] but signs the sync aggregate with `committee_sk`. Any key other
@@ -882,6 +989,36 @@ mod eth_fixture {
                 storage_proofs,
             },
         )
+    }
+
+    /// The `eth_getProof` JSON-RPC response carrying the account and storage proofs in `proofs`.
+    pub fn get_proof_response(proofs: &EthCertifyProofs) -> Vec<u8> {
+        let hex_list = |nodes: &[Vec<u8>]| -> Vec<String> {
+            nodes
+                .iter()
+                .map(|node| format!("0x{}", hex::encode(node)))
+                .collect()
+        };
+        let storage: Vec<serde_json::Value> = proofs
+            .storage_proofs
+            .iter()
+            .map(|proof| {
+                serde_json::json!({
+                    "key": format!("0x{}", hex::encode(&proof.key)),
+                    "proof": hex_list(&proof.proof),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "accountProof": hex_list(&proofs.account_proof),
+                "storageProof": storage,
+            },
+        })
+        .to_string()
+        .into_bytes()
     }
 
     fn mapping_key(key: &[u8; 32], slot: u64) -> [u8; 32] {
@@ -2211,17 +2348,33 @@ fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
     env.eth_reset_checkpoint(id, eth_fixture::bootstrap_bytes(bootstrap_slot));
     env.provision_secret(id, &[0xe7; 32], [0x04; 32]);
 
-    // (0) `proofs = None` with cycles that cover neither the fetch quote plus the signing fee
-    // nor the fee alone: rejected at the combined budget gate before any fetch, with a full
-    // refund. The fee and the fetch quote are accepted together, so an underfunded fetch call
-    // keeps none of its cycles.
+    // (0) `proofs = None` with only the signing fee attached: rejected before any fetch, and the
+    // first rejection already names the full price (fetch quote plus signing fee).
     let underfunded_tx_id = [0x11u8; 32];
     let (res, refunded) = env.certify_ethereum(id, underfunded_tx_id, None, ETH_SIGN_FEE);
     let err = res.expect_err("an underfunded fetch call must be rejected");
-    assert!(err.contains("cycles"), "expected a cycle-budget error, got: {err}");
+    let full_price = certification_price(&err);
+    assert!(
+        full_price > ETH_SIGN_FEE,
+        "the first rejection must include the fetch quote, got: {err}"
+    );
     assert_eq!(
         refunded, ETH_SIGN_FEE,
         "a rejected fetch call must refund every attached cycle, keeping none"
+    );
+    // One cycle short of the full price covers the fetch quote, so the call reaches the combined
+    // gate, which rejects it and keeps none of its cycles.
+    let (res, refunded) = env.certify_ethereum(id, underfunded_tx_id, None, full_price - 1);
+    let err = res.expect_err("a fetch call one cycle short must be rejected");
+    assert!(
+        err.contains("certification requires"),
+        "expected the combined cycle gate, got: {err}"
+    );
+    assert_eq!(certification_price(&err), full_price);
+    assert_eq!(
+        refunded,
+        full_price - 1,
+        "a fetch call rejected at the combined gate must refund every attached cycle"
     );
 
     // A forged finality update: well-formed, 342-bit participation, but signed by a key the
@@ -2234,18 +2387,41 @@ fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
     // (1) 0-cycle forged supplied-proofs: rejected at the fee gate before any verification, 100% refund.
     let (res, refunded) = env.certify_ethereum(id, forged_tx_id, Some(forged.clone()), 0);
     let err = res.expect_err("0-cycle forged proof must be rejected");
-    assert!(err.contains("5000000000"), "expected a cycle-fee error, got: {err}");
+    assert!(
+        err.contains("5000000000"),
+        "expected a cycle-fee error, got: {err}"
+    );
     assert_eq!(refunded, 0);
 
     // (2) Forged supplied-proofs with enough cycles: fails verification, but the 5B is charged.
     let attached = 8_500_000_000u128;
     let (res, refunded) = env.certify_ethereum(id, forged_tx_id, Some(forged), attached);
     let err = res.expect_err("forged proof must fail verification");
-    assert!(!err.contains("5000000000"), "should fail at verification, not the fee gate: {err}");
+    assert!(
+        !err.contains("5000000000"),
+        "should fail at verification, not the fee gate: {err}"
+    );
     assert_eq!(
         refunded,
         attached - ETH_SIGN_FEE,
         "a forged proof that reaches verification must still pay the 5B signing fee"
+    );
+
+    // (2b) A malformed supplied proof (a storage key that is neither the beam slot nor the ERC-1967
+    // slot) fails the cheap shape checks before the fee gate, so every attached cycle is refunded.
+    let malformed_tx_id = [0x45u8; 32];
+    let (_, mut malformed) =
+        eth_fixture::certify_proofs(bootstrap_slot + 32, &malformed_tx_id, 100, 150);
+    malformed.storage_proofs[0].key = vec![0x99; 32];
+    let (res, refunded) = env.certify_ethereum(id, malformed_tx_id, Some(malformed), attached);
+    let err = res.expect_err("a malformed storage proof key must be rejected");
+    assert!(
+        err.contains("storage proof key"),
+        "expected the shape check, got: {err}"
+    );
+    assert_eq!(
+        refunded, attached,
+        "a shape error must be rejected before the fee gate, keeping none of the cycles"
     );
 
     // (3) Cache hits are free, including with `proofs = None`. First certify a valid id for 5B.
@@ -2265,6 +2441,190 @@ fn scrolls_ethereum_charges_the_signing_fee_before_verifying_proofs() {
     let (res, refunded) = env.certify_ethereum(id, good_tx_id, None, 0);
     assert_eq!(res.expect("cached replay without proofs succeeds"), sig);
     assert_eq!(refunded, 0);
+}
+
+/// The total price named by a `certify_final` cycle-gate rejection
+/// (`"... certification requires {price} cycles, attached {attached}"`).
+fn certification_price(err: &str) -> u128 {
+    err.split_once("certification requires ")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .and_then(|(price, _)| price.parse().ok())
+        .unwrap_or_else(|| panic!("not a certification cycle-gate error: {err}"))
+}
+
+/// An uncached `proofs = None` call fetches the finality update and the `eth_getProof` proof,
+/// charges the fetch quote plus the 5B signing fee exactly once, and refunds the rest.
+#[test]
+fn scrolls_ethereum_fetch_path_charges_the_fetch_quote_and_signing_fee_once() {
+    let env = TestEnv::new();
+    let bootstrap_slot = eth_fixture::aligned_bootstrap_slot(&env.pic);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(bootstrap_slot));
+    let id = env.install(FinalityCanister::Ethereum);
+    env.eth_reset_checkpoint(id, eth_fixture::bootstrap_bytes(bootstrap_slot));
+    env.provision_secret(id, &[0xe7; 32], [0x04; 32]);
+    let pk = env
+        .query_public_key(id, FinalityCanister::Ethereum, Principal::anonymous())
+        .expect("finality_public_key succeeds");
+
+    let eth_tx_id = [0x66u8; 32];
+    let (sig_slot, proofs) = eth_fixture::certify_proofs(bootstrap_slot + 32, &eth_tx_id, 100, 150);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(sig_slot));
+
+    let (res, refunded) = env.certify_ethereum(id, eth_tx_id, None, 0);
+    let price = certification_price(&res.expect_err("a 0-cycle fetch call must be rejected"));
+    assert_eq!(refunded, 0);
+    assert!(
+        price > ETH_SIGN_FEE,
+        "the price must include the fetch quote"
+    );
+
+    let excess = 1_234_567_890u128;
+    let (res, refunded, outcalls) =
+        env.certify_ethereum_fetching(id, eth_tx_id, &proofs, price + excess);
+    let sig = res.expect("a funded fetch call certifies");
+    assert_eq!(
+        refunded, excess,
+        "the fetch quote plus the signing fee must be charged exactly once"
+    );
+    assert_eq!(
+        outcalls,
+        vec![
+            (
+                CanisterHttpMethod::GET,
+                "https://beacon.example/eth/v1/beacon/light_client/finality_update".to_string()
+            ),
+            (
+                CanisterHttpMethod::POST,
+                "https://execution.example".to_string()
+            ),
+        ],
+        "the finality update is in a covered period, so no light-client update is fetched"
+    );
+    let msg =
+        ethereum_finality_message(eth_fixture::CHAIN_ID, &eth_fixture::CHARMS_ADDR, &eth_tx_id);
+    assert!(verify_falcon_finality(Some(&pk), &msg, &sig));
+
+    // The fetched signature is cached: a replay without proofs is free and makes no outcall.
+    let (res, refunded) = env.certify_ethereum(id, eth_tx_id, None, 0);
+    assert_eq!(res.expect("cached replay succeeds"), sig);
+    assert_eq!(refunded, 0);
+}
+
+/// The early cache return runs before the weak-subjectivity check, so an id certified while the
+/// checkpoint was fresh is still served, for free, after the window closes. No new signature is
+/// issued there: a cache miss at the same time is refused by the window check with a full refund.
+#[test]
+fn scrolls_ethereum_cache_hit_is_served_after_the_weak_subjectivity_window() {
+    let env = TestEnv::new();
+    let bootstrap_slot = eth_fixture::aligned_bootstrap_slot(&env.pic);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(bootstrap_slot));
+    let id = env.install(FinalityCanister::Ethereum);
+    env.eth_reset_checkpoint(id, eth_fixture::bootstrap_bytes(bootstrap_slot));
+    env.provision_secret(id, &[0xe7; 32], [0x04; 32]);
+
+    let fin_slot = bootstrap_slot + 32;
+    let cached_tx_id = [0x77u8; 32];
+    let (sig_slot, cached) = eth_fixture::certify_proofs(fin_slot, &cached_tx_id, 100, 150);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(sig_slot));
+    let (res, refunded) =
+        env.certify_ethereum(id, cached_tx_id, Some(cached.clone()), ETH_SIGN_FEE);
+    let sig = res.expect("valid proof certifies");
+    assert_eq!(refunded, 0);
+
+    let expired_slot = fin_slot + (eth_fixture::WS_PERIOD_EPOCHS + 2) * 32;
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(expired_slot));
+
+    let fresh_tx_id = [0x78u8; 32];
+    let (_, fresh) = eth_fixture::certify_proofs(fin_slot, &fresh_tx_id, 100, 150);
+    let attached = 8_500_000_000u128;
+    let (res, refunded) = env.certify_ethereum(id, fresh_tx_id, Some(fresh), attached);
+    let err = res.expect_err("a cache miss outside the window must be refused");
+    assert!(
+        err.contains("weak subjectivity"),
+        "expected the weak-subjectivity check, got: {err}"
+    );
+    assert_eq!(refunded, attached);
+
+    let (res, refunded) = env.certify_ethereum(id, cached_tx_id, Some(cached), 0);
+    assert_eq!(res.expect("cached id with proofs is served"), sig);
+    assert_eq!(refunded, 0);
+    let (res, refunded) = env.certify_ethereum(id, cached_tx_id, None, 0);
+    assert_eq!(res.expect("cached id without proofs is served"), sig);
+    assert_eq!(refunded, 0);
+}
+
+/// An upgrade that changes any verification pin (`charms`, `implementation`, `proxy_code_hash`,
+/// `beam_source_slot`) clears the signature cache, so a previously cached id is no longer served
+/// for free. An upgrade that keeps every pin keeps the cache.
+#[test]
+fn scrolls_ethereum_verification_pin_change_on_upgrade_clears_the_signature_cache() {
+    let env = TestEnv::new();
+    let bootstrap_slot = eth_fixture::aligned_bootstrap_slot(&env.pic);
+    env.set_unix_time_secs(eth_fixture::slot_unix_secs(bootstrap_slot));
+    let id = env.install(FinalityCanister::Ethereum);
+    env.eth_reset_checkpoint(id, eth_fixture::bootstrap_bytes(bootstrap_slot));
+    env.provision_secret(id, &[0xe7; 32], [0x04; 32]);
+    let pinned = || eth_fixture::deploy_config(Some(VETKD_KEY_NAME.to_string()));
+    let upgrade_with = |config: Option<EthDeployConfig>| {
+        let wasm = FinalityCanister::Ethereum.wasm();
+        env.upgrade_wasm(
+            id,
+            wasm,
+            encode_one(config).expect("encode EthDeployConfig"),
+        );
+        for _ in 0..10 {
+            env.pic.tick();
+        }
+    };
+    let certify_and_cache = |round: u64, eth_tx_id: [u8; 32]| {
+        let (sig_slot, proofs) =
+            eth_fixture::certify_proofs(bootstrap_slot + 32 * round, &eth_tx_id, 100, 150);
+        env.set_unix_time_secs(eth_fixture::slot_unix_secs(sig_slot));
+        let (res, refunded) =
+            env.certify_ethereum(id, eth_tx_id, Some(proofs.clone()), ETH_SIGN_FEE);
+        let sig = res.expect("valid proof certifies");
+        assert_eq!(refunded, 0);
+        let (res, refunded) = env.certify_ethereum(id, eth_tx_id, None, 0);
+        assert_eq!(res.expect("cached replay is free"), sig);
+        assert_eq!(refunded, 0);
+        sig
+    };
+
+    // Control: upgrades without a config, or with the same pins, keep the cache.
+    let control_tx_id = [0x80u8; 32];
+    let sig = certify_and_cache(1, control_tx_id);
+    upgrade_with(None);
+    upgrade_with(Some(pinned()));
+    let (res, refunded) = env.certify_ethereum(id, control_tx_id, None, 0);
+    assert_eq!(res.expect("unchanged pins keep the cache"), sig);
+    assert_eq!(refunded, 0);
+
+    let changes: [(&str, PinChange); 4] = [
+        ("charms", |config| config.charms = vec![0x12; 20]),
+        ("implementation", |config| {
+            config.implementation = vec![0x34; 20]
+        }),
+        ("proxy_code_hash", |config| {
+            config.proxy_code_hash = vec![0x45; 32]
+        }),
+        ("beam_source_slot", |config| config.beam_source_slot += 1),
+    ];
+    for (round, (pin, change)) in (2u64..).zip(changes) {
+        let eth_tx_id = [0x80 + round as u8; 32];
+        certify_and_cache(round, eth_tx_id);
+        let mut config = pinned();
+        change(&mut config);
+        upgrade_with(Some(config));
+        // `proofs = None` with 0 cycles: a cache hit is free, a miss is refused at the fee gate.
+        let (res, refunded) = env.certify_ethereum(id, eth_tx_id, None, 0);
+        let err = res.expect_err("a pin change must clear the signature cache");
+        assert!(
+            err.contains("certification requires"),
+            "changing `{pin}` must turn a cached id into a paid cache miss, got: {err}"
+        );
+        assert_eq!(refunded, 0);
+        upgrade_with(Some(pinned()));
+    }
 }
 
 fn retry_if_deriving<T>(
