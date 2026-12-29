@@ -121,7 +121,15 @@ fn post_upgrade(config: Option<DeployConfig>) {
         persisted.chain = parse_config(config).unwrap_or_else(|e| ic_cdk::trap(&e));
     }
     let key_name_changed = before.chain.vetkd_key_name != persisted.chain.vetkd_key_name;
-    if key_name_changed {
+    // `certify_final` now returns a cached signature before `light::certify` re-checks the chain
+    // pins, so any pin that changes what a signature attests must invalidate the cache. `charms`
+    // is in the signed message; `implementation`, `proxy_code_hash` and `beam_source_slot` gate
+    // the storage proof. A `vetkd_key_name` change already clears it (the keypair changes too).
+    let verification_pins_changed = before.chain.charms != persisted.chain.charms
+        || before.chain.implementation != persisted.chain.implementation
+        || before.chain.proxy_code_hash != persisted.chain.proxy_code_hash
+        || before.chain.beam_source_slot != persisted.chain.beam_source_slot;
+    if key_name_changed || verification_pins_changed {
         persisted.signatures = light::SignatureCache::empty();
     }
     align_signatures(&mut persisted);
@@ -236,7 +244,17 @@ async fn certify_final(
         return Err("Input error: at most one light client update".into());
     }
     signer().require_signing_ready(&stable::EthHedgeStore)?;
-    admit_fetches(proofs.is_some())?;
+    // A signature already issued for this `eth_tx_id` under the current finalized header is
+    // returned before any fetch, verification or fee: the signed message does not depend on the
+    // header, and the cache only holds ids that already verified. Cache hits cost 0 cycles.
+    if let Some(signature) = cached_signature(&eth_tx_id) {
+        return Ok(signature);
+    }
+    // Take the fetch quote (fetch path only) and the signing fee together, before any
+    // verification, so a rejected proof still pays for the light-client and trie work it causes,
+    // like the sibling finality canisters. The total is checked before either amount is accepted,
+    // so a call that cannot cover both keeps none of its cycles.
+    admit_fetches_and_signing_fee(proofs.is_some())?;
     let supplied_update = proofs
         .as_ref()
         .and_then(|proofs| proofs.updates.first().cloned());
@@ -558,20 +576,33 @@ fn finality_url() -> String {
     format!("{base}/eth/v1/beacon/light_client/finality_update")
 }
 
-fn admit_fetches(proofs_supplied: bool) -> Result<(), String> {
+/// Accept the proof-fetch quote and the [`SIGN_CYCLES_FEE`] from the caller in one step.
+///
+/// The fetch quote is taken only on the fetch path (`proofs = None`) with a set, fresh checkpoint;
+/// the signing fee is always taken. Both required amounts are summed and compared against the
+/// attached cycles before either is accepted, so an underfunded call is rejected without keeping
+/// any of its cycles. Charging before any verification mirrors the Bitcoin, Litecoin and Cardano
+/// finality canisters: a rejected proof still pays for the work it causes.
+fn admit_fetches_and_signing_fee(proofs_supplied: bool) -> Result<(), String> {
     let (set, fresh) = checkpoint_flags();
     let (available, quote) = if proofs_supplied || !set || !fresh {
         (0, 0)
     } else {
         (ic_cdk::api::msg_cycles_available(), fetch_quote())
     };
-    let Some(cycles) = light::admit_public_fetch(set, fresh, proofs_supplied, available, quote)?
-    else {
-        return Ok(());
-    };
-    let accepted = ic_cdk::api::msg_cycles_accept(cycles);
-    if accepted < cycles {
-        return Err("Input error: could not accept cycles for proof fetches".into());
+    let fetch_cycles =
+        light::admit_public_fetch(set, fresh, proofs_supplied, available, quote)?.unwrap_or(0);
+    let sign_cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
+    let required = fetch_cycles.saturating_add(sign_cycles);
+    let attached = ic_cdk::api::msg_cycles_available();
+    if attached < required {
+        return Err(format!(
+            "Input error: certification requires {required} cycles, attached {attached}"
+        ));
+    }
+    let accepted = ic_cdk::api::msg_cycles_accept(required);
+    if accepted < required {
+        return Err("Input error: could not accept cycles for certification".into());
     }
     Ok(())
 }
@@ -685,14 +716,11 @@ async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u
                 .map(light::finalized_beacon_root)
         })
         .ok_or_else(|| "Input error: checkpoint is not set".to_string())?;
+    // The signing fee is taken upfront in `certify_final`. This late cache check still catches a
+    // concurrent call that issued the same signature while this one was awaiting fetches.
     if let Some(signature) = STATE.with(|state| state.borrow().signatures.get(&eth_tx_id, &header))
     {
         return Ok(signature);
-    }
-    let cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
-    let accepted = ic_cdk::api::msg_cycles_accept(cycles);
-    if accepted < cycles {
-        return Err("Input error: could not accept cycles for signing".into());
     }
     let key_name = vetkd_key_name();
     let signature = signer()
@@ -720,6 +748,17 @@ async fn issue_signature(eth_tx_id: [u8; 32], message: [u8; 32]) -> Result<Vec<u
     });
     commit(&before);
     Ok(signature)
+}
+
+/// The signature already issued for `eth_tx_id` under the store's current finalized beacon header,
+/// or `None`. Uses the same header as [`issue_signature`], so a hit is a signature over the exact
+/// same message.
+fn cached_signature(eth_tx_id: &[u8; 32]) -> Option<Vec<u8>> {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let header = state.store.as_ref().map(light::finalized_beacon_root)?;
+        state.signatures.get(eth_tx_id, &header)
+    })
 }
 
 fn align_signatures(state: &mut Persisted) {

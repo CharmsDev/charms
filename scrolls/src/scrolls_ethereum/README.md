@@ -23,7 +23,7 @@ On `post_upgrade`, if `S` is already provisioned, a zero-delay warmup timer re-d
 - `DeployConfig.vetkd_key_name : opt text` configures the vetKD key name (`"key_1"` when omitted). Changing `vetkd_key_name` on upgrade clears the cached public key and signature cache while preserving `S`.
 - `finality_public_key` is a free query returning the 1,793-byte Falcon-1024 public key once initialized (traps while `S` is unset or key derivation has not completed).
 - `finality_status` is a free query returning the current finalized slot, epoch, sync-committee period, and pinned implementation address.
-- `certify_final` refuses to sign while `S` is unset (accepting 0 cycles). Cache hits for the current finalized beacon header return the cached 1,280-byte signature at 0 signing cycles; cache misses charge a flat `5_000_000_000` cycles for local cached-key signing (plus HTTP outcall cycle cost when the caller omits `proofs`).
+- `certify_final` refuses to sign while `S` is unset (accepting 0 cycles). Cache hits for the current finalized beacon header return the cached 1,280-byte signature at 0 cycles, before any fetch or verification. Cache misses accept a flat `5_000_000_000` cycles upfront, before verifying the light-client finality and the `eth_getProof` inclusion proof (plus HTTP outcall cycle cost when the caller omits `proofs`), so a rejected proof still pays the signing fee like the Bitcoin, Litecoin and Cardano finality canisters; excess cycles are refunded.
 - Controller-only light-client maintenance: `reset_checkpoint` and `set_ws_period`.
 
 The mainnet canister id is `j2w4j-gqaaa-aaaay-aagia-cai`.
