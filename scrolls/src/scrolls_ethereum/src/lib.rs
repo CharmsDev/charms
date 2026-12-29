@@ -247,20 +247,28 @@ async fn certify_final(
     // A signature already issued for this `eth_tx_id` under the current finalized header is
     // returned before any fetch, verification or fee: the signed message does not depend on the
     // header, and the cache only holds ids that already verified. Cache hits cost 0 cycles.
+    // This runs before `checkpoint_flags`, so a cached id is still served after the checkpoint
+    // leaves the weak-subjectivity window. That is intended: it returns the signature issued
+    // while the checkpoint was fresh and signs nothing new; cache misses still hit the check.
     if let Some(signature) = cached_signature(&eth_tx_id) {
         return Ok(signature);
     }
+    // Cheap shape checks on supplied proofs run before the fee, like the sibling canisters'
+    // proof bounds, so a malformed argument is rejected with a full refund.
+    let supplied = proofs
+        .map(|proofs| -> Result<_, String> {
+            let exec = exec_from_args(&eth_tx_id, proofs.account_proof, proofs.storage_proofs)?;
+            Ok((proofs.finality, proofs.updates.into_iter().next(), exec))
+        })
+        .transpose()?;
     // Take the fetch quote (fetch path only) and the signing fee together, before any
     // verification, so a rejected proof still pays for the light-client and trie work it causes,
     // like the sibling finality canisters. The total is checked before either amount is accepted,
     // so a call that cannot cover both keeps none of its cycles.
-    admit_fetches_and_signing_fee(proofs.is_some())?;
-    let supplied_update = proofs
-        .as_ref()
-        .and_then(|proofs| proofs.updates.first().cloned());
-    let finality = match &proofs {
-        Some(proofs) => proofs.finality.clone(),
-        None => fetch_finality().await?,
+    admit_fetches_and_signing_fee(supplied.is_some())?;
+    let (finality, supplied_update, supplied_exec) = match supplied {
+        Some((finality, update, exec)) => (finality, update, Some(exec)),
+        None => (fetch_finality().await?, None, None),
     };
     let needs_update = STATE.with(|state| {
         let state = state.borrow();
@@ -273,14 +281,14 @@ async fn certify_final(
     let update = if needs_update {
         match supplied_update {
             Some(update) => Some(update),
-            None if proofs.is_none() => Some(fetch_update().await?),
+            None if supplied_exec.is_none() => Some(fetch_update().await?),
             None => None,
         }
     } else {
         supplied_update
     };
-    let exec = match proofs {
-        Some(proofs) => exec_from_args(&eth_tx_id, proofs)?,
+    let exec = match supplied_exec {
+        Some(exec) => exec,
         None => {
             let block = execution_block_hash(&finality)?;
             fetch_execution_proof(&eth_tx_id, block).await?
@@ -313,11 +321,15 @@ fn transform_http(args: TransformArgs) -> HttpRequestResult {
     }
 }
 
-fn exec_from_args(eth_tx_id: &[u8; 32], proofs: CertifyProofs) -> Result<ExecProofs, String> {
-    let chain = STATE.with(|state| state.borrow().chain.clone());
-    let beam_key = mapping_key(eth_tx_id, chain.beam_source_slot);
+fn exec_from_args(
+    eth_tx_id: &[u8; 32],
+    account_proof: Vec<Vec<u8>>,
+    storage_proof_args: Vec<StorageProofArg>,
+) -> Result<ExecProofs, String> {
+    let beam_source_slot = STATE.with(|state| state.borrow().chain.beam_source_slot);
+    let beam_key = mapping_key(eth_tx_id, beam_source_slot);
     let mut storage_proofs = Vec::new();
-    for proof in proofs.storage_proofs {
+    for proof in storage_proof_args {
         let key: [u8; 32] = proof
             .key
             .try_into()
@@ -331,7 +343,7 @@ fn exec_from_args(eth_tx_id: &[u8; 32], proofs: CertifyProofs) -> Result<ExecPro
         });
     }
     Ok(ExecProofs {
-        account_proof: proofs.account_proof,
+        account_proof,
         storage_proofs,
     })
 }
@@ -578,28 +590,26 @@ fn finality_url() -> String {
 
 /// Accept the proof-fetch quote and the [`SIGN_CYCLES_FEE`] from the caller in one step.
 ///
-/// The fetch quote is taken only on the fetch path (`proofs = None`) with a set, fresh checkpoint;
-/// the signing fee is always taken. Both required amounts are summed and compared against the
-/// attached cycles before either is accepted, so an underfunded call is rejected without keeping
-/// any of its cycles. Charging before any verification mirrors the Bitcoin, Litecoin and Cardano
-/// finality canisters: a rejected proof still pays for the work it causes.
+/// The fetch quote is taken only on the fetch path (`proofs = None`); the signing fee is always
+/// taken. The total is compared against the attached cycles once, before either amount is
+/// accepted, so an underfunded call keeps none of its cycles and its first rejection already
+/// reports the full price. Charging before any verification mirrors the Bitcoin, Litecoin and
+/// Cardano finality canisters: a rejected proof still pays for the work it causes.
 fn admit_fetches_and_signing_fee(proofs_supplied: bool) -> Result<(), String> {
     let (set, fresh) = checkpoint_flags();
-    let (available, quote) = if proofs_supplied || !set || !fresh {
-        (0, 0)
+    let quote = if proofs_supplied || !set || !fresh {
+        0
     } else {
-        (ic_cdk::api::msg_cycles_available(), fetch_quote())
+        fetch_quote()
     };
-    let fetch_cycles =
-        light::admit_public_fetch(set, fresh, proofs_supplied, available, quote)?.unwrap_or(0);
-    let sign_cycles = light::admit_signature(ic_cdk::api::msg_cycles_available(), SIGN_CYCLES_FEE)?;
-    let required = fetch_cycles.saturating_add(sign_cycles);
-    let attached = ic_cdk::api::msg_cycles_available();
-    if attached < required {
-        return Err(format!(
-            "Input error: certification requires {required} cycles, attached {attached}"
-        ));
-    }
+    let required = light::certification_cycles(
+        set,
+        fresh,
+        proofs_supplied,
+        ic_cdk::api::msg_cycles_available(),
+        quote,
+        SIGN_CYCLES_FEE,
+    )?;
     let accepted = ic_cdk::api::msg_cycles_accept(required);
     if accepted < required {
         return Err("Input error: could not accept cycles for certification".into());

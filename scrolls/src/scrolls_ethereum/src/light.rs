@@ -289,50 +289,42 @@ pub fn outside_weak_subjectivity(
     current_epoch > finalized_epoch.saturating_add(ws_period_epochs)
 }
 
-/// Whether a public `certify_final` call may fetch proofs.
+/// Cycles a cache-miss `certify_final` must accept: the proof-fetch quote when the caller omitted
+/// proofs, plus the signing fee.
 ///
-/// Returns `Ok(None)` when the caller supplied proofs, so no cycles are taken.
-/// Returns `Ok(Some(quote_cycles))` when the canister should accept that many cycles
-/// and fetch. Fails when the checkpoint is unset, outside the weak-subjectivity
-/// window, or the attached cycles are below `quote_cycles`.
-pub fn admit_public_fetch(
+/// Fails when the checkpoint is unset or outside the weak-subjectivity window, when a required
+/// quote is zero, or when the caller attached fewer cycles than the total. The error names the
+/// total, so an underfunded caller learns the full price on the first rejection.
+pub fn certification_cycles(
     checkpoint_is_set: bool,
     within_weak_subjectivity: bool,
     proofs_supplied: bool,
     cycles_available: u128,
-    quote_cycles: u128,
-) -> Result<Option<u128>, String> {
+    fetch_quote: u128,
+    sign_fee: u128,
+) -> Result<u128, String> {
     if !checkpoint_is_set {
         return Err("Input error: checkpoint is not set".into());
     }
     if !within_weak_subjectivity {
         return Err("Input error: checkpoint is outside the weak subjectivity window".into());
     }
-    if proofs_supplied {
-        return Ok(None);
+    let fetch_cycles = if proofs_supplied { 0 } else { fetch_quote };
+    if sign_fee == 0 || (!proofs_supplied && fetch_cycles == 0) {
+        return Err("System error: certification quote is zero".into());
     }
-    if quote_cycles == 0 || cycles_available < quote_cycles {
+    let required = fetch_cycles.saturating_add(sign_fee);
+    if cycles_available < required {
         return Err(format!(
-            "Input error: fetching proofs requires {quote_cycles} cycles, attached {cycles_available}"
+            "Input error: certification requires {required} cycles, attached {cycles_available}"
         ));
     }
-    Ok(Some(quote_cycles))
+    Ok(required)
 }
 
 /// Tree-hash root of the store's finalized beacon header.
 pub fn finalized_beacon_root(store: &Store) -> [u8; 32] {
     store.finalized_header.beacon().tree_hash_root().0
-}
-
-/// Cycles to accept before signing. Fails when `quote_cycles` is zero or the
-/// caller attached fewer cycles than that quote.
-pub fn admit_signature(cycles_available: u128, quote_cycles: u128) -> Result<u128, String> {
-    if quote_cycles == 0 || cycles_available < quote_cycles {
-        return Err(format!(
-            "Input error: signing requires {quote_cycles} cycles, attached {cycles_available}"
-        ));
-    }
-    Ok(quote_cycles)
 }
 
 /// `SHA-256("charms/ethereum/finality/v1" || chain_id || charms || eth_tx_id)`.
@@ -701,24 +693,37 @@ mod tests {
     }
 
     #[test]
-    fn public_fetch_requires_a_ready_checkpoint_and_cycles() {
-        let unset = admit_public_fetch(false, true, false, 50, 10).unwrap_err();
+    fn certification_requires_a_ready_checkpoint_and_the_full_price() {
+        let unset = certification_cycles(false, true, false, 50, 10, 5).unwrap_err();
         assert_eq!(unset, "Input error: checkpoint is not set");
-        let stale = admit_public_fetch(true, false, true, 50, 10).unwrap_err();
+        let stale = certification_cycles(true, false, true, 50, 10, 5).unwrap_err();
         assert_eq!(
             stale,
             "Input error: checkpoint is outside the weak subjectivity window"
         );
-        let short = admit_public_fetch(true, true, false, 9, 10).unwrap_err();
+        // Fetch path: the first rejection names the fetch quote plus the signing fee, including
+        // when the attached cycles cover the quote alone.
+        let short = certification_cycles(true, true, false, 10, 10, 5).unwrap_err();
         assert_eq!(
             short,
-            "Input error: fetching proofs requires 10 cycles, attached 9"
+            "Input error: certification requires 15 cycles, attached 10"
         );
         assert_eq!(
-            admit_public_fetch(true, true, false, 10, 10).unwrap(),
-            Some(10)
+            certification_cycles(true, true, false, 15, 10, 5).unwrap(),
+            15
         );
-        assert_eq!(admit_public_fetch(true, true, true, 0, 0).unwrap(), None);
+        // Supplied proofs: only the signing fee, whatever the fetch quote.
+        let short = certification_cycles(true, true, true, 4, 10, 5).unwrap_err();
+        assert_eq!(
+            short,
+            "Input error: certification requires 5 cycles, attached 4"
+        );
+        assert_eq!(certification_cycles(true, true, true, 5, 0, 5).unwrap(), 5);
+        // A zero quote fails closed instead of making a fetch or a signature free.
+        let free_fetch = certification_cycles(true, true, false, 50, 0, 5).unwrap_err();
+        assert_eq!(free_fetch, "System error: certification quote is zero");
+        let free_sign = certification_cycles(true, true, true, 50, 0, 0).unwrap_err();
+        assert_eq!(free_sign, "System error: certification quote is zero");
     }
 
     #[test]
@@ -742,18 +747,6 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.get(&[1; 32], &new).unwrap(), vec![6; sig_len]);
         assert!(cache.get(&[4; 32], &new).is_none());
-    }
-
-    #[test]
-    fn signing_requires_cycles_on_a_cache_miss() {
-        let short = admit_signature(25, 26).unwrap_err();
-        assert_eq!(
-            short,
-            "Input error: signing requires 26 cycles, attached 25"
-        );
-        assert_eq!(admit_signature(26, 26).unwrap(), 26);
-        let free = admit_signature(26, 0).unwrap_err();
-        assert_eq!(free, "Input error: signing requires 0 cycles, attached 26");
     }
 
     #[test]
