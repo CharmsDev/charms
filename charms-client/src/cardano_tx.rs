@@ -1840,4 +1840,142 @@ mod tests {
         });
         assert!(serde_json::from_value::<CardanoTx>(legacy).is_err());
     }
+
+    #[test]
+    fn a_v16_prev_tx_with_a_stripped_witness_set_fails_closed() {
+        let scroll = scroll_app(0x61);
+        let token = token_app();
+        let mut spell = token_spell(1000);
+        spell
+            .app_public_inputs
+            .insert(scroll.clone(), Data::empty());
+        let apps = crate::apps(&spell);
+        let scroll_index = apps.iter().position(|app| *app == scroll).unwrap() as u32;
+        let token_index = apps.iter().position(|app| *app == token).unwrap() as u32;
+        spell.tx.outs = vec![NormalizedCharms::from([
+            (scroll_index, Data::from(&7u64)),
+            (token_index, Data::from(&1000u64)),
+        ])];
+        let at_spend = output(spend_address(&scroll), v16_tokens(&token, 1000));
+        let intact_tx = v16_tx(&spell, vec![at_spend]);
+        let intact = CardanoTx::Simple(intact_tx.clone());
+        let pins = v16_pins();
+        let next_spell = token_spell(1000);
+
+        // Control: intact witness set preserves the non-token SCROLL charm and reports non-plain.
+        let (prev_spell, is_plain) = intact
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
+            .unwrap();
+        assert!(!is_plain);
+        assert_eq!(prev_spell.tx.outs[0].get(&scroll_index), Some(&Data::from(&7u64)));
+        assert_eq!(prev_spell.tx.outs[0].get(&token_index), Some(&Data::from(&1000u64)));
+
+        // Stripping witness_set leaves tx_id unchanged and must fail closed instead of dropping SCROLL.
+        let mut stripped_tx = intact_tx.clone();
+        stripped_tx.witness_set = TransactionWitnessSet::new();
+        let stripped = CardanoTx::Simple(stripped_tx);
+        assert_eq!(stripped.tx_id(), intact.tx_id());
+        let err = stripped
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no valid CARDANO_VKEY witness"),
+            "{err:#}"
+        );
+
+        // Replacing the witness with the wrong key must also fail closed.
+        let mut wrong_key_tx = intact_tx;
+        cosign(&mut wrong_key_tx, &SigningKey::from_bytes(&[0x22; 32]));
+        let err = CardanoTx::Simple(wrong_key_tx)
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no valid CARDANO_VKEY witness"),
+            "{err:#}"
+        );
+
+        // Unpinned zero cardano_vkey_hash must fail closed rather than falling back.
+        let unpinned = VerificationPins {
+            cardano_vkey_hash: [0; 28],
+            ..v16_pins()
+        };
+        let err = intact
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &unpinned)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("CARDANO_VKEY_HASH is not pinned"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(feature = "pre-v16-groth16")]
+    #[test]
+    fn a_pre_v16_prev_tx_with_non_token_charms_and_stripped_witness_fails_closed() {
+        let tx::Tx::Cardano(intact) =
+            serde_json::from_str::<tx::Tx>(include_str!("../../charms-verifier/test/cardano-tx.json"))
+                .unwrap()
+        else {
+            panic!("fixture must be a Cardano transaction");
+        };
+        let pins = v16_pins();
+        let next_spell = NormalizedSpell::default();
+
+        // Control: intact real mainnet v11 tx verifies and preserves its non-token `'c'` charm.
+        let (prev_spell, is_plain) = intact
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
+            .unwrap();
+        assert!(!is_plain);
+        assert!(
+            crate::apps(&prev_spell)
+                .iter()
+                .any(|app| app.tag != TOKEN && app.tag != NFT),
+            "fixture must carry a non-token charm"
+        );
+
+        // Stripping witness_set leaves tx_id unchanged and must fail closed instead of dropping the charm.
+        let mut stripped_tx = intact.inner().clone();
+        stripped_tx.witness_set = TransactionWitnessSet::new();
+        let stripped = CardanoTx::Simple(stripped_tx);
+        assert_eq!(stripped.tx_id(), intact.tx_id());
+        assert!(
+            stripped
+                .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
+                .is_err(),
+            "stripped pre-v16 witness set must fail closed"
+        );
+
+        // Tampering the Reward redeemer permutation must also fail closed under pre-v16-groth16.
+        let mut tampered_tx = intact.inner().clone();
+        let wrong_perm = util::write(&vec![0u32, 1, 2]).unwrap();
+        match tampered_tx.witness_set.redeemers.as_mut().unwrap() {
+            cml_chain::plutus::Redeemers::ArrLegacyRedeemer {
+                arr_legacy_redeemer,
+                ..
+            } => {
+                for r in arr_legacy_redeemer.iter_mut() {
+                    if r.tag == RedeemerTag::Reward {
+                        r.data = PlutusData::new_bytes(wrong_perm.clone());
+                    }
+                }
+            }
+            cml_chain::plutus::Redeemers::MapRedeemerKeyToRedeemerVal {
+                map_redeemer_key_to_redeemer_val,
+                ..
+            } => {
+                for (k, v) in map_redeemer_key_to_redeemer_val.iter_mut() {
+                    if k.tag == RedeemerTag::Reward {
+                        v.data = PlutusData::new_bytes(wrong_perm.clone());
+                    }
+                }
+            }
+        }
+        let tampered = CardanoTx::Simple(tampered_tx);
+        assert_eq!(tampered.tx_id(), intact.tx_id());
+        assert!(
+            tampered
+                .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
+                .is_err(),
+            "tampered pre-v16 permutation must fail closed"
+        );
+    }
 }

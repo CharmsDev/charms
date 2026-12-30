@@ -7,15 +7,18 @@ use charms_client::{
 use charms_data::{Data, SCROLL};
 use cml_chain::{
     Serialize as _, Value,
-    address::EnterpriseAddress,
+    address::{EnterpriseAddress, RewardAddress},
     assets::{Mint, MultiAsset},
-    crypto::{Ed25519KeyHash, TransactionHash},
+    certs::{Certificate, Url},
+    crypto::{AnchorDocHash, Ed25519KeyHash, TransactionHash},
+    governance::{Anchor, GovAction, GovActionId, ProposalProcedure, Vote, Voter, VotingProcedure},
     plutus::PlutusData,
     transaction::{
         DatumOption, TransactionBody, TransactionInput, TransactionWitnessSet,
         cbor_encodings::TransactionBodyEncoding,
     },
 };
+use cml_core::ordered_hash_map::OrderedHashMap;
 use pallas_crypto::hash::Hasher;
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 
@@ -596,4 +599,71 @@ fn trailing_stdin_and_datum_bytes_are_rejected() {
         process(&draft.stdin_for(&tx_with_trailing_datum), &pins()),
         "trailing bytes",
     );
+}
+
+#[test]
+fn disallowed_body_fields_are_rejected_on_spell_and_beam_out_txs() {
+    let mut beamed = Draft::new(
+        token_spell(&[1000]),
+        vec![holding(0xa1, v16_units(&token(), 1000))],
+        vec![output(key_address(2), MultiAsset::new())],
+        mint(&[(v16_script(&token()), &token(), -1000)]),
+    );
+    beamed.spell.tx.beamed_outs = Some(BTreeMap::from([(0, B32([0x07; 32]))]));
+
+    for (label, base) in [("spell", minting()), ("beam_out", beamed)] {
+        let mut with_withdrawals = base.proven();
+        with_withdrawals.body.withdrawals = Some(OrderedHashMap::from_iter([(
+            RewardAddress::new(0, Credential::new_script(ScriptHash::from([0xaa; 28]))),
+            0,
+        )]));
+        assert_rejected(
+            process(&base.stdin_for(&with_withdrawals), &pins()),
+            "withdrawals",
+        );
+
+        let mut with_certs = base.proven();
+        with_certs.body.certs = Some(
+            vec![Certificate::new_stake_registration(Credential::new_script(
+                ScriptHash::from([0xbb; 28]),
+            ))]
+            .into(),
+        );
+        assert_rejected(process(&base.stdin_for(&with_certs), &pins()), "certs");
+
+        let mut with_voting = base.proven();
+        with_voting.body.voting_procedures = Some(OrderedHashMap::from_iter([(
+            Voter::new_d_rep_script_hash(ScriptHash::from([0xcc; 28])),
+            OrderedHashMap::from_iter([(
+                GovActionId::new(TransactionHash::from([0xdd; 32]), 0),
+                VotingProcedure::new(Vote::Yes, None),
+            )]),
+        )]));
+        assert_rejected(
+            process(&base.stdin_for(&with_voting), &pins()),
+            "voting_procedures",
+        );
+
+        let mut with_proposals = base.proven();
+        with_proposals.body.proposal_procedures = Some(
+            vec![ProposalProcedure::new(
+                0,
+                RewardAddress::new(0, Credential::new_pub_key(Ed25519KeyHash::from([0xee; 28]))),
+                GovAction::new_info_action(),
+                Anchor::new(
+                    Url::new("https://example.com".to_string()).unwrap(),
+                    AnchorDocHash::from([0xff; 32]),
+                ),
+            )]
+            .into(),
+        );
+        assert_rejected(
+            process(&base.stdin_for(&with_proposals), &pins()),
+            "proposal_procedures",
+        );
+
+        // Control: without those fields, both spell and beam-out txs still pass.
+        base.process()
+            .unwrap_or_else(|e| panic!("{label} control failed: {e:#}"));
+    }
 }
