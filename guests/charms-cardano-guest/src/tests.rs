@@ -662,7 +662,6 @@ fn disallowed_body_fields_are_rejected_on_spell_and_beam_out_txs() {
             "proposal_procedures",
         );
 
-        // Control: without those fields, both spell and beam-out txs still pass.
         base.process()
             .unwrap_or_else(|e| panic!("{label} control failed: {e:#}"));
     }

@@ -2055,7 +2055,6 @@ mod tests {
         let pins = v16_pins();
         let next_spell = token_spell(1000);
 
-        // Control: intact witness set preserves the non-token SCROLL charm and reports non-plain.
         let (prev_spell, is_plain) = intact
             .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
             .unwrap();
@@ -2063,7 +2062,6 @@ mod tests {
         assert_eq!(prev_spell.tx.outs[0].get(&scroll_index), Some(&Data::from(&7u64)));
         assert_eq!(prev_spell.tx.outs[0].get(&token_index), Some(&Data::from(&1000u64)));
 
-        // Stripping witness_set leaves tx_id unchanged and must fail closed instead of dropping SCROLL.
         let mut stripped_tx = intact_tx.clone();
         stripped_tx.witness_set = TransactionWitnessSet::new();
         let stripped = CardanoTx::Simple(stripped_tx);
@@ -2076,7 +2074,6 @@ mod tests {
             "{err:#}"
         );
 
-        // Replacing the witness with the wrong key must also fail closed.
         let mut wrong_key_tx = intact_tx;
         cosign(&mut wrong_key_tx, &SigningKey::from_bytes(&[0x22; 32]));
         let err = CardanoTx::Simple(wrong_key_tx)
@@ -2087,7 +2084,6 @@ mod tests {
             "{err:#}"
         );
 
-        // Unpinned zero cardano_vkey_hash must fail closed rather than falling back.
         let unpinned = VerificationPins {
             cardano_vkey_hash: [0; 28],
             ..v16_pins()
@@ -2113,7 +2109,6 @@ mod tests {
         let pins = v16_pins();
         let next_spell = NormalizedSpell::default();
 
-        // Control: intact real mainnet v11 tx verifies and preserves its non-token `'c'` charm.
         let (prev_spell, is_plain) = intact
             .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pins)
             .unwrap();
@@ -2125,7 +2120,6 @@ mod tests {
             "fixture must carry a non-token charm"
         );
 
-        // Stripping witness_set leaves tx_id unchanged and must fail closed instead of dropping the charm.
         let mut stripped_tx = intact.inner().clone();
         stripped_tx.witness_set = TransactionWitnessSet::new();
         let stripped = CardanoTx::Simple(stripped_tx);
@@ -2137,7 +2131,6 @@ mod tests {
             "stripped pre-v16 witness set must fail closed"
         );
 
-        // Tampering the Reward redeemer permutation must also fail closed under pre-v16-groth16.
         let mut tampered_tx = intact.inner().clone();
         let wrong_perm = util::write(&vec![0u32, 1, 2]).unwrap();
         match tampered_tx.witness_set.redeemers.as_mut().unwrap() {
@@ -2198,7 +2191,6 @@ mod tests {
             Transaction::new(body, TransactionWitnessSet::new(), true, None)
         };
 
-        // Accepted via inputs, reference_inputs, and collateral_inputs when index < len(T1.outputs).
         for t2 in [
             make_t2(vec![regular_ref.clone()], None, None),
             make_t2(vec![other_input.clone()], Some(vec![regular_ref.clone()]), None),
@@ -2209,7 +2201,6 @@ mod tests {
             assert_eq!(h2, original_tx_body_hash(&t2));
         }
 
-        // Rejected when T2 references collateral_return index (== len(T1.outputs)) or high u64.
         for bad_ref in [collateral_return_ref, high_u64_ref] {
             for t2 in [
                 make_t2(vec![bad_ref.clone()], None, None),
@@ -2220,7 +2211,6 @@ mod tests {
             }
         }
 
-        // Rejected when T1 has zero regular outputs even with collateral_return at index 0.
         let mut zero_out = unsigned_tx(1, vec![]);
         zero_out.body.collateral_return = Some(output(key_address(2), MultiAsset::new()));
         let zero_hash = TransactionHash::from(original_tx_body_hash(&zero_out));
