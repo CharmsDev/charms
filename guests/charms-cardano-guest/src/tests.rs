@@ -2,7 +2,7 @@ use super::*;
 use cbor_event::Sz;
 use charms_client::{
     attestation::test_support::{keygen_falcon_1024, sign_falcon_1024},
-    cardano_tx::policy_id,
+    cardano_tx::{original_tx_body_hash, original_tx_body_hash_from_raw, policy_id},
 };
 use charms_data::{Data, SCROLL};
 use cml_chain::{
