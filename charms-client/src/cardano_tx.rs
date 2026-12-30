@@ -7,7 +7,7 @@ use crate::{
     tx,
     tx::{EnchantedTx, VerificationPins},
 };
-use anyhow::{anyhow, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use charms_data::{App, B32, Charms, Data, NFT, NativeOutput, TOKEN, TxId, UtxoId, util};
 use cml_chain::{
     Deserialize, PolicyId, Serialize,
@@ -144,7 +144,7 @@ impl CardanoTx {
         Ok(spell)
     }
 
-    fn verify_decoded_spell(
+    fn verify_decoded_spell_body(
         &self,
         spell: NormalizedSpell,
         proof: Proof,
@@ -156,7 +156,7 @@ impl CardanoTx {
         let spell = committed_spell(self, spell, &permutation)?;
 
         if spell.version == CURRENT_VERSION {
-            verify_cardano_vkey_witness(tx, &pins.cardano_vkey_hash)?;
+            verify_cardano_required_signer(tx, &pins.cardano_vkey_hash)?;
             v16_outs_comply(&spell, tx, &pins.v16_cardano_script)?;
         } else {
             native_outs_comply(&spell, self)?;
@@ -175,6 +175,31 @@ impl CardanoTx {
         Ok(spell)
     }
 
+    fn verify_decoded_spell(
+        &self,
+        spell: NormalizedSpell,
+        proof: Proof,
+        permutation: Vec<u32>,
+        spell_vk: &[u8; 32],
+        pins: &VerificationPins,
+    ) -> anyhow::Result<NormalizedSpell> {
+        let spell = self.verify_decoded_spell_body(spell, proof, permutation, spell_vk, pins)?;
+        if spell.version == CURRENT_VERSION {
+            verify_cardano_vkey_witness(self.inner(), &pins.cardano_vkey_hash)?;
+        }
+        Ok(spell)
+    }
+
+    fn pre_v16_body_commits_spell(&self, spell: &NormalizedSpell, spell_vk: &[u8; 32]) -> bool {
+        let tx = self.inner();
+        has_required_signer(tx, &PRE_V16_SCROLLS_VKEY_HASH)
+            && !tx.body.inputs.is_empty()
+            && spell.tx.ins.is_none()
+            && spell.tx.outs.len() < tx.body.outputs.len()
+            && tx::spell_vk(spell.version, spell_vk).is_ok()
+            && native_outs_comply(spell, self).is_ok()
+    }
+
     /// [`EnchantedTx::virtual_spell_with_pins`], and whether `self` is a plain CNT transfer:
     /// a transaction without a valid spell, whose virtual spell is only its ledger `TOKEN` CNTs.
     pub fn virtual_spell_and_is_plain(
@@ -183,21 +208,56 @@ impl CardanoTx {
         next_spell: &NormalizedSpell,
         pins: &VerificationPins,
     ) -> anyhow::Result<(NormalizedSpell, bool)> {
-        let verified = match decode_carried(self.inner()) {
-            Ok((spell, proof, permutation)) => {
-                if spell.version == V16 && pins.v16_falcon_pubkey.is_none() {
-                    bail!("no v16 Falcon public key is pinned or attested");
+        let verified = match decode_carried_body(self.inner()) {
+            Ok(CarriedBody::V16 {
+                spell,
+                proof,
+                permutation,
+            }) => {
+                ensure!(
+                    pins.v16_falcon_pubkey.is_some(),
+                    "no v16 Falcon public key is pinned or attested"
+                );
+                ensure!(
+                    pins.cardano_vkey_hash != [0; 28],
+                    "CARDANO_VKEY_HASH is not pinned"
+                );
+                match self.verify_decoded_spell_body(spell, proof, permutation, spell_vk, pins) {
+                    Ok(spell) => {
+                        verify_cardano_vkey_witness(self.inner(), &pins.cardano_vkey_hash)?;
+                        Some(spell)
+                    }
+                    Err(_) => None,
                 }
-                self.verify_decoded_spell(spell, proof, permutation, spell_vk, pins)
             }
-            Err(err) => Err(err),
+            Ok(CarriedBody::PreV16 { spell, proof }) => {
+                if self.pre_v16_body_commits_spell(&spell, spell_vk) {
+                    let permutation = extract_input_permutation(self.inner())?;
+                    #[cfg(feature = "pre-v16-groth16")]
+                    {
+                        Some(self.verify_decoded_spell(spell, proof, permutation, spell_vk, pins)?)
+                    }
+                    #[cfg(not(feature = "pre-v16-groth16"))]
+                    {
+                        self.verify_decoded_spell(spell, proof, permutation, spell_vk, pins)
+                            .ok()
+                    }
+                } else {
+                    extract_input_permutation(self.inner())
+                        .and_then(|permutation| {
+                            self.verify_decoded_spell(spell, proof, permutation, spell_vk, pins)
+                        })
+                        .ok()
+                }
+            }
+            Err(_) => None,
         };
         match verified {
-            Ok(mut spell) => {
+            Some(mut spell) => {
                 spell.tx.coins = Some(self.all_coin_outs(&spell)?);
                 Ok((spell, false))
             }
-            Err(_) => Ok((self.token_virtual_spell(next_spell, pins)?, true)),
+            None => Ok((self.token_virtual_spell(next_spell, pins)?, true)),
         }
     }
 }
@@ -305,16 +365,30 @@ pub struct OutputContent {
 /// v16 datum payload: `(spell, falcon_proof, input_permutation)`.
 type V16Carried = (NormalizedSpell, Proof, Vec<u32>);
 
-/// Decodes `(spell, proof, input_permutation)`. A v16 spell carries its permutation in the
-/// datum; a pre-v16 spell carries it in the withdraw-0 redeemer.
-pub(crate) fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
+enum CarriedBody {
+    V16 {
+        spell: NormalizedSpell,
+        proof: Proof,
+        permutation: Vec<u32>,
+    },
+    PreV16 {
+        spell: NormalizedSpell,
+        proof: Proof,
+    },
+}
+
+fn decode_carried_body(tx: &Transaction) -> anyhow::Result<CarriedBody> {
     let data = extract_single_bytes_datum(&tx.body.outputs)?;
     if let Ok((spell, proof, permutation)) = util::read_exact::<V16Carried>(data.as_slice()) {
         ensure!(
             spell.version == CURRENT_VERSION,
             "a 3-tuple datum must carry a v{CURRENT_VERSION} spell"
         );
-        return Ok((spell, proof, permutation));
+        return Ok(CarriedBody::V16 {
+            spell,
+            proof,
+            permutation,
+        });
     }
     let (spell, proof): (NormalizedSpell, Proof) = util::read_exact(data.as_slice())
         .map_err(|e| anyhow!("could not parse spell and proof: {}", e))?;
@@ -322,7 +396,22 @@ pub(crate) fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
         spell.version < CURRENT_VERSION,
         "a v{CURRENT_VERSION} spell must carry its input permutation in the datum"
     );
-    Ok((spell, proof, extract_input_permutation(tx)?))
+    Ok(CarriedBody::PreV16 { spell, proof })
+}
+
+/// Decodes `(spell, proof, input_permutation)`. A v16 spell carries its permutation in the
+/// datum; a pre-v16 spell carries it in the withdraw-0 redeemer.
+pub(crate) fn decode_carried(tx: &Transaction) -> anyhow::Result<V16Carried> {
+    match decode_carried_body(tx)? {
+        CarriedBody::V16 {
+            spell,
+            proof,
+            permutation,
+        } => Ok((spell, proof, permutation)),
+        CarriedBody::PreV16 { spell, proof } => {
+            Ok((spell, proof, extract_input_permutation(tx)?))
+        }
+    }
 }
 
 fn committed_spell(
@@ -411,16 +500,92 @@ pub fn original_tx_body_hash(tx: &Transaction) -> [u8; 32] {
     tx.body.hash().into()
 }
 
-fn verify_cardano_vkey_witness(tx: &Transaction, vkey_hash: &[u8; 28]) -> anyhow::Result<()> {
+/// Decodes `raw_tx_cbor` and returns `(tx, body_hash)` where `body_hash` is the `Blake2b-256` of
+/// the original body bytes as sent. Rejects transactions whose decoded body does not re-encode to
+/// `body_hash`, so callers inspect the exact body committed by `body_hash`.
+pub fn decode_tx_with_original_body_hash(
+    raw_tx_cbor: &[u8],
+) -> anyhow::Result<(Transaction, [u8; 32])> {
+    let body_hash = original_tx_body_hash_from_raw(raw_tx_cbor)?;
+    let tx = Transaction::from_cbor_bytes(raw_tx_cbor)
+        .map_err(|e| anyhow!("could not decode the transaction: {e}"))?;
+    ensure!(
+        original_tx_body_hash(&tx) == body_hash,
+        "the decoded body does not re-encode to the body as sent"
+    );
+    Ok((tx, body_hash))
+}
+
+/// Checks that `raw_tx` (`T1`) has at least one regular output and that `raw_confirming_tx` (`T2`)
+/// references `(tx_id(T1), i)` with `i < T1.body.outputs.len()` via `inputs`, `reference_inputs`,
+/// or `collateral_inputs`, returning `(tx_body_hash(T1), tx_body_hash(T2))`.
+///
+/// Phase-1 validation requires every spend, reference, and collateral input to exist in the UTxO
+/// set before scripts run, while a phase-2-invalid transaction creates only `collateral_return`
+/// at index `T1.body.outputs.len()`. Requiring `i < T1.body.outputs.len()` excludes
+/// `collateral_return`, proving `T1` passed phase 2 once both `T1` and `T2` are Mithril-certified.
+pub fn verify_tx_confirmed_by(
+    raw_tx: &[u8],
+    raw_confirming_tx: &[u8],
+) -> anyhow::Result<([u8; 32], [u8; 32])> {
+    let (tx, tx_body_hash) =
+        decode_tx_with_original_body_hash(raw_tx).context("invalid transaction")?;
+    ensure!(
+        !tx.body.outputs.is_empty(),
+        "transaction must have at least one output"
+    );
+    let (confirming_tx, confirming_tx_body_hash) =
+        decode_tx_with_original_body_hash(raw_confirming_tx)
+            .context("invalid confirming transaction")?;
+    let outputs_len = u64::try_from(tx.body.outputs.len())
+        .map_err(|_| anyhow!("transaction output count overflows u64"))?;
+    let references_regular_output = confirming_tx
+        .body
+        .inputs
+        .iter()
+        .chain(
+            confirming_tx
+                .body
+                .reference_inputs
+                .iter()
+                .flat_map(|s| s.iter()),
+        )
+        .chain(
+            confirming_tx
+                .body
+                .collateral_inputs
+                .iter()
+                .flat_map(|s| s.iter()),
+        )
+        .any(|input| {
+            <[u8; 32]>::from(input.transaction_id) == tx_body_hash && input.index < outputs_len
+        });
+    ensure!(
+        references_regular_output,
+        "confirming transaction does not reference any regular output of the certified transaction"
+    );
+    Ok((tx_body_hash, confirming_tx_body_hash))
+}
+
+fn has_required_signer(tx: &Transaction, vkey_hash: &[u8; 28]) -> bool {
+    tx.body
+        .required_signers
+        .iter()
+        .flat_map(|signers| signers.iter())
+        .any(|signer| signer.to_raw_bytes() == vkey_hash)
+}
+
+fn verify_cardano_required_signer(tx: &Transaction, vkey_hash: &[u8; 28]) -> anyhow::Result<()> {
     ensure!(*vkey_hash != [0; 28], "CARDANO_VKEY_HASH is not pinned");
     ensure!(
-        (tx.body
-            .required_signers
-            .iter()
-            .flat_map(|signers| signers.iter()))
-        .any(|signer| signer.to_raw_bytes() == vkey_hash),
+        has_required_signer(tx, vkey_hash),
         "CARDANO_VKEY_HASH is not a required signer"
     );
+    Ok(())
+}
+
+fn verify_cardano_vkey_witness(tx: &Transaction, vkey_hash: &[u8; 28]) -> anyhow::Result<()> {
+    ensure!(*vkey_hash != [0; 28], "CARDANO_VKEY_HASH is not pinned");
     let body_hash = original_tx_body_hash(tx);
     let witnessed = (tx.witness_set.vkeywitnesses.iter())
         .flat_map(|witnesses| witnesses.iter())
@@ -523,6 +688,11 @@ pub const PRE_V16_BURN_SCRIPT_BYTES: &[u8] = &hex!(
 /// Script hash of [`PRE_V16_BURN_SCRIPT_BYTES`].
 pub const PRE_V16_BURN_SCRIPT_HASH: [u8; 28] =
     hex!("0c1af4c02d5c61fc1976fec764becf8ffe6fe863dc90c468d4864313");
+
+/// Key hash of the pre-v16 `scrolls_cardano` canister (`Blake2b-224` of its Ed25519 signing
+/// key), required in `body.required_signers` on pre-v16 Cardano spell transactions.
+pub const PRE_V16_SCROLLS_VKEY_HASH: [u8; 28] =
+    hex!("15bf560dabf4fe7f7ef78ac49c4fa846ebcde7009b1e886dd70d350d");
 
 /// `V16_CARDANO_SCRIPT` applied to `app_vk`: the script behind that app's minting policy and
 /// Scrolls spend address.
@@ -1511,6 +1681,25 @@ mod tests {
         );
     }
 
+    /// Extraction and virtual-spell derivation both fail closed with `expected`.
+    fn assert_fails_closed(tx: Transaction, pins: &VerificationPins, expected: &str) {
+        let tx = CardanoTx::Simple(tx);
+        let err = tx
+            .extract_and_verify_spell_with_pins(&[0; 32], pins)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(expected),
+            "`{err:#}` should mention `{expected}`"
+        );
+        let err = tx
+            .virtual_spell_and_is_plain(&[0; 32], &token_spell(0), pins)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(expected),
+            "`{err:#}` should mention `{expected}`"
+        );
+    }
+
     #[test]
     fn v16_extraction_rejects_unsigned_or_noncompliant_transactions() {
         let pins = v16_pins();
@@ -1532,17 +1721,17 @@ mod tests {
             cardano_vkey_hash: [0; 28],
             ..v16_pins()
         };
-        assert_rejected(signed(), &unpinned, "CARDANO_VKEY_HASH is not pinned");
+        assert_fails_closed(signed(), &unpinned, "CARDANO_VKEY_HASH is not pinned");
         let mut not_required = signed();
         not_required.body.required_signers = None;
         cosign(&mut not_required, &cosigner());
         assert_rejected(not_required, &pins, "is not a required signer");
         let mut mutated = signed();
         mutated.body.fee += 1;
-        assert_rejected(mutated, &pins, "no valid CARDANO_VKEY witness");
+        assert_fails_closed(mutated, &pins, "no valid CARDANO_VKEY witness");
         let mut wrong_key = signed();
         cosign(&mut wrong_key, &SigningKey::from_bytes(&[0x22; 32]));
-        assert_rejected(wrong_key, &pins, "no valid CARDANO_VKEY witness");
+        assert_fails_closed(wrong_key, &pins, "no valid CARDANO_VKEY witness");
 
         let no_script = VerificationPins {
             v16_cardano_script: Vec::new(),
@@ -1553,15 +1742,7 @@ mod tests {
             v16_falcon_pubkey: None,
             ..v16_pins()
         };
-        let signed_cardano = CardanoTx::Simple(signed());
-        let err = signed_cardano
-            .extract_and_verify_spell_with_pins(&[0; 32], &no_falcon)
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("no v16 Falcon public key"), "{err:#}");
-        let err = signed_cardano
-            .virtual_spell_and_is_plain(&[0; 32], &token_spell(0), &no_falcon)
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("no v16 Falcon public key"), "{err:#}");
+        assert_fails_closed(signed(), &no_falcon, "no v16 Falcon public key");
 
         let mut forged = carrying(
             &spell,
@@ -1763,7 +1944,7 @@ mod tests {
 
         let pre_v16_only = VerificationPins {
             v16_cardano_script: Vec::new(),
-            ..test_falcon::pins()
+            ..v16_pins()
         };
         let virtual_spell = tx
             .virtual_spell_with_pins(&[0; 32], &next_spell, &pre_v16_only)
@@ -1779,6 +1960,18 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("no v16 Falcon public key"),
+            "{err:#}"
+        );
+
+        let missing_vkey_hash = VerificationPins {
+            cardano_vkey_hash: [0; 28],
+            ..v16_pins()
+        };
+        let err = tx
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &missing_vkey_hash)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("CARDANO_VKEY_HASH is not pinned"),
             "{err:#}"
         );
     }
@@ -1977,5 +2170,63 @@ mod tests {
                 .is_err(),
             "tampered pre-v16 permutation must fail closed"
         );
+    }
+
+    #[test]
+    fn verify_tx_confirmed_by_checks_regular_outputs_across_input_sets() {
+        let mut t1 = unsigned_tx(1, vec![output(key_address(1), MultiAsset::new())]);
+        t1.body.collateral_return = Some(output(key_address(2), MultiAsset::new()));
+        let t1_raw = t1.to_cbor_bytes();
+        let t1_hash = original_tx_body_hash(&t1);
+        let t1_tx_hash = TransactionHash::from(t1_hash);
+
+        let other_input = TransactionInput::new(TransactionHash::from([0x99; 32]), 0);
+        let regular_ref = TransactionInput::new(t1_tx_hash, 0);
+        let collateral_return_ref = TransactionInput::new(t1_tx_hash, 1);
+        let high_u64_ref = TransactionInput::new(t1_tx_hash, 1u64 << 32);
+
+        let make_t2 = |inputs: Vec<TransactionInput>,
+                       reference_inputs: Option<Vec<TransactionInput>>,
+                       collateral_inputs: Option<Vec<TransactionInput>>| {
+            let mut body = TransactionBody::new(
+                inputs.into(),
+                vec![output(key_address(3), MultiAsset::new())],
+                200_000,
+            );
+            body.reference_inputs = reference_inputs.map(Into::into);
+            body.collateral_inputs = collateral_inputs.map(Into::into);
+            Transaction::new(body, TransactionWitnessSet::new(), true, None)
+        };
+
+        // Accepted via inputs, reference_inputs, and collateral_inputs when index < len(T1.outputs).
+        for t2 in [
+            make_t2(vec![regular_ref.clone()], None, None),
+            make_t2(vec![other_input.clone()], Some(vec![regular_ref.clone()]), None),
+            make_t2(vec![other_input.clone()], None, Some(vec![regular_ref])),
+        ] {
+            let (h1, h2) = verify_tx_confirmed_by(&t1_raw, &t2.to_cbor_bytes()).unwrap();
+            assert_eq!(h1, t1_hash);
+            assert_eq!(h2, original_tx_body_hash(&t2));
+        }
+
+        // Rejected when T2 references collateral_return index (== len(T1.outputs)) or high u64.
+        for bad_ref in [collateral_return_ref, high_u64_ref] {
+            for t2 in [
+                make_t2(vec![bad_ref.clone()], None, None),
+                make_t2(vec![other_input.clone()], Some(vec![bad_ref.clone()]), None),
+                make_t2(vec![other_input.clone()], None, Some(vec![bad_ref])),
+            ] {
+                assert!(verify_tx_confirmed_by(&t1_raw, &t2.to_cbor_bytes()).is_err());
+            }
+        }
+
+        // Rejected when T1 has zero regular outputs even with collateral_return at index 0.
+        let mut zero_out = unsigned_tx(1, vec![]);
+        zero_out.body.collateral_return = Some(output(key_address(2), MultiAsset::new()));
+        let zero_hash = TransactionHash::from(original_tx_body_hash(&zero_out));
+        let t2_zero = make_t2(vec![TransactionInput::new(zero_hash, 0)], None, None);
+        let err = verify_tx_confirmed_by(&zero_out.to_cbor_bytes(), &t2_zero.to_cbor_bytes())
+            .unwrap_err();
+        assert!(err.to_string().contains("at least one output"), "{err:#}");
     }
 }
