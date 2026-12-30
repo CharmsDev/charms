@@ -1,8 +1,9 @@
 //! ICP canister that certifies Cardano transaction finality.
 //!
 //! `certify_final` verifies a Mithril certificate chain back to the pinned mainnet
-//! genesis key, checks Merkle inclusion and depth, then signs the Cardano finality
-//! message with hedged Falcon-1024.
+//! genesis key, checks Merkle inclusion and depth for both the transaction (`T1`) and a
+//! confirming transaction (`T2`) referencing a regular output of `T1`, then signs the
+//! Cardano finality message with hedged Falcon-1024.
 
 #![warn(missing_docs)]
 
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 use candid::{CandidType, Deserialize};
 use charms_client::{
-    cardano_tx::original_tx_body_hash_from_raw, finality::cardano_finality_message,
+    cardano_tx::verify_tx_confirmed_by, finality::cardano_finality_message,
 };
 use finality_falcon::{
     FinalityChain, FinalitySigner, HedgeStatusResult, InitArgs, ProvisionResult,
@@ -29,16 +30,23 @@ use serde_bytes::ByteBuf;
 
 const FINALITY_CHAIN: FinalityChain = FinalityChain::Cardano;
 
-/// A Cardano transaction and the Mithril data proving it final.
+/// A Cardano transaction (`T1`), a confirming transaction (`T2`) referencing a regular output of
+/// `T1`, and the Mithril data proving both final.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct FinalityProof {
-    /// The raw transaction CBOR.
+    /// The raw transaction CBOR of the transaction being certified (`T1`).
     tx: Vec<u8>,
     /// Mithril certificate JSON, in chain order, extending a verified certificate or starting at
     /// the genesis certificate.
     certificates: Vec<String>,
-    /// Mithril Cardano transactions proof JSON for `tx`, against a verified certificate.
+    /// Mithril Cardano transactions proof JSON for `tx` (`T1`), against a verified certificate.
     transactions_proof: String,
+    /// Raw transaction CBOR of a confirming transaction (`T2`) referencing `(tx_id(T1), i)` with
+    /// `i < len(T1.body.outputs)` in `inputs`, `reference_inputs`, or `collateral_inputs`.
+    confirming_tx: Vec<u8>,
+    /// Mithril Cardano transactions proof JSON for `confirming_tx` (`T2`), against a verified
+    /// certificate.
+    confirming_transactions_proof: String,
 }
 
 /// Falcon-1024 signature over `cardano_finality_message(tx_body_hash)`.
@@ -228,6 +236,14 @@ fn check_proof_bounds(proof: &FinalityProof) -> anyhow::Result<()> {
         proof.transactions_proof.len() <= MAX_TRANSACTIONS_PROOF_BYTES,
         "transactions_proof exceeds {MAX_TRANSACTIONS_PROOF_BYTES} bytes"
     );
+    anyhow::ensure!(
+        proof.confirming_tx.len() <= MAX_TX_BYTES,
+        "confirming_tx exceeds {MAX_TX_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        proof.confirming_transactions_proof.len() <= MAX_TRANSACTIONS_PROOF_BYTES,
+        "confirming_transactions_proof exceeds {MAX_TRANSACTIONS_PROOF_BYTES} bytes"
+    );
     check_certificates_bounds(&proof.certificates)
 }
 
@@ -252,12 +268,20 @@ fn add(chain: &mut VerifiedChain, certificates: &[String]) -> anyhow::Result<()>
 }
 
 fn verify_final(chain: &mut VerifiedChain, proof: &FinalityProof) -> anyhow::Result<[u8; 32]> {
-    let tx_body_hash = original_tx_body_hash_from_raw(&proof.tx)?;
+    let (tx_body_hash, confirming_tx_body_hash) =
+        verify_tx_confirmed_by(&proof.tx, &proof.confirming_tx)?;
     add(chain, &proof.certificates)?;
     let transactions_proof = parse_transactions_proof(&proof.transactions_proof)?;
     chain.verify_transaction(
         &tx_body_hash,
         &transactions_proof,
+        MIN_CARDANO_FINALITY_DEPTH,
+    )?;
+    let confirming_transactions_proof =
+        parse_transactions_proof(&proof.confirming_transactions_proof)?;
+    chain.verify_transaction(
+        &confirming_tx_body_hash,
+        &confirming_transactions_proof,
         MIN_CARDANO_FINALITY_DEPTH,
     )?;
     Ok(tx_body_hash)
@@ -344,6 +368,7 @@ pub fn get_candid_pointer() -> *mut std::os::raw::c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use charms_client::cardano_tx::original_tx_body_hash_from_raw;
     use charms_client::finality::verify_falcon_finality;
     use finality_falcon::{
         CachedPublicKey, FinalityHedgeStore, HedgeSlot, PROVISIONED_TAG, PUBLIC_KEY_LEN,
@@ -351,7 +376,10 @@ mod tests {
     };
     use ic_stable_structures::Memory;
     use mithril_common::messages::CertificateMessage;
-    use mithril_verify::tests::{Fixture, TX, TX_BLOCK, fixture, tx_body_hash};
+    use mithril_verify::tests::{
+        ConfirmingInputKind, Fixture, TX_BLOCK, build_cardano_tx, build_confirming_tx, fixture,
+        fixture_with_txs, sample_t1, sample_t2, tx_body_hash,
+    };
     use std::task::{Context, Poll, Waker};
 
     const GENESIS_CERTIFICATE: &str = include_str!("../testdata/genesis-certificate.json");
@@ -394,7 +422,7 @@ mod tests {
         }
     }
 
-    fn finality_proof(f: Fixture) -> FinalityProof {
+    fn finality_proof_for(f: Fixture, tx: Vec<u8>, confirming_tx: Vec<u8>) -> FinalityProof {
         let certificates = f
             .certificates
             .into_iter()
@@ -403,11 +431,18 @@ mod tests {
                 serde_json::to_string(&message).unwrap()
             })
             .collect();
+        let proof_json = serde_json::to_string(&f.proof).unwrap();
         FinalityProof {
-            tx: TX.to_vec(),
+            tx,
             certificates,
-            transactions_proof: serde_json::to_string(&f.proof).unwrap(),
+            transactions_proof: proof_json.clone(),
+            confirming_tx,
+            confirming_transactions_proof: proof_json,
         }
+    }
+
+    fn finality_proof(f: Fixture) -> FinalityProof {
+        finality_proof_for(f, sample_t1(), sample_t2())
     }
 
     #[test]
@@ -496,6 +531,133 @@ mod tests {
         let batch = vec!["{}".to_string(); MAX_CERTIFICATES_PER_CALL + 1];
         let err = add_certificates(batch).unwrap_err();
         assert!(err.contains("too many certificates"), "{err}");
+    }
+
+    #[test]
+    fn invalid_t1_without_t2_is_rejected() {
+        let invalid_t1 = build_cardano_tx(1, true, false);
+        let invalid_t1_hash = original_tx_body_hash_from_raw(&invalid_t1).unwrap();
+        let f = fixture_with_txs(
+            MITHRIL_NETWORK,
+            &[(TX_BLOCK, invalid_t1_hash)],
+            TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH,
+        );
+        let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+        let mut proof = finality_proof_for(f, invalid_t1, Vec::new());
+        proof.confirming_transactions_proof.clear();
+        let err = verify_final(&mut chain, &proof).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid confirming transaction"),
+            "{err:#}"
+        );
+
+        let empty_t1 = build_cardano_tx(0, true, false);
+        let empty_t1_hash = original_tx_body_hash_from_raw(&empty_t1).unwrap();
+        let t2 = build_confirming_tx(empty_t1_hash, 0, ConfirmingInputKind::Input);
+        let t2_hash = original_tx_body_hash_from_raw(&t2).unwrap();
+        let f = fixture_with_txs(
+            MITHRIL_NETWORK,
+            &[(TX_BLOCK, empty_t1_hash), (TX_BLOCK, t2_hash)],
+            TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH,
+        );
+        let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+        let proof = finality_proof_for(f, empty_t1, t2);
+        let err = verify_final(&mut chain, &proof).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("at least one output"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn t2_referencing_collateral_return_index_is_rejected() {
+        let t1 = build_cardano_tx(1, true, false);
+        let t1_hash = original_tx_body_hash_from_raw(&t1).unwrap();
+        for kind in [
+            ConfirmingInputKind::Input,
+            ConfirmingInputKind::ReferenceInput,
+            ConfirmingInputKind::CollateralInput,
+        ] {
+            for bad_index in [1u64, 1u64 << 32] {
+                let t2 = build_confirming_tx(t1_hash, bad_index, kind);
+                let t2_hash = original_tx_body_hash_from_raw(&t2).unwrap();
+                let f = fixture_with_txs(
+                    MITHRIL_NETWORK,
+                    &[(TX_BLOCK, t1_hash), (TX_BLOCK, t2_hash)],
+                    TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH,
+                );
+                let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+                let proof = finality_proof_for(f, t1.clone(), t2);
+                let err = verify_final(&mut chain, &proof).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("does not reference any regular output"),
+                    "kind={kind:?}, index={bad_index}: {err:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uncertified_or_shallow_t2_is_rejected() {
+        let t1 = sample_t1();
+        let t1_hash = original_tx_body_hash_from_raw(&t1).unwrap();
+        let t2 = sample_t2();
+        let t2_hash = original_tx_body_hash_from_raw(&t2).unwrap();
+
+        let f = fixture_with_txs(
+            MITHRIL_NETWORK,
+            &[(TX_BLOCK, t1_hash)],
+            TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH,
+        );
+        let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+        let proof = finality_proof_for(f, t1.clone(), t2.clone());
+        let err = verify_final(&mut chain, &proof).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the proof does not certify"),
+            "{err:#}"
+        );
+
+        let f = fixture_with_txs(
+            MITHRIL_NETWORK,
+            &[(TX_BLOCK, t1_hash), (TX_BLOCK + 1, t2_hash)],
+            TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH,
+        );
+        let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+        let proof = finality_proof_for(f, t1, t2);
+        let err = verify_final(&mut chain, &proof).unwrap_err();
+        assert_eq!(err.to_string(), "the transaction is not 180 blocks deep");
+    }
+
+    #[test]
+    fn valid_t1_with_t2_via_inputs_reference_inputs_and_collateral_inputs_is_accepted() {
+        setup_test_hedge();
+        let finality_vkey = hex::decode(vkey().unwrap()).unwrap();
+        let t1 = sample_t1();
+        let t1_hash = original_tx_body_hash_from_raw(&t1).unwrap();
+
+        for kind in [
+            ConfirmingInputKind::Input,
+            ConfirmingInputKind::ReferenceInput,
+            ConfirmingInputKind::CollateralInput,
+        ] {
+            let t2 = build_confirming_tx(t1_hash, 0, kind);
+            let t2_hash = original_tx_body_hash_from_raw(&t2).unwrap();
+            let f = fixture_with_txs(
+                MITHRIL_NETWORK,
+                &[(TX_BLOCK, t1_hash), (TX_BLOCK, t2_hash)],
+                TX_BLOCK + MIN_CARDANO_FINALITY_DEPTH,
+            );
+            let mut chain = VerifiedChain::new(f.genesis_vk, MITHRIL_NETWORK);
+            let proof = finality_proof_for(f, t1.clone(), t2);
+            let verified_hash = verify_final(&mut chain, &proof).unwrap();
+            assert_eq!(verified_hash, t1_hash);
+            let cert = block_on(certify(verified_hash)).unwrap();
+            assert!(verify_falcon_finality(
+                Some(&finality_vkey),
+                &cardano_finality_message(&t1_hash),
+                &cert.signature
+            ));
+        }
     }
 
     #[test]
