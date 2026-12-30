@@ -222,6 +222,10 @@ impl CardanoTx {
                     pins.cardano_vkey_hash != [0; 28],
                     "CARDANO_VKEY_HASH is not pinned"
                 );
+                ensure!(
+                    !pins.v16_cardano_script.is_empty(),
+                    "V16_CARDANO_SCRIPT is not pinned"
+                );
                 match self.verify_decoded_spell_body(spell, proof, permutation, spell_vk, pins) {
                     Ok(spell) => {
                         verify_cardano_vkey_witness(self.inner(), &pins.cardano_vkey_hash)?;
@@ -1737,7 +1741,7 @@ mod tests {
             v16_cardano_script: Vec::new(),
             ..v16_pins()
         };
-        assert_rejected(signed(), &no_script, "V16_CARDANO_SCRIPT is not pinned");
+        assert_fails_closed(signed(), &no_script, "V16_CARDANO_SCRIPT is not pinned");
         let no_falcon = VerificationPins {
             v16_falcon_pubkey: None,
             ..v16_pins()
@@ -1924,7 +1928,7 @@ mod tests {
         tokens.set(policy_id(&token).0, asset_name(&token), 3);
         let tx = CardanoTx::Simple(carrying(
             &claimed,
-            &[output(spend_address(&scroll), tokens)],
+            &[output(spend_address(&scroll), tokens.clone())],
             &[0],
             vec![0; 1280],
         ));
@@ -1946,7 +1950,19 @@ mod tests {
             v16_cardano_script: Vec::new(),
             ..v16_pins()
         };
-        let virtual_spell = tx
+        let err = tx
+            .virtual_spell_and_is_plain(&[0; 32], &next_spell, &pre_v16_only)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("V16_CARDANO_SCRIPT is not pinned"),
+            "{err:#}"
+        );
+
+        let datum_less = CardanoTx::Simple(unsigned_tx(
+            1,
+            vec![output(spend_address(&scroll), tokens)],
+        ));
+        let virtual_spell = datum_less
             .virtual_spell_with_pins(&[0; 32], &next_spell, &pre_v16_only)
             .unwrap();
         assert_eq!(
