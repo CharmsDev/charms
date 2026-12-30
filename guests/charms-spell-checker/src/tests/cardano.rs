@@ -156,13 +156,20 @@ fn non_token_state_needs_a_cosigned_v16_prev_tx() {
 
     let mut unsigned = cosigned.clone();
     unsigned.witness_set.vkeywitnesses = None;
+    let mut wrong_key = cosigned.clone();
+    cosign(&mut wrong_key, &ed25519_key(0x22));
+    for tampered_witness in [unsigned, wrong_key] {
+        assert_rejected(
+            &token_only(&tampered_witness),
+            "no valid CARDANO_VKEY witness",
+        );
+    }
+
     let mut not_required = cosigned.clone();
     not_required.body.required_signers = None;
     cosign(&mut not_required, &cosigner());
-    let mut wrong_key = cosigned.clone();
-    cosign(&mut wrong_key, &ed25519_key(0x22));
     let other_vk = v16_tx_under(&[0x17; 32], &carried, &outputs);
-    for plain in [unsigned, not_required, wrong_key, other_vk] {
+    for plain in [not_required, other_vk] {
         check(&token_only(&plain)).unwrap();
     }
 }

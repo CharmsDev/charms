@@ -402,10 +402,138 @@ pub(crate) mod tests {
     const GENESIS_CERTIFICATE_HASH: &str =
         "25acfcfe76db231ca9fb394937e9ebde07ba3608cffd51e3a164413bb83bf641";
 
-    /// A transaction with no inputs, no outputs and no fee.
-    pub(crate) const TX: [u8; 11] = hex!("84a30080018002 00a0f5f6");
     /// The last block of the range `[90, 105)`, where the range bound is exact.
     pub(crate) const TX_BLOCK: u64 = 104;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum ConfirmingInputKind {
+        Input,
+        ReferenceInput,
+        CollateralInput,
+    }
+
+    fn encode_cbor_uint(buf: &mut Vec<u8>, value: u64) {
+        if value < 24 {
+            buf.push(value as u8);
+        } else if value <= u8::MAX as u64 {
+            buf.push(0x18);
+            buf.push(value as u8);
+        } else if value <= u16::MAX as u64 {
+            buf.push(0x19);
+            buf.extend_from_slice(&(value as u16).to_be_bytes());
+        } else if value <= u32::MAX as u64 {
+            buf.push(0x1a);
+            buf.extend_from_slice(&(value as u32).to_be_bytes());
+        } else {
+            buf.push(0x1b);
+            buf.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    fn encode_tx_input(buf: &mut Vec<u8>, tx_hash: &[u8; 32], index: u64) {
+        buf.push(0x82);
+        buf.extend_from_slice(&[0x58, 0x20]);
+        buf.extend_from_slice(tx_hash);
+        encode_cbor_uint(buf, index);
+    }
+
+    fn encode_tx_output(buf: &mut Vec<u8>, addr_seed: u8) {
+        buf.push(0x82);
+        buf.extend_from_slice(&[0x58, 0x1d, 0x61]);
+        buf.extend_from_slice(&[addr_seed; 28]);
+        encode_cbor_uint(buf, 1_000_000);
+    }
+
+    const CBOR_KEY_INPUTS: u8 = 0x00;
+    const CBOR_KEY_OUTPUTS: u8 = 0x01;
+    const CBOR_KEY_FEE: u8 = 0x02;
+    const CBOR_KEY_COLLATERAL_INPUTS: u8 = 0x0d;
+    const CBOR_KEY_COLLATERAL_RETURN: u8 = 0x10;
+    const CBOR_KEY_REFERENCE_INPUTS: u8 = 0x12;
+
+    /// Minimal valid Cardano CBOR transaction with `num_outputs` regular outputs, optional
+    /// `collateral_return` (at ledger index `num_outputs` when invalid), and `is_valid`.
+    pub(crate) fn build_cardano_tx(
+        num_outputs: usize,
+        with_collateral_return: bool,
+        is_valid: bool,
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(0x84);
+        let map_len = 3 + usize::from(with_collateral_return);
+        raw.push(0xa0 + map_len as u8);
+        raw.push(CBOR_KEY_INPUTS);
+        raw.push(0x81);
+        encode_tx_input(&mut raw, &[0x41; 32], 0);
+        raw.push(CBOR_KEY_OUTPUTS);
+        raw.push(0x80 + num_outputs as u8);
+        for i in 0..num_outputs {
+            encode_tx_output(&mut raw, 0x51 + i as u8);
+        }
+        raw.push(CBOR_KEY_FEE);
+        encode_cbor_uint(&mut raw, 200_000);
+        if with_collateral_return {
+            raw.push(CBOR_KEY_COLLATERAL_RETURN);
+            encode_tx_output(&mut raw, 0x5f);
+        }
+        raw.push(0xa0);
+        raw.push(if is_valid { 0xf5 } else { 0xf4 });
+        raw.push(0xf6);
+        raw
+    }
+
+    /// Minimal valid Cardano CBOR transaction referencing `(target_hash, index)` in `kind`.
+    pub(crate) fn build_confirming_tx(
+        target_hash: [u8; 32],
+        index: u64,
+        kind: ConfirmingInputKind,
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(0x84);
+        let map_len = match kind {
+            ConfirmingInputKind::Input => 3u8,
+            ConfirmingInputKind::ReferenceInput | ConfirmingInputKind::CollateralInput => 4u8,
+        };
+        raw.push(0xa0 + map_len);
+        raw.push(CBOR_KEY_INPUTS);
+        raw.push(0x81);
+        match kind {
+            ConfirmingInputKind::Input => encode_tx_input(&mut raw, &target_hash, index),
+            ConfirmingInputKind::ReferenceInput | ConfirmingInputKind::CollateralInput => {
+                encode_tx_input(&mut raw, &[0x77; 32], 0)
+            }
+        }
+        raw.push(CBOR_KEY_OUTPUTS);
+        raw.push(0x81);
+        encode_tx_output(&mut raw, 0x61);
+        raw.push(CBOR_KEY_FEE);
+        encode_cbor_uint(&mut raw, 200_000);
+        match kind {
+            ConfirmingInputKind::Input => {}
+            ConfirmingInputKind::CollateralInput => {
+                raw.push(CBOR_KEY_COLLATERAL_INPUTS);
+                raw.push(0x81);
+                encode_tx_input(&mut raw, &target_hash, index);
+            }
+            ConfirmingInputKind::ReferenceInput => {
+                raw.push(CBOR_KEY_REFERENCE_INPUTS);
+                raw.push(0x81);
+                encode_tx_input(&mut raw, &target_hash, index);
+            }
+        }
+        raw.push(0xa0);
+        raw.push(0xf5);
+        raw.push(0xf6);
+        raw
+    }
+
+    pub(crate) fn sample_t1() -> Vec<u8> {
+        build_cardano_tx(1, true, true)
+    }
+
+    pub(crate) fn sample_t2() -> Vec<u8> {
+        build_confirming_tx(tx_body_hash(), 0, ConfirmingInputKind::Input)
+    }
 
     pub(crate) struct Fixture {
         pub(crate) genesis_vk: [u8; 32],
@@ -415,13 +543,31 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture(network: &str, latest_block: u64) -> Fixture {
-        fixture_at(network, TX_BLOCK, latest_block)
+        fixture_with_txs(
+            network,
+            &[
+                (TX_BLOCK, tx_body_hash()),
+                (TX_BLOCK, original_tx_body_hash_from_raw(&sample_t2()).unwrap()),
+            ],
+            latest_block,
+        )
     }
 
     /// A chain of four certificates over three epochs whose tip certifies a transactions set
-    /// holding [`TX`] at `tx_block`, with `latest_block` as the latest block.
-    fn fixture_at(network: &str, tx_block: u64, latest_block: u64) -> Fixture {
-        let set_proof = transactions_set_proof(tx_block, "a-neighbour");
+    /// holding every `(block, tx_hash)` in `txs`, with `latest_block` as the latest block.
+    pub(crate) fn fixture_with_txs(
+        network: &str,
+        txs: &[(u64, [u8; 32])],
+        latest_block: u64,
+    ) -> Fixture {
+        let mut leaves = vec![(BlockNumber(12), "an-earlier-transaction".to_string())];
+        for (block, hash) in txs {
+            leaves.push((BlockNumber(*block), hex::encode(hash)));
+        }
+        leaves.push((BlockNumber(TX_BLOCK), "a-neighbour".to_string()));
+        leaves.push((BlockNumber(130), "a-later-transaction".to_string()));
+        let set_proof =
+            CardanoTransactionsSetProof::from_leaves::<MKTreeStoreInMemory>(&leaves).unwrap();
         // The builder only takes `'static` processors.
         let network: &'static str = network.to_string().leak();
         let merkle_root: &'static str = set_proof.merkle_root().leak();
@@ -455,6 +601,10 @@ pub(crate) mod tests {
             certificates: chain.reversed_chain(),
             proof,
         }
+    }
+
+    fn fixture_at(network: &str, tx_block: u64, latest_block: u64) -> Fixture {
+        fixture_with_txs(network, &[(tx_block, tx_body_hash())], latest_block)
     }
 
     fn transactions_set_proof(tx_block: u64, neighbour: &str) -> CardanoTransactionsSetProof {
@@ -509,7 +659,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn tx_body_hash() -> [u8; 32] {
-        original_tx_body_hash_from_raw(&TX).unwrap()
+        original_tx_body_hash_from_raw(&sample_t1()).unwrap()
     }
 
     fn verify(f: &Fixture, min_depth: u64) -> anyhow::Result<()> {

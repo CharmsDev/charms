@@ -2,7 +2,9 @@
 
 ICP canister that certifies Cardano transaction finality with hedged Falcon-1024 (`fn-dsa` 0.4.0) signatures.
 
-`certify_final` verifies a Mithril certificate chain back to the pinned mainnet genesis key, checks Merkle inclusion of the transaction, requires a depth of at least 180 blocks, and signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)` with a 1,280-byte Falcon-1024 signature.
+`certify_final` verifies a Mithril certificate chain back to the pinned mainnet genesis key, checks Merkle inclusion and a depth of at least 180 blocks for both the target transaction (`T1`, which must have at least one regular output) and a confirming transaction (`T2`) that references `(tx_id(T1), i)` with `i < len(T1.body.outputs)` in `inputs`, `reference_inputs`, or `collateral_inputs`, then signs `SHA-256("charms/cardano/finality/v1" || tx_body_hash)` with a 1,280-byte Falcon-1024 signature.
+
+Requiring `T2` with `i < len(T1.body.outputs)` proves `T1` passed phase-2 validation. Mithril includes phase-2-invalid (`is_valid = false`) transactions in its transaction Merkle tree, and an invalid transaction creates only `collateral_return` at index `len(T1.body.outputs)`. Because phase-1 validation requires every spend, reference, and collateral input to exist in the UTxO set, any Mithril-certified `T2` referencing a regular output index of `T1` proves `T1` succeeded.
 
 `add_certificates` verifies and caches certificates when a chain is too large for one call. `is_verified` reports whether a certificate hash is cached. Shared hedged signing logic lives in `finality_falcon`.
 

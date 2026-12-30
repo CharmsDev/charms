@@ -6,7 +6,7 @@ Internet Computer canisters for Charms. Version 16 uses the five finality canist
 
 - `finality_falcon` is the shared hedged Falcon-1024 signing library built on `teevm-hedge`.
 - `finality_bitcoin`, `finality_litecoin`, and `finality_dogecoin` maintain checkpointed, retarget-validated proof-of-work header chains and sign hedged Falcon-1024 finality certificates (`finality_falcon`).
-- `finality_cardano` certifies Cardano finality from a Mithril certificate chain and signs hedged Falcon-1024 finality certificates (`finality_falcon`).
+- `finality_cardano` certifies Cardano finality from a Mithril certificate chain covering both the target transaction (`T1`) and a confirming transaction (`T2`) referencing a regular output of `T1`, and signs hedged Falcon-1024 finality certificates (`finality_falcon`).
 - `finality_pow` holds the unified canonical header-chain, retarget, AuxPoW, hybrid finality, and Merkle verification core shared by the proof-of-work canisters.
 - `scrolls_ethereum` certifies Ethereum beam finality with a beacon light client and signs hedged Falcon-1024 finality certificates (`finality_falcon`).
 - `charms_metadata` signs legacy CHIP-0020 token metadata.

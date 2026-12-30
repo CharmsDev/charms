@@ -227,6 +227,8 @@ struct CardanoFinalityProof {
     tx: Vec<u8>,
     certificates: Vec<String>,
     transactions_proof: String,
+    confirming_tx: Vec<u8>,
+    confirming_transactions_proof: String,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -457,6 +459,9 @@ struct CardanoCertifyFixture {
     tx_body_hash: String,
     certificates: Vec<String>,
     transactions_proof: String,
+    confirming_tx_hex: String,
+    confirming_transactions_proof: String,
+    collateral_return_confirming_tx_hex: String,
 }
 
 fn cardano_certify_fixture() -> CardanoCertifyFixture {
@@ -489,6 +494,8 @@ fn cardano_minimal_proof(certificates: Vec<String>) -> CardanoFinalityProof {
         tx: from_hex("84a3008001800200a0f5f6"),
         certificates,
         transactions_proof: "{}".to_string(),
+        confirming_tx: from_hex("84a3008001800200a0f5f6"),
+        confirming_transactions_proof: "{}".to_string(),
     }
 }
 
@@ -1867,6 +1874,8 @@ fn finality_cardano_certify_final_signing_and_heap_cache() {
         tx: from_hex(&fixture.tx_hex),
         certificates: fixture.certificates.clone(),
         transactions_proof: fixture.transactions_proof.clone(),
+        confirming_tx: from_hex(&fixture.confirming_tx_hex),
+        confirming_transactions_proof: fixture.confirming_transactions_proof.clone(),
     };
 
     // Valid 4-certificate Mithril chain + Merkle tx proof -> exact 5B + 4*5B = 25B charged,
@@ -1900,6 +1909,8 @@ fn finality_cardano_certify_final_signing_and_heap_cache() {
         tx: from_hex(&fixture.tx_hex),
         certificates: Vec::new(),
         transactions_proof: fixture.transactions_proof.clone(),
+        confirming_tx: from_hex(&fixture.confirming_tx_hex),
+        confirming_transactions_proof: fixture.confirming_transactions_proof.clone(),
     };
     let balance_before = env.pic.cycle_balance(id);
     let (res2, refunded2) = env.certify_cardano(id, &cached_chain_proof, CARDANO_BASE_FEE);
@@ -1921,6 +1932,36 @@ fn finality_cardano_certify_final_signing_and_heap_cache() {
     );
     eprintln!(
         "[finality_cardano] 2nd certify_final cycle delta: +{delta} (before={balance_before}, after={balance_after})"
+    );
+
+    // A Mithril-certified confirming tx that only references the collateral_return index is rejected.
+    let bad_collateral_return_proof = CardanoFinalityProof {
+        tx: from_hex(&fixture.tx_hex),
+        certificates: Vec::new(),
+        transactions_proof: fixture.transactions_proof.clone(),
+        confirming_tx: from_hex(&fixture.collateral_return_confirming_tx_hex),
+        confirming_transactions_proof: fixture.confirming_transactions_proof.clone(),
+    };
+    let (res_bad_idx, _) = env.certify_cardano(id, &bad_collateral_return_proof, CARDANO_BASE_FEE);
+    let err_bad_idx = res_bad_idx.expect_err("collateral_return index confirming tx must fail");
+    assert!(
+        err_bad_idx.contains("does not reference any regular output"),
+        "unexpected error: {err_bad_idx}"
+    );
+
+    // Missing confirming tx is rejected even when T1 itself is Mithril-certified.
+    let missing_t2_proof = CardanoFinalityProof {
+        tx: from_hex(&fixture.tx_hex),
+        certificates: Vec::new(),
+        transactions_proof: fixture.transactions_proof.clone(),
+        confirming_tx: Vec::new(),
+        confirming_transactions_proof: String::new(),
+    };
+    let (res_no_t2, _) = env.certify_cardano(id, &missing_t2_proof, CARDANO_BASE_FEE);
+    let err_no_t2 = res_no_t2.expect_err("missing confirming tx must fail");
+    assert!(
+        err_no_t2.contains("invalid confirming transaction"),
+        "unexpected error: {err_no_t2}"
     );
 
     // Upgrading clears heap signing cache but preserves the two-epoch VerifiedChain in stable
@@ -2039,6 +2080,8 @@ fn finality_cardano_stable_chain_upgrade_persistence_and_fail_closed() {
         tx: from_hex(&fixture.tx_hex),
         certificates: Vec::new(),
         transactions_proof: fixture.transactions_proof.clone(),
+        confirming_tx: from_hex(&fixture.confirming_tx_hex),
+        confirming_transactions_proof: fixture.confirming_transactions_proof.clone(),
     };
     let cert = retry_if_deriving(CARDANO_BASE_FEE, || {
         env.certify_cardano(id, &cached_chain_proof, CARDANO_BASE_FEE)

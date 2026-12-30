@@ -1,14 +1,21 @@
 // Falcon-1024 signature over `cardano_finality_message(tx_body_hash)`.
 type FinalityCert = record { signature : blob; tx_body_hash : blob };
-// A Cardano transaction and the Mithril data proving it final.
+// A Cardano transaction (`T1`), a confirming transaction (`T2`) referencing a regular output of
+// `T1`, and the Mithril data proving both final.
 type FinalityProof = record {
-  // The raw transaction CBOR.
+  // The raw transaction CBOR of the transaction being certified (`T1`).
   tx : blob;
-  // Mithril Cardano transactions proof JSON for `tx`, against a verified certificate.
+  // Mithril Cardano transactions proof JSON for `tx` (`T1`), against a verified certificate.
   transactions_proof : text;
+  // Mithril Cardano transactions proof JSON for `confirming_tx` (`T2`), against a verified
+  // certificate.
+  confirming_transactions_proof : text;
   // Mithril certificate JSON, in chain order, extending a verified certificate or starting at
   // the genesis certificate.
   certificates : vec text;
+  // Raw transaction CBOR of a confirming transaction (`T2`) referencing `(tx_id(T1), i)` with
+  // `i < len(T1.body.outputs)` in `inputs`, `reference_inputs`, or `collateral_inputs`.
+  confirming_tx : blob;
 };
 type HedgeError = variant {
   NotReady;

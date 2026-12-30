@@ -9,8 +9,7 @@ use charms_client::{
     CURRENT_VERSION, NormalizedCharms, NormalizedSpell, Proof, apps, beamed_out_to_hash,
     cardano_tx::{
         CHARMS_APP_PROXY_SCRIPT, CardanoTx, PRE_V16_BURN_SCRIPT_HASH, asset_name,
-        extract_single_bytes_datum, original_tx_body_hash, original_tx_body_hash_from_raw,
-        v16_script_for_vk,
+        decode_tx_with_original_body_hash, extract_single_bytes_datum, v16_script_for_vk,
     },
     charms,
     pins::V16DeploymentPins,
@@ -18,7 +17,7 @@ use charms_client::{
 };
 use charms_data::{App, B32, NFT, TOKEN, util};
 use cml_chain::{
-    Deserialize as _, PolicyId,
+    PolicyId,
     address::Address,
     assets::AssetName,
     certs::Credential,
@@ -104,24 +103,33 @@ pub fn process(stdin: &[u8], pins: &Pins) -> anyhow::Result<Vec<u8>> {
     );
     let input: CardanoSignInput =
         util::read_exact(stdin).context("could not decode CardanoSignInput")?;
-    let (tx, tx_body_hash) = decode_tx(&input.tx_cbor).context("invalid tx_cbor")?;
+    let (tx, tx_body_hash) =
+        decode_tx_with_original_body_hash(&input.tx_cbor).context("invalid tx_cbor")?;
+    check_disallowed_body_fields(&tx)?;
     let spent = spent_outputs(&tx, &input.prev_txs_cbor)?;
     let spell = proven_spell(&tx, pins, falcon_pubkey)?;
     check_assets(&tx, &spent, &spell, pins)?;
     Ok(tx_body_hash.to_vec())
 }
 
-/// `raw` decoded, and the hash of its body bytes as sent. Rejects bodies that re-encode
-/// differently, so every check reads the body that gets signed.
-fn decode_tx(raw: &[u8]) -> anyhow::Result<(Transaction, [u8; 32])> {
-    let body_hash = original_tx_body_hash_from_raw(raw)?;
-    let tx = Transaction::from_cbor_bytes(raw)
-        .map_err(|e| anyhow!("could not decode the transaction: {e}"))?;
+fn check_disallowed_body_fields(tx: &Transaction) -> anyhow::Result<()> {
     ensure!(
-        original_tx_body_hash(&tx) == body_hash,
-        "the decoded body does not re-encode to the body as sent"
+        tx.body.withdrawals.is_none(),
+        "v16 Cardano transactions cannot carry withdrawals"
     );
-    Ok((tx, body_hash))
+    ensure!(
+        tx.body.certs.is_none(),
+        "v16 Cardano transactions cannot carry certs"
+    );
+    ensure!(
+        tx.body.voting_procedures.is_none(),
+        "v16 Cardano transactions cannot carry voting_procedures"
+    );
+    ensure!(
+        tx.body.proposal_procedures.is_none(),
+        "v16 Cardano transactions cannot carry proposal_procedures"
+    );
+    Ok(())
 }
 
 /// The outputs `tx` spends, in input order.
@@ -131,7 +139,8 @@ fn spent_outputs(
 ) -> anyhow::Result<Vec<TransactionOutput>> {
     let mut prev_txs = BTreeMap::new();
     for raw in prev_txs_cbor {
-        let (prev, hash) = decode_tx(raw).context("invalid prev_txs_cbor entry")?;
+        let (prev, hash) =
+            decode_tx_with_original_body_hash(raw).context("invalid prev_txs_cbor entry")?;
         ensure!(
             prev_txs.insert(hash, prev).is_none(),
             "prev_txs_cbor lists a transaction twice"
